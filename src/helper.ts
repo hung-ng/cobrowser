@@ -478,6 +478,7 @@ function pagedText(
   const fixedPages =
     physicalPages ||
     (params.pageSize === undefined ? undefined : splitPages(text, params.pageSize, jsonTextSize));
+  const fixedPaging = { pages: fixedPages?.length, pageSize: params.pageSize };
   if (
     params.pageSize === undefined &&
     (!physicalPages || pageNumber === undefined) &&
@@ -488,7 +489,11 @@ function pagedText(
         'BAD_REQUEST',
         `Page ${pageNumber} was not found. Choose a page from the previous response.`,
       );
-    return { text: prefix + text + noteText, pages: physicalPages?.length ?? 1 };
+    return {
+      text: prefix + text + noteText,
+      pages: physicalPages?.length ?? 1,
+      pageSize: physicalPages ? undefined : Math.max(1, jsonTextSize(text)),
+    };
   }
   const largerCap = { ...params, maxChars: continuationMaxChars(maxCharsFor(params.maxChars)) };
   if (
@@ -503,7 +508,7 @@ function pagedText(
         cap,
         'more',
       ),
-      pages: fixedPages?.length,
+      ...fixedPaging,
     };
   let budget = params.pageSize ?? Math.max(1, cap - jsonTextSize(prefix + noteText) - 80);
   let pages: string[] = fixedPages || [];
@@ -546,7 +551,7 @@ function pagedText(
         cap,
         'more',
       ),
-      pages: fixedPages?.length,
+      ...fixedPaging,
     };
   return {
     text: next ? withNext(base, next, cap) : capText(base, cap).text,
@@ -747,16 +752,10 @@ function formatRead(
 
   const hasHeadings = page.sections.some((section) => section.level > 0);
   if (!hasHeadings) {
-    const pageSize =
-      rendered.pageSize ??
-      params.pageSize ??
-      (rendered.pages === 1 && !page.pagesAreDocumentPages
-        ? Math.max(1, jsonTextSize(text))
-        : undefined);
     return {
       text: withNext(
         `${prefix}${rendered.pages === undefined ? 'Read a page with a larger character cap.' : `${rendered.pages} pages`}${note ? `\n\n${note}` : ''}`,
-        pageCommand(tab.id, undefined, 1, { ...params, pageSize }, browser),
+        pageCommand(tab.id, undefined, 1, { ...params, pageSize: rendered.pageSize }, browser),
         cap,
       ),
       pages: rendered.pages,

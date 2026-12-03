@@ -42,6 +42,10 @@ function stripUnsafeControls(value: string): string {
   return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
 }
 
+function imageAlt(image: HTMLElement): string {
+  return (image.getAttribute('alt') ?? '').replace(/\s+/g, ' ').trim();
+}
+
 export function convertSnapshot(snapshot: PageSnapshot, full = false): ConvertedPage {
   const { document } = parseHTML(snapshot.html);
   for (const selector of ['script', 'style', 'noscript', 'svg', 'iframe'])
@@ -60,12 +64,20 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     headingStyle: 'atx',
     bulletListMarker: '-',
     codeBlockStyle: 'fenced',
+    // GFM keeps tables without header rows as HTML.
+    keepReplacement: (_content, node) => {
+      for (const image of Array.from(node.querySelectorAll('img'))) {
+        const alt = imageAlt(image);
+        image.replaceWith(alt ? `[image: ${alt}]` : '');
+      }
+      return `\n\n${node.outerHTML}\n\n`;
+    },
   });
   turndown.use(gfm);
   turndown.addRule('imageDescription', {
     filter: 'img',
     replacement: (_content, node) => {
-      const alt = node.getAttribute('alt')?.replace(/\s+/g, ' ').trim();
+      const alt = imageAlt(node);
       return alt ? `[image: ${turndown.escape(alt)}]` : '';
     },
   });

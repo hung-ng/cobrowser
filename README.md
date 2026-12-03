@@ -4,14 +4,13 @@ cobrowser lets an agent read the tabs in the browser you already use. It uses a 
 
 ## Install
 
-Requires Node.js 20 or later. Install from source while the npm package is unpublished.
+Build from source with Node.js 22.12 or later while the npm package is unpublished. Once installed, cobrowser runs on Node.js 20 or later.
 
 ```sh
 git clone https://github.com/hung-ng/cobrowser.git
 cd cobrowser
 npm ci
-npm run build
-npm install -g .
+cobrowser_package=$(npm pack --silent) && npm install -g "./$cobrowser_package"
 cobrowser setup --browser arc
 ```
 

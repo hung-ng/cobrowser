@@ -554,6 +554,22 @@ test.describe('public continuations', () => {
     expect(next).toMatch(/--page 1 --page-size \d+/);
   });
 
+  test('keeps an outline with one page whole across continuation cap changes', async () => {
+    const rpc = await mcpRead({ id: 49 });
+    expect(rpc.structuredContent.data.pages).toBe(1);
+    const { next: first } = splitContinuation(rpc.content[0].text);
+    expect(first).toMatch(/--page 1 --page-size \d+/);
+    let text = await follow(`${first} --max-chars 1885`);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const { next } = splitContinuation(text);
+      if (!next) break;
+      expect(next).toMatch(/--page 1 --page-size \d+/);
+      text = await follow(next);
+    }
+    expect(splitContinuation(text).next).toBeUndefined();
+    expect(text.slice(text.indexOf('\n\n') + 2)).toBe(longPlain);
+  });
+
   test('reconstructs a capped short read by running every continuation', async () => {
     let text = (await rawRequest('read', { id: 42, maxChars: 350 })).payload.text;
     let output = '';

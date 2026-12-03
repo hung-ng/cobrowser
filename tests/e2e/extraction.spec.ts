@@ -52,6 +52,9 @@ const fixtures: Record<string, string> = {
     '<p>Inline <code>![Inline sample](inline.png)</code>.</p>' +
     '<pre><code>![Fenced sample](fenced.png)</code></pre>' +
     ordinary,
+  imageTable:
+    '<h1>Image table</h1><table><tr><td><img alt="Map &lt;stage&gt; &amp; key" src="/map.png">' +
+    '<img src="/decoration.png"></td><td>Other cell</td></tr></table>',
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
   backticks:
     '<h1>Inline delimiters</h1><p>Use <code>x\\</code> here.</p><p>Keep <code>x\\*</code> literal.</p><p>Prose `<em>styled</em>` stays plain.</p><p>Escaped ` then <code>y\\</code> and <em>styled</em>.</p>' +
@@ -343,6 +346,14 @@ test.describe('extraction correctness', () => {
         query: '![Fenced sample](fenced.png)',
       });
       expect(fenced.data.matches).toEqual([{ line: '![Fenced sample](fenced.png)', section: '1' }]);
+    });
+
+    test(`${seam} describes images in tables without header rows`, async () => {
+      const result = await call(seam, 'read', { id: ids.imageTable, full: true });
+      const content = body(result.text);
+      expect(content).toContain('<td>[image: Map &lt;stage&gt; &amp; key]</td>');
+      expect(content).toContain('<td>Other cell</td>');
+      expect(content).not.toMatch(/<img|map\.png|decoration\.png/);
     });
 
     test(`${seam} searches rendered prose and literal code`, async () => {
