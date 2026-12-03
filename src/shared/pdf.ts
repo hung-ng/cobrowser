@@ -56,12 +56,15 @@ type PdfToken =
   | { kind: 'array'; values: PdfToken[] }
   | { kind: 'word'; value: string };
 
+interface PdfTokenScan {
+  start?: number;
+  arrayDepth?: number;
+  maxTokens?: number;
+}
+
 function pdfTokens(
   source: string,
-  start = 0,
-  stopAtArrayEnd = false,
-  depth = 0,
-  maxTokens = Number.POSITIVE_INFINITY,
+  { start = 0, arrayDepth = 0, maxTokens = Number.POSITIVE_INFINITY }: PdfTokenScan = {},
 ): { tokens: PdfToken[]; next: number } {
   const tokens: PdfToken[] = [];
   let index = start;
@@ -71,7 +74,7 @@ function pdfTokens(
       index++;
       continue;
     }
-    if (stopAtArrayEnd && char === ']') return { tokens, next: index + 1 };
+    if (arrayDepth > 0 && char === ']') return { tokens, next: index + 1 };
     if (char === '%') {
       const end = source.slice(index + 1).search(/[\r\n]/);
       index = end < 0 ? source.length : index + end + 2;
@@ -117,7 +120,7 @@ function pdfTokens(
       continue;
     }
     if (char === '[') {
-      if (depth >= MAX_PDF_ARRAY_DEPTH) {
+      if (arrayDepth >= MAX_PDF_ARRAY_DEPTH) {
         let nesting = 1;
         while (++index < source.length && nesting) {
           if (source[index] === '[') nesting++;
@@ -125,7 +128,7 @@ function pdfTokens(
         }
         continue;
       }
-      const nested = pdfTokens(source, index + 1, true, depth + 1);
+      const nested = pdfTokens(source, { start: index + 1, arrayDepth: arrayDepth + 1 });
       tokens.push({ kind: 'array', values: nested.tokens });
       index = nested.next;
       continue;
@@ -139,7 +142,7 @@ function pdfTokens(
 }
 
 function firstPdfToken(source: string | undefined): PdfToken | undefined {
-  return source === undefined ? undefined : pdfTokens(source, 0, false, 0, 1).tokens[0];
+  return source === undefined ? undefined : pdfTokens(source, { maxTokens: 1 }).tokens[0];
 }
 
 type PdfMatrix = [number, number, number, number, number, number];

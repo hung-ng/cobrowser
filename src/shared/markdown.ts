@@ -4,7 +4,12 @@ interface MarkdownLine {
   raw: string;
   content: string;
   kind: 'prose' | 'code' | 'fence' | 'html-table';
+  tableCloseOffset?: number;
 }
+
+type MarkdownBlock =
+  | { raw: string; content: string; sourceIndex: number; kind: 'prose' | 'code' | 'fence' }
+  | { raw: string; content: string; sourceIndex: number; kind: 'html-table'; suffix: string };
 
 export function* htmlTags(
   source: string,
@@ -31,6 +36,15 @@ function htmlTableEnd(markdown: string, start: number): number | undefined {
     if (depth === 0) return tag.end;
   }
   return undefined;
+}
+
+function tableLine(raw: string, content: string, closeOffset: number): MarkdownLine {
+  return {
+    raw,
+    content,
+    kind: 'html-table',
+    tableCloseOffset: closeOffset <= raw.length ? closeOffset : undefined,
+  };
 }
 
 function removeIndent(text: string, amount: number): string | undefined {
@@ -79,7 +93,7 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
       paragraph = false;
     }
     if (lineStart < tableEnd) {
-      yield { raw, content, kind: 'html-table' };
+      yield tableLine(raw, content, tableEnd - lineStart);
       continue;
     }
     if (fence) {
@@ -143,12 +157,45 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
       else {
         tableEnd = end;
         paragraph = false;
-        yield { raw, content, kind: 'html-table' };
+        yield tableLine(raw, content, tableEnd - lineStart);
         continue;
       }
     }
     paragraph = !/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:=+|-+)[ \t]*$|(?:[-*_][ \t]*){3,}$)/.test(content);
     yield { raw, content, kind: 'prose' };
+  }
+}
+
+export function* markdownBlocks(markdown: string): Generator<MarkdownBlock> {
+  let index = 0;
+  let tableStart = 0;
+  let raw = '';
+  let rows: string[] = [];
+  for (const line of markdownLines(markdown)) {
+    const sourceIndex = index++;
+    if (line.kind !== 'html-table') {
+      yield { raw: line.raw, content: line.content, kind: line.kind, sourceIndex };
+      continue;
+    }
+    if (!rows.length) tableStart = sourceIndex;
+    const end = line.tableCloseOffset;
+    if (end === undefined) {
+      raw += line.raw;
+      rows.push(line.content);
+      continue;
+    }
+    const suffix = line.raw.slice(end);
+    const suffixLength = suffix.replace(/\r?\n$/, '').length;
+    rows.push(line.content.slice(0, line.content.length - suffixLength));
+    yield {
+      kind: 'html-table',
+      raw: raw + line.raw.slice(0, end),
+      content: rows.join('\n'),
+      suffix,
+      sourceIndex: tableStart,
+    };
+    raw = '';
+    rows = [];
   }
 }
 

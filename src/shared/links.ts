@@ -1,4 +1,4 @@
-import { htmlTags, inlineCodeEnds, markdownLines } from './markdown.js';
+import { htmlTags, inlineCodeEnds, markdownBlocks } from './markdown.js';
 
 export function plainInlineLinks(text: string): string {
   const codeEnds = inlineCodeEnds(text);
@@ -97,26 +97,22 @@ function stripHtmlLinkTargets(html: string): string {
 
 export function plainLinks(markdown: string): string {
   const parts: string[] = [];
-  let text = '';
-  let table = false;
+  let prose = '';
   const flush = () => {
-    if (text) parts.push(table ? stripHtmlLinkTargets(text) : plainInlineLinks(text));
-    text = '';
+    if (prose) parts.push(plainInlineLinks(prose));
+    prose = '';
   };
-  for (const line of markdownLines(markdown)) {
-    if (table !== (line.kind === 'html-table')) {
+  for (const line of markdownBlocks(markdown)) {
+    if (line.kind === 'html-table') {
       flush();
-      table = line.kind === 'html-table';
-    }
-    if (table) {
-      text += line.raw;
-      continue;
-    }
-    if (line.kind !== 'prose') {
+      parts.push(stripHtmlLinkTargets(line.raw));
+      prose = line.suffix;
+      if (!prose.trim()) flush();
+    } else if (line.kind !== 'prose') {
       flush();
       parts.push(line.raw);
     } else {
-      text += line.raw;
+      prose += line.raw;
       if (!line.content) flush();
     }
   }

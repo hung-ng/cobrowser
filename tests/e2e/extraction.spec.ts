@@ -28,6 +28,8 @@ const exportedCode = [
   '>',
   '> [prose link](https://example.test/source)',
   '',
+  '<table><tr><td>Cell</td></tr></table> [After](https://example.test/after-table) **the table**.',
+  '',
   '## Actual',
   'Actual answer.',
   '',
@@ -58,7 +60,10 @@ const fixtures: Record<string, string> = {
     '<img src="/decoration.png"></td><td>Other cell</td>\n' +
     '<td>Read <strong>this</strong> first<br>&lt; 100</td>' +
     '<td>Keep <code>`alpha` *beta* [name](type)</code> literal.</td>' +
-    '<td>Visible <span hidden>draft</span><span style="display:none">private</span> line</td>' +
+    '<td>Visible <span hidden>draft</span><span style="display:none">private</span>' +
+    '<span style="display: none !important">priorityhidden</span>' +
+    '<span style="visibility: hidden">vishidden</span> line</td>' +
+    '<td><pre><code>  let value  = 1;\n\n  done()</code></pre></td>' +
     '<td><a href="https://example.test/table-source" title="Table reference">Source label</a></td>' +
     '</tr>\n</table>' +
     '<h2>After the table</h2><pre><code>&lt;table&gt;literal code&lt;/table&gt;</code></pre>',
@@ -313,6 +318,9 @@ test.describe('extraction correctness', () => {
       expect(read.text).toContain('  # literal heading');
       expect(read.text).toContain('> prose link');
       expect(read.text).not.toContain('https://example.test/source');
+      expect(read.text).not.toContain('https://example.test/after-table');
+      const afterTable = await call(seam, 'find', { id: ids.exported, query: 'After the table' });
+      expect(afterTable.data.matches).toEqual([{ line: 'After the table.', section: '1' }]);
       expect(read.text).not.toContain('Other answer.');
       for (const literal of ['[list-code](type)', '[quoted-code](type)', '[indented-code](type)']) {
         expect(read.text).toContain(literal);
@@ -370,6 +378,8 @@ test.describe('extraction correctness', () => {
         ['< 100', '< 100', '1'],
         ['`alpha` *beta* [name](type)', 'Keep `alpha` *beta* [name](type) literal.', '1'],
         ['Visible line', 'Visible line', '1'],
+        ['value  =', '  let value  = 1;', '1'],
+        ['done()', '  done()', '1'],
         ['literal code', '<table>literal code</table>', '1.1'],
       ]) {
         const result = await call(seam, 'find', { id: ids.imageTable, query });
@@ -379,8 +389,10 @@ test.describe('extraction correctness', () => {
       expect(alt.data.matches).toEqual([
         { line: '[image: Use [Map](stage) <stage> & key]', section: '1' },
       ]);
-      const hidden = await call(seam, 'find', { id: ids.imageTable, query: 'private' });
-      expect(hidden.data.matches).toEqual([]);
+      for (const query of ['draft', 'private', 'priorityhidden', 'vishidden']) {
+        const hidden = await call(seam, 'find', { id: ids.imageTable, query });
+        expect(hidden.data.matches).toEqual([]);
+      }
     });
 
     test(`${seam} keeps HTML table link destinations only with links`, async () => {

@@ -1,6 +1,6 @@
 import { parseHTML } from 'linkedom';
 import { markdownHeadings } from './headings.js';
-import { inlineCodeEnds, markdownLines } from './markdown.js';
+import { inlineCodeEnds, markdownBlocks } from './markdown.js';
 import { redactEmbeddedUrls } from './url.js';
 
 export interface SearchMatch {
@@ -94,37 +94,50 @@ function inlineText(text: string): string {
     .join('');
 }
 
+function cssKeyword(value: string | undefined): string {
+  return (value ?? '')
+    .replace(/\s*!important\s*$/i, '')
+    .trim()
+    .toLowerCase();
+}
+
 function renderedTableCells(html: string): string[] {
   const { document } = parseHTML(html);
-  for (const element of document.querySelectorAll<HTMLElement>('[hidden], [style]'))
-    if (element.hasAttribute('hidden') || element.style.display?.toLowerCase() === 'none')
+  for (const element of document.querySelectorAll<HTMLElement>('[hidden], [style]')) {
+    const visibility = cssKeyword(element.style?.visibility);
+    if (
+      element.hasAttribute('hidden') ||
+      cssKeyword(element.style?.display) === 'none' ||
+      visibility === 'hidden' ||
+      visibility === 'collapse'
+    )
       element.remove();
+  }
   const visible = Array.from(document.querySelectorAll<HTMLElement>('caption, th, td')).flatMap(
     (cell) => {
       for (const nested of cell.querySelectorAll('table')) nested.replaceWith('\n');
+      const code = Array.from(cell.querySelectorAll('pre')).flatMap((block) => {
+        const lines = (block.textContent ?? '').split(/\r?\n/);
+        block.replaceWith('\n');
+        return lines;
+      });
       cell.normalize();
-      return cell.innerText.split(/\r?\n/);
+      const prose = cell.innerText.split(/\r?\n/).map((line) => line.trim());
+      return [...prose, ...code];
     },
   );
-  for (const node of document.childNodes)
-    if (node.nodeType === 3 && node.textContent) visible.push(node.textContent);
-  return visible.map((line) => redactEmbeddedUrls(line.trim())).filter(Boolean);
+  return visible.filter((line) => line.trim()).map((line) => redactEmbeddedUrls(line));
 }
 
 function* renderedLines(markdown: string): Generator<{ sourceIndex: number; lines: string[] }> {
-  let index = 0;
-  let tableStart = 0;
-  let table: string[] = [];
-  for (const line of markdownLines(markdown)) {
-    const sourceIndex = index++;
+  for (const line of markdownBlocks(markdown)) {
+    const { sourceIndex } = line;
     if (line.kind === 'html-table') {
-      if (!table.length) tableStart = sourceIndex;
-      table.push(line.content);
+      const lines = renderedTableCells(line.content);
+      const suffix = line.suffix.trim();
+      if (suffix) lines.push(inlineText(suffix));
+      yield { sourceIndex, lines };
       continue;
-    }
-    if (table.length) {
-      yield { sourceIndex: tableStart, lines: renderedTableCells(table.join('\n')) };
-      table = [];
     }
     if (line.kind === 'fence') continue;
     if (line.kind === 'code') {
@@ -136,7 +149,6 @@ function* renderedLines(markdown: string): Generator<{ sourceIndex: number; line
       content = content.replace(/^#{1,6}[\t ]+/, '').replace(/[\t ]+#+[\t ]*$/, '');
     yield { sourceIndex, lines: [inlineText(content)] };
   }
-  if (table.length) yield { sourceIndex: tableStart, lines: renderedTableCells(table.join('\n')) };
 }
 
 // Scalar widths map offsets without replacing contextual whole-line lowercase matching.
