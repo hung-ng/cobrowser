@@ -1,6 +1,6 @@
 import { inlineCodeEnds, markdownLines } from './markdown.js';
 
-function inlineLinks(text: string): string {
+export function plainInlineLinks(text: string): string {
   const codeEnds = inlineCodeEnds(text);
   const brackets = new Map<number, number>();
   const stack: number[] = [];
@@ -83,7 +83,7 @@ export function plainLinks(markdown: string): string {
   const parts: string[] = [];
   let prose = '';
   const flush = () => {
-    if (prose) parts.push(inlineLinks(prose));
+    if (prose) parts.push(plainInlineLinks(prose));
     prose = '';
   };
   for (const line of markdownLines(markdown)) {

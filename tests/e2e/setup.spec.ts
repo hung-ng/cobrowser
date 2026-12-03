@@ -12,6 +12,7 @@ interface Install {
   root: string;
   home: string;
   hosts: string;
+  env: NodeJS.ProcessEnv;
   run: (...args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
 }
 
@@ -43,11 +44,38 @@ async function withInstall(check: (install: Install) => Promise<void>) {
     }
   };
   try {
-    await check({ root, home, hosts, run });
+    await check({ root, home, hosts, env, run });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test('setup discovers browsers in the user Applications directory on macOS', async () => {
+  test.skip(process.platform !== 'darwin', 'The user Applications directory is macOS-specific.');
+  await withInstall(async ({ root, home, env, run }) => {
+    const user = path.join(root, 'user');
+    await mkdir(path.join(user, 'Applications/Google Chrome.app'), { recursive: true });
+    const preload = path.join(root, 'hide-system-chrome.cjs');
+    await writeFile(
+      preload,
+      "const fs = require('node:fs');\n" +
+        'const exists = fs.existsSync;\n' +
+        "fs.existsSync = (file) => file !== '/Applications/Google Chrome.app' && exists(file);\n",
+    );
+
+    const result = await exec(process.execPath, ['--require', preload, cli, 'setup'], {
+      env,
+      timeout: 15_000,
+    });
+    expect(result.stdout).toContain('chrome native host installed');
+    const manifest = path.join(
+      user,
+      'Library/Application Support/Google/Chrome/NativeMessagingHosts/cobrowser.json',
+    );
+    expect(JSON.parse(await readFile(manifest, 'utf8')).path).toBe(path.join(home, 'hosts/chrome'));
+    expect((await run('doctor', '--json')).code).toBe(0);
+  });
+});
 
 test('doctor detects a missing installed extension even when the source build exists', async () => {
   await withInstall(async ({ home, hosts, run }) => {

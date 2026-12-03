@@ -15,6 +15,7 @@ import {
 } from './shared/paging.js';
 import { filterTabs, siteForUrl, type TabInfo } from './shared/filters.js';
 import { flattenSections, isSectionNumber, sectionOutline } from './shared/sections.js';
+import { plainInlineLinks, plainLinks } from './shared/links.js';
 import {
   MAX_CHARS,
   MAX_GUARD_URL_CHARS,
@@ -32,7 +33,6 @@ import {
 import {
   convertSnapshot,
   convertSpecialSnapshot,
-  plainLinks,
   type ConvertedPage,
   type PageSnapshot,
 } from './shared/read.js';
@@ -577,6 +577,10 @@ function readBody(markdown: string, params: RequestBody): string {
   return params.links ? markdown : plainLinks(markdown);
 }
 
+function readSectionTitle(title: string, params: RequestBody): string {
+  return params.links ? title : plainInlineLinks(title);
+}
+
 function maxCharsFor(value: unknown): number {
   if (value === undefined) return MAX_CHARS;
   if (
@@ -741,7 +745,6 @@ function formatRead(
     return rendered;
   }
 
-  const outline = sectionOutline(page.sections);
   const hasHeadings = page.sections.some((section) => section.level > 0);
   if (!hasHeadings) {
     const pageSize =
@@ -759,6 +762,7 @@ function formatRead(
       pages: rendered.pages,
     };
   }
+  const outline = sectionOutline(sections, (title) => readSectionTitle(title, params));
   const firstSection = page.sections[0]?.number;
   const next =
     firstSection === undefined
@@ -784,14 +788,18 @@ function compactTab(tab: TabInfo): Record<string, unknown> {
   };
 }
 
-function pageData(page: ConvertedPage, pages: number | undefined): Record<string, unknown> {
+function pageData(
+  page: ConvertedPage,
+  pages: number | undefined,
+  params: RequestBody,
+): Record<string, unknown> {
   return {
     url: safeUrl(page.url),
     title: oneLine(pdfSafeText(page.title), 200),
     words: page.words,
     sections: flattenSections(page.sections).map(({ number, title, level, words }) => ({
       number,
-      title: oneLine(pdfSafeText(title), 200),
+      title: oneLine(pdfSafeText(readSectionTitle(title, params)), 200),
       level,
       words,
     })),
@@ -1283,7 +1291,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             // Keep only response metadata after each converted page is rendered.
             items.push({
               id: item.id,
-              data: pageData(item.page, rendered.pages),
+              data: pageData(item.page, rendered.pages, body),
               url: safeUrl(item.page.url),
               chars: rendered.text.length,
             });

@@ -71,8 +71,11 @@ export function flattenSections(tree: SectionNode[]): SectionNode[] {
   return tree.flatMap((section) => [section, ...flattenSections(section.children)]);
 }
 
-export function sectionOutline(tree: SectionNode[]): string {
-  return flattenSections(tree)
-    .map((section) => `${section.number}. ${section.title} (${section.words} words)`)
+export function sectionOutline(
+  sections: SectionNode[],
+  renderTitle: (title: string) => string,
+): string {
+  return sections
+    .map(({ number, title, words }) => `${number}. ${renderTitle(title)} (${words} words)`)
     .join('\n');
 }

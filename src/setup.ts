@@ -75,19 +75,19 @@ export function browserHostDirectory(
 export function detectBrowsers(): SupportedBrowser[] {
   const candidates = SUPPORTED_BROWSERS.filter((browser) => {
     if (process.platform === 'darwin') {
-      const application =
-        browser === 'arc'
-          ? '/Applications/Arc.app'
-          : browser === 'chrome'
-            ? '/Applications/Google Chrome.app'
-            : browser === 'chromium'
-              ? '/Applications/Chromium.app'
-              : browser === 'brave'
-                ? '/Applications/Brave Browser.app'
-                : browser === 'edge'
-                  ? '/Applications/Microsoft Edge.app'
-                  : '/Applications/Vivaldi.app';
-      return fs.existsSync(application) || fs.existsSync(browserHostDirectory(browser));
+      const application = {
+        arc: 'Arc.app',
+        chrome: 'Google Chrome.app',
+        chromium: 'Chromium.app',
+        brave: 'Brave Browser.app',
+        edge: 'Microsoft Edge.app',
+        vivaldi: 'Vivaldi.app',
+      }[browser];
+      return (
+        fs.existsSync(path.join('/Applications', application)) ||
+        fs.existsSync(path.join(userHome(), 'Applications', application)) ||
+        fs.existsSync(browserHostDirectory(browser))
+      );
     }
     if (browser === 'arc') return false;
     const executableNames = {
