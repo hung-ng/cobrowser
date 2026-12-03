@@ -99,7 +99,10 @@ export function plainLinks(markdown: string): string {
   const parts: string[] = [];
   let prose = '';
   const flush = () => {
-    if (prose) parts.push(plainInlineLinks(prose));
+    if (prose) {
+      const rendered = plainInlineLinks(prose);
+      if (rendered.trim() || !prose.trim()) parts.push(rendered);
+    }
     prose = '';
   };
   for (const line of markdownBlocks(markdown)) {

@@ -75,6 +75,10 @@ const fixtures: Record<string, string> = {
     '<h1>Linked table</h1><blockquote><a href="https://example.test/wrapped-source">\n' +
     '<table><tr><td>Wrapped source</td><td><img alt="Diagram" src="/wrapped.png"></td></tr></table>\n' +
     '</a></blockquote>',
+  linkedBlocks:
+    '<a href="/linked-card" title="Card title"><h2>Linked card</h2>' +
+    '<p>Read details</p><p>Open report</p></a><p>Outside the card.</p>' +
+    '<a href="/linked-code"><pre><code>literal [x](y)\n    keep spacing</code></pre></a>',
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
   backticks:
     '<h1>Inline delimiters</h1><p>Use <code>x\\</code> here.</p><p>Keep <code>x\\*</code> literal.</p><p>Prose `<em>styled</em>` stays plain.</p><p>Escaped ` then <code>y\\</code> and <em>styled</em>.</p>' +
@@ -306,6 +310,25 @@ test.describe('extraction correctness', () => {
   });
 
   for (const seam of seams) {
+    test(`${seam} keeps block links out of plain reads and search`, async () => {
+      const id = ids.linkedBlocks;
+      const plain = await call(seam, 'read', { id });
+      expect(body(plain.text).trimEnd()).toBe(
+        '## Linked card\n\nRead details\n\nOpen report\n\nOutside the card.\n\n' +
+          '```\nliteral [x](y)\n    keep spacing\n```',
+      );
+      expect(plain.data.sections.map(({ number, title }: any) => ({ number, title }))).toEqual([
+        { number: '1', title: 'Linked card' },
+      ]);
+      const found = await call(seam, 'find', { id, query: 'Open report' });
+      expect(found.data.matches).toEqual([{ line: 'Open report', section: '1' }]);
+      const destination = await call(seam, 'find', { id, query: '/linked-card' });
+      expect(destination.data.matches).toEqual([]);
+      const linked = await call(seam, 'read', { id, section: '1', links: true });
+      expect(linked.text).toContain('/linked-card "Card title"');
+      expect(linked.text).toContain('```\n\n[](/linked-code)');
+    });
+
     test(`${seam} preserves inline code next to an escaped prose tick`, async () => {
       const read = await call(seam, 'read', { id: ids.adjacentTicks, full: true });
       expect(read.text).toContain('[name](type)');

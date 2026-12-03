@@ -292,15 +292,22 @@ test('MCP preserves the original request id when the tool response cannot fit th
   const f = await fixture();
   try {
     const maxChars = 100;
-    const boundedId = 'request-'.padEnd(30, 'x');
-    f.send(tool(boundedId, 'list_tabs', { maxChars }));
-    const bounded = await f.next((message) => message.id === boundedId);
-    expect(bounded).toEqual({
+    const emptyEnvelope = JSON.stringify({
       jsonrpc: '2.0',
-      id: boundedId,
-      error: { code: -32602, message: expect.stringContaining('Raise') },
-    });
-    expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(maxChars);
+      id: '',
+      result: { content: [{ type: 'text', text: '' }] },
+    }).length;
+    for (const length of [maxChars - emptyEnvelope, 30]) {
+      const boundedId = 'request-'.padEnd(length, 'x');
+      f.send(tool(boundedId, 'list_tabs', { maxChars }));
+      const bounded = await f.next((message) => message.id === boundedId);
+      expect(bounded).toEqual({
+        jsonrpc: '2.0',
+        id: boundedId,
+        error: { code: -32602, message: expect.stringContaining('Raise') },
+      });
+      expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(maxChars);
+    }
 
     const id = '"'.repeat(40);
     f.send(tool(id, 'list_tabs', { maxChars }));

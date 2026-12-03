@@ -35,6 +35,10 @@ export interface ConvertedPage {
 
 const FEED_HOSTS =
   /(^|\.)((x|twitter|reddit|linkedin|facebook|instagram)\.com|threads\.net|bsky\.app)$/i;
+const LINK_BLOCKS =
+  'address, article, aside, blockquote, dd, div, dl, dt, fieldset, figcaption, figure, footer, ' +
+  'form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, li, main, menu, nav, ol, p, pre, section, table, ul';
+
 export function convertSnapshot(snapshot: PageSnapshot, full = false): ConvertedPage {
   const { document } = parseHTML(snapshot.html);
   for (const selector of ['script', 'style', 'noscript', 'svg', 'iframe'])
@@ -69,6 +73,15 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     return alt ? `[image: ${formatAlt(alt)}]` : '';
   }
   turndown.use(gfm);
+  turndown.addRule('linkedBlocks', {
+    filter: (node) =>
+      node.nodeName === 'A' && !!node.getAttribute('href') && !!node.querySelector(LINK_BLOCKS),
+    replacement: (content, node) => {
+      const anchor = node.cloneNode(false) as HTMLElement;
+      const link = turndown.turndown(anchor.outerHTML);
+      return `\n\n${content.trim()}\n\n${link}\n\n`;
+    },
+  });
   turndown.addRule('linkedTable', {
     filter: (node) =>
       node.nodeName === 'A' &&
