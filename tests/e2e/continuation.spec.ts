@@ -614,6 +614,84 @@ test.describe('public continuations', () => {
     }
   });
 
+  test('keeps the longest complete tab prefix that leaves room for the continuation', async () => {
+    const ids = [43, 44, 46];
+    const texts = await Promise.all(
+      ids.map(async (id) => (await rawRequest('read', { id, full: true })).payload.text as string),
+    );
+    const socketLength = (text: string) => JSON.stringify({ ok: true, text }).length;
+    const maxChars = socketLength(texts.slice(0, 2).join('\n\n'));
+    const expected = (cap: number) =>
+      `${texts[0]}\n\nnext: cobrowser --browser probe read 44 46 --full --max-chars ${cap}`;
+    expect(socketLength(expected(maxChars))).toBeLessThan(maxChars);
+    expect(socketLength(texts.join('\n\n'))).toBeGreaterThan(maxChars);
+
+    const socket = await rawRequest('read', { ids, full: true, maxChars });
+    const { stdout } = await cli(
+      'read',
+      ...ids.map(String),
+      '--full',
+      '--max-chars',
+      String(maxChars),
+      '--json',
+    );
+    expect(socket.body.length).toBeLessThanOrEqual(maxChars);
+    expect(stdout.length).toBeLessThanOrEqual(maxChars);
+    for (const reply of [socket.payload, JSON.parse(stdout)]) {
+      expect.soft(reply.text).toBe(expected(maxChars));
+      expect.soft(reply.data?.map(({ tabId }: { tabId: number }) => tabId)).toEqual([43]);
+    }
+
+    const envelope = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [{ type: 'text', text: '' }] },
+    }).length;
+    const mcpCap = maxChars + envelope - socketLength('');
+    const rpc = await mcpRead({ ids, full: true, maxChars: mcpCap });
+    expect.soft(rpc.content).toEqual([{ type: 'text', text: expected(mcpCap) }]);
+    expect
+      .soft(rpc.structuredContent?.data?.map(({ tabId }: { tabId: number }) => tabId))
+      .toEqual([43]);
+
+    const delivered: string[] = [];
+    let reply = socket.payload.text;
+    for (const _id of ids) {
+      const { content, next } = splitContinuation(reply);
+      delivered.push(content);
+      if (!next) break;
+      reply = await follow(next);
+    }
+    expect.soft(delivered.join('\n\n')).toBe(texts.join('\n\n'));
+
+    const tinyCap = socketLength(texts[0]);
+    const tiny = await rawRequest('read', { ids, full: true, maxChars: tinyCap });
+    expect(tiny.body.length).toBeLessThanOrEqual(tinyCap);
+    expect(tiny.payload.text).toBe(
+      `\n\nnext: cobrowser --browser probe read 43 44 46 --full --max-chars ${tinyCap * 2}`,
+    );
+    expect.soft(tiny.payload.data ?? []).toEqual([]);
+
+    const allText = texts.join('\n\n');
+    const exact = await rawRequest('read', { ids, full: true, maxChars: socketLength(allText) });
+    expect(exact.payload.text).toBe(allText);
+  });
+
+  test('keeps both the current tab page and remaining tab commands when they fit', async () => {
+    const maxChars = 500;
+    const params = { full: true, pageSize: 120, maxChars };
+    const firstPage = (await rawRequest('read', { ...params, id: 42 })).payload.text;
+    expect(splitContinuation(firstPage).next).toBe(
+      'cobrowser --browser probe read 42 --page 2 --page-size 120 --full --max-chars 500',
+    );
+    const batch = await rawRequest('read', { ...params, ids: [42, 43] });
+    expect(batch.body.length).toBeLessThanOrEqual(maxChars);
+    expect(batch.payload.text).toBe(
+      `${firstPage}\n\nalso: cobrowser --browser probe read 43 --page-size 120 --full --max-chars 500`,
+    );
+    expect(batch.payload.data.map(({ tabId }: { tabId: number }) => tabId)).toEqual([42]);
+  });
+
   test('preserves code and nested link labels while removing only destinations', async () => {
     const expected =
       '```\nconst x = "[name](type)";\n```\n\nUse `[inline](type)` and `` `[ticks](type)` ``.\n\nAlpha and Label \\[extra\\] and Titled.';

@@ -1443,20 +1443,13 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const guardUrls: string[] = [];
           const guardTabs: GuardTab[] = [];
           let text = '';
-          let nextCommand: string | undefined;
-          let remaining: string | undefined;
-          for (let index = 0; index < ids.length; index++) {
-            if (nextCommand) {
-              remaining = readCommand(ids.slice(index), body, browser);
-              break;
-            }
-            const item = await readOne(ids[index], body.full === true, true);
+          let completePrefix: { text: string; tabCount: number; urlCount: number } | undefined;
+          for (const [index, id] of ids.entries()) {
+            const item = await readOne(id, body.full === true, true);
             const rendered = item.rendered!;
             const candidate = text ? `${text}\n\n${rendered.text}` : rendered.text;
-            if (jsonTextSize(candidate) > textCap) {
-              remaining = readCommand(ids.slice(index), body, browser);
-              break;
-            }
+            const candidateSize = jsonTextSize(candidate);
+            if (candidateSize > textCap) break;
             // Keep only response metadata after each converted page is rendered.
             items.push({
               id: item.id,
@@ -1467,13 +1460,28 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             guardUrls.push(item.page.url, ...item.sourceUrls);
             guardTabs.push({ id: item.id, url: item.page.url, documentEpoch: item.documentEpoch });
             text = candidate;
-            nextCommand = rendered.nextCommand;
+            if (index + 1 < ids.length) {
+              const remaining = readCommand(ids.slice(index + 1), body, browser);
+              const suffix =
+                rendered.nextCommand === remaining
+                  ? ''
+                  : `\n\n${rendered.nextCommand ? 'also' : 'next'}: ${remaining}`;
+              if (candidateSize + jsonTextSize(suffix) <= textCap)
+                completePrefix = {
+                  text: candidate + suffix,
+                  tabCount: items.length,
+                  urlCount: guardUrls.length,
+                };
+            }
+            if (rendered.nextCommand) break;
           }
-          if (remaining && nextCommand !== remaining) {
-            const combined = `${text}\n\n${nextCommand ? 'also' : 'next'}: ${remaining}`;
-            if (jsonTextSize(combined) <= textCap) text = combined;
-            else
-              text = withNext(
+          if (items.length < ids.length) {
+            items.length = completePrefix?.tabCount ?? 0;
+            guardTabs.length = items.length;
+            guardUrls.length = completePrefix?.urlCount ?? 0;
+            text =
+              completePrefix?.text ??
+              withNext(
                 '',
                 readCommand(
                   ids,

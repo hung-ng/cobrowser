@@ -2612,6 +2612,41 @@ test.describe.serial('core loop', () => {
     }
   });
 
+  test('matches tabs using credential-free titles and URLs', async () => {
+    const page = await context.newPage();
+    try {
+      await page.goto(
+        `http://synthetic-tab-authority:fixture@credentials.test:${port}/filter-public-path`,
+      );
+      await page.evaluate(() => {
+        document.title =
+          'Filter example https://synthetic-title-authority:fixture@example.test/title';
+      });
+      const before = await invariant();
+      for (const [match, expected] of [
+        ['synthetic-tab-authority', 0],
+        ['synthetic-title-authority', 0],
+        ['credentials.test filter-public-path filter example', 1],
+      ] as const) {
+        const cliResult = JSON.parse(
+          (await command('--browser', 'chromium', 'tabs', '--match', match, '--json')).stdout,
+        );
+        const socketResult = await helperRequest('tabs', { match });
+        const [rpc] = await mcp({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'list_tabs', arguments: { match } },
+        });
+        for (const data of [cliResult.data, socketResult.data, rpc.result.structuredContent.data])
+          expect.soft(data.tabs, match).toHaveLength(expected);
+      }
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+    }
+  });
+
   test('guards a tab with credentials and a long URL without redacting its identity', async () => {
     const page = await context.newPage();
     try {
