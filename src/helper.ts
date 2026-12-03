@@ -380,7 +380,8 @@ function tabsCommand(offset: number, params: RequestBody, browser: string): stri
     if (String(params.match).startsWith('--')) args.push(`--match=${match}`);
     else args.push('--match', match);
   }
-  if (params.since) args.push('--since', commandArg(params.since));
+  const since = params.since ?? (params.sinceMs === undefined ? undefined : `${params.sinceMs}ms`);
+  if (since !== undefined) args.push('--since', commandArg(since));
   if (params.window !== undefined) args.push('--window', commandArg(params.window));
   if (params.active) args.push('--active');
   if (params.limit !== undefined) args.push('--limit', commandArg(params.limit));

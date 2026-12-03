@@ -408,7 +408,8 @@ test.describe('public continuations', () => {
       context,
     );
     for (const listener of onReplaced.listeners) listener(42, 41);
-    restoreOpenTimes({ 41: replacedTabOpenedAt });
+    const now = Date.now();
+    restoreOpenTimes({ 41: replacedTabOpenedAt, 43: now - 1_000, 45: now - 2_000 });
     await expect
       .poll(async () => {
         try {
@@ -437,6 +438,16 @@ test.describe('public continuations', () => {
     expect(result.data.tabs).toEqual(
       expect.arrayContaining([expect.objectContaining({ id: 42, openedAt: replacedTabOpenedAt })]),
     );
+  });
+
+  test('keeps a socket millisecond filter when following its tab list in the CLI', async () => {
+    const first = (await rawRequest('tabs', { sinceMs: 3_600_000, limit: 1 })).payload;
+    expect(first.data.tabs).toMatchObject([{ id: 43 }]);
+    const { next } = splitContinuation(first.text);
+    expect(next).toBeDefined();
+    const second = await followJson(next!);
+    expect(second.data.tabs).toMatchObject([{ id: 45 }]);
+    expect(splitContinuation(second.text).next).toBeUndefined();
   });
 
   for (const cap of [64, 90, 100, 110, 120, 180, 350]) {

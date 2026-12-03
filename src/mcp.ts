@@ -6,7 +6,7 @@ import {
   VERSION,
 } from './shared/constants.js';
 import { MAX_SECTION_NUMBER_CHARS } from './shared/sections.js';
-import { parseDuration } from './shared/duration.js';
+import { DURATION_PATTERN, parseDuration } from './shared/duration.js';
 import { capContinuationText, capText, jsonTextSize } from './shared/paging.js';
 import { redactEmbeddedUrls } from './shared/url.js';
 
@@ -51,7 +51,7 @@ const maxCharsSchema = {
   minimum: MIN_MCP_RESPONSE_CHARS,
   maximum: Number.MAX_SAFE_INTEGER,
 };
-const sinceSchema = { type: 'string', pattern: '^\\d+(?:\\.\\d+)?[smhd]$' };
+const sinceSchema = { type: 'string', pattern: DURATION_PATTERN.source };
 
 function schemaTypeMatches(value: unknown, type: string): boolean {
   if (type === 'object')

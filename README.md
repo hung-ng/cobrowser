@@ -7,11 +7,16 @@ cobrowser lets an agent read the tabs in the browser you already use. It uses a 
 Build from source with Node.js 22.12 or later while the npm package is unpublished. Once installed, cobrowser runs on Node.js 20 or later.
 
 ```sh
-git clone https://github.com/hung-ng/cobrowser.git
-cd cobrowser
-npm ci
-cobrowser_package=$(npm pack --silent) && npm install -g "./$cobrowser_package"
-cobrowser setup --browser arc
+git clone https://github.com/hung-ng/cobrowser.git &&
+  cd cobrowser &&
+  npm ci &&
+  (
+    cobrowser_package_dir=$(mktemp -d) &&
+      trap 'rm -rf "$cobrowser_package_dir"' EXIT &&
+      cobrowser_package=$(npm pack --silent --pack-destination "$cobrowser_package_dir") &&
+      npm install -g "$cobrowser_package_dir/$cobrowser_package"
+  ) &&
+  cobrowser setup --browser arc
 ```
 
 Setup installs the helper and launcher under `~/.cobrowser` and writes the native host manifest to the browser's native-messaging directory. Load the printed extension folder once from the browser's extensions page. After that, the browser starts the helper whenever it needs it.

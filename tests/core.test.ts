@@ -23,6 +23,7 @@ import {
   normalizeDenylistPattern,
 } from '../src/shared/denylist.js';
 import { filterTabs } from '../src/shared/filters.js';
+import { parseDuration } from '../src/shared/duration.js';
 import { shellCommandArg } from '../src/shared/command.js';
 import { NativeFrameDecoder, encodeFrame } from '../src/shared/native.js';
 import {
@@ -96,6 +97,13 @@ describe('filters', () => {
     const result = filterTabs(tabs, { sinceMs: 15, now: 30 });
 
     expect(result.map((tab) => tab.id)).toEqual([3]);
+  });
+
+  it('round-trips the full range of socket millisecond filters as durations', () => {
+    expect(parseDuration('0ms')).toBe(0);
+    expect(parseDuration(`${Number.MAX_SAFE_INTEGER}ms`)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() => parseDuration(`${Number.MAX_SAFE_INTEGER + 1}ms`)).toThrow();
+    expect(() => parseDuration('0.5ms')).toThrow();
   });
 
   it('filters the front window and active tabs', () => {
