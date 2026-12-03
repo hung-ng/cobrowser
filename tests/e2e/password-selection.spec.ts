@@ -4,6 +4,7 @@ import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/prom
 import { execFile, spawn } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { CobrowserClient } from '../../src/client.js';
 
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
@@ -202,7 +203,7 @@ async function check(protocol: Protocol, expected: string | undefined) {
   expect(await view()).toEqual(before);
   const frames = (await nativeFrames()).slice(nativeBefore);
   const replies = frames.filter((frame) => frame.method === 'selection');
-  expect(replies).toHaveLength(1);
+  expect(replies, `${protocol} selection status: ${result.error?.code ?? 'ok'}`).toHaveLength(1);
   if (expected === undefined) {
     expect(result).toMatchObject({ ok: false, error: { code: 'DENIED' } });
     expect(replies[0]!.message).toMatchObject({ ok: false, error: { code: 'DENIED' } });
@@ -281,8 +282,14 @@ window.selectionRoots = {light,open,closed,nested};
       async (url) => (await chrome.tabs.query({})).find((tab) => tab.url === url)!.id!,
       target.url(),
     );
+    const client = new CobrowserClient({
+      home,
+      browser: 'chromium',
+      timeoutMs: 500,
+      responseTimeoutMs: 500,
+    });
     await expect
-      .poll(async () => (await nativeFrames()).some(({ message }) => message.event === 'hello'))
+      .poll(async () => (await client.request('tabs', { limit: 1 }).catch(() => undefined))?.ok)
       .toBe(true);
   });
 

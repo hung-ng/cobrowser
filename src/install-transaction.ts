@@ -20,28 +20,38 @@ function isMissing(error: unknown): boolean {
 
 export async function physicalPath(
   file: string,
-  options: { followDanglingLinks?: boolean } = {},
+  followMissingTarget?: 'file' | 'directory',
 ): Promise<string> {
   try {
-    return await fsp.realpath(file);
+    const resolved = await fsp.realpath(file);
+    if (followMissingTarget === 'file' && !(await fsp.stat(file)).isFile())
+      throw new Error('The agent config target must be a regular file.');
+    return resolved;
   } catch (error) {
     if (!isMissing(error)) throw error;
     const parent = path.dirname(file);
     const name = path.basename(file);
-    if (parent === file || name === '..') throw error;
+    if (
+      parent === file ||
+      name === '..' ||
+      (followMissingTarget === 'file' && (file.endsWith(path.sep) || name === '.'))
+    )
+      throw error;
+    // A trailing separator makes lstat follow the final link.
+    const entry = followMissingTarget === 'directory' ? file.replace(/\/+$/, '') : file;
     const stat = await fsp
-      .lstat(file)
+      .lstat(entry)
       .catch((cause) => (isMissing(cause) ? undefined : Promise.reject(cause)));
     if (stat) {
-      if (!options.followDanglingLinks || !stat.isSymbolicLink())
+      if (!followMissingTarget || !stat.isSymbolicLink())
         throw new Error(`The path ${file} is a broken link; fix it and run setup again.`);
-      const link = await fsp.readlink(file);
+      const link = await fsp.readlink(entry);
       const target = path.isAbsolute(link)
         ? link
         : `${await fsp.realpath(parent)}${path.sep}${link}`;
-      return physicalPath(target, options);
+      return physicalPath(target, followMissingTarget);
     }
-    return path.join(await physicalPath(parent, options), name);
+    return path.join(await physicalPath(parent, followMissingTarget && 'directory'), name);
   }
 }
 

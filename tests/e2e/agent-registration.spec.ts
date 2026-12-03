@@ -502,6 +502,42 @@ for (const agent of ['claude', 'codex'] as const) {
   });
 }
 
+test('leaves missing directory targets alone when resolving an agent config', async () => {
+  const f = await fixture(['claude']);
+  try {
+    for (const suffix of ['/', '/.']) {
+      const target = path.join(f.directory, 'missing-directory');
+      const link = f.files.claude;
+      await symlink(target + suffix, link);
+      expect((await f.setup()).stdout).toContain('Could not update the claude MCP registration');
+      expect((await lstat(link)).isSymbolicLink()).toBe(true);
+      await expect(lstat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+      await rm(link);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('creates a missing config directory through a chain of directory symlinks', async () => {
+  const f = await fixture(['claude']);
+  try {
+    const link = path.join(f.directory, 'config-link');
+    const alias = path.join(f.directory, 'config-directory-alias');
+    const target = path.join(f.directory, 'dotfiles', 'claude');
+    await symlink(target + '/', alias);
+    await symlink(alias + '/', link);
+    f.env.CLAUDE_CONFIG_DIR = link;
+    expect((await f.setup()).stdout).toContain('claude MCP registration updated');
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect((await lstat(alias)).isSymbolicLink()).toBe(true);
+    expect((await lstat(target)).isDirectory()).toBe(true);
+    expect((await f.doctor()).lines).toContain('ok claude MCP registration is current');
+  } finally {
+    await f.close();
+  }
+});
+
 test('keeps Codex policy tables, comments and a disabled server during an upgrade', async () => {
   const f = await fixture(['codex']);
   try {
