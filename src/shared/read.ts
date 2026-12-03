@@ -46,12 +46,25 @@ const FEED_HOSTS =
 const LINK_BLOCKS =
   'address, article, aside, blockquote, dd, div, dl, dt, fieldset, figcaption, figure, footer, ' +
   'form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, li, main, menu, nav, ol, p, pre, section, summary, table, ul';
+const HTML_HEADINGS = [
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+] satisfies (keyof HTMLElementTagNameMap)[];
+const HTML_HEADING_SELECTOR = HTML_HEADINGS.join(', ');
+
+function escapeHeadingEnd(content: string): string {
+  return content.replace(/(^|[ \t])(?=#+[ \t]*$)/, '$1\\');
+}
 
 export function convertSnapshot(snapshot: PageSnapshot, full = false): ConvertedPage {
   const { document } = parseHTML(snapshot.html);
   for (const selector of ['script', 'style', 'noscript', 'svg', 'iframe'])
     document.querySelectorAll(selector).forEach((node) => node.remove());
-  for (const lineBreak of document.querySelectorAll(':is(h1, h2, h3, h4, h5, h6) br'))
+  for (const lineBreak of document.querySelectorAll(`:is(${HTML_HEADING_SELECTOR}) br`))
     lineBreak.replaceWith(' ');
   let content = document.body?.innerHTML ?? snapshot.html;
   if (!full) {
@@ -87,6 +100,13 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     return alt ? `[image: ${formatAlt(alt)}]` : '';
   }
   turndown.use(gfm);
+  turndown.addRule('heading', {
+    filter: HTML_HEADINGS,
+    replacement: (content, node) => {
+      const marker = '#'.repeat(Number(node.nodeName.slice(1)));
+      return `\n\n${marker} ${escapeHeadingEnd(content)}\n\n`;
+    },
+  });
   turndown.addRule('disclosureSummary', {
     filter: (node) => node.nodeName === 'SUMMARY' && node.parentElement?.nodeName === 'DETAILS',
     replacement: (content) => `\n\n${content}\n\n`,
@@ -137,9 +157,13 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
         .replace(/\n\s*/g, '\n')
         .replace(/[\\"]/g, '\\$&');
       const target = title ? `${destination} "${title}"` : destination;
+      const label =
+        content.trimEnd().endsWith('#') && node.closest(HTML_HEADING_SELECTOR)
+          ? escapeHeadingEnd(content)
+          : content;
       return node.querySelector(LINK_BLOCKS)
         ? `\n\n${content.trim()}\n\n[](${target})\n\n`
-        : `[${content}](${target})`;
+        : `[${label}](${target})`;
     },
   });
   turndown.addRule('linkedTable', {

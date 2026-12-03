@@ -746,6 +746,26 @@ async function copyToClipboard(value: string): Promise<boolean> {
 
 type RunDirectoryState = 'absent' | 'ready' | 'permissions' | 'invalid';
 
+async function helperLogsAvailable(directory: string): Promise<boolean> {
+  const entry = await fsp.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!entry)
+    return fsp.access(path.dirname(directory), fs.constants.W_OK | fs.constants.X_OK).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
+    );
+  const stat = entry.isSymbolicLink() ? await fsp.stat(directory) : entry;
+  const uid = process.geteuid?.();
+  if (!stat.isDirectory() || (uid !== 0 && stat.uid !== uid)) return false;
+  // The helper can chmod an owned directory when access fails with EACCES.
+  return fsp.access(directory, fs.constants.W_OK).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => error.code === 'EACCES',
+  );
+}
+
 async function inspectRunDirectory(directory: string): Promise<RunDirectoryState> {
   const entry = await fsp.lstat(directory).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
@@ -1165,6 +1185,12 @@ export async function doctor(): Promise<DoctorResult> {
   }
   if (!(await inspectAgentRegistration('claude', runtime, setupCommand, lines))) ok = false;
   if (!(await inspectAgentRegistration('codex', runtime, setupCommand, lines))) ok = false;
+  const logs = path.join(root, 'logs');
+  const logsAvailable = await helperLogsAvailable(logs).catch(() => false);
+  if (!logsAvailable) {
+    lines.push(`fix restore a directory you own at ${logs} so browser helpers can start`);
+    ok = false;
+  }
   const installedRevision = extensionReady
     ? extensionBuildRevision(path.dirname(extension))
     : undefined;
@@ -1185,8 +1211,9 @@ export async function doctor(): Promise<DoctorResult> {
         : (await fsp.readdir(run)).filter(
             (file) => file.endsWith('.sock') && isSimpleBrowserName(file.slice(0, -5)),
           );
-    if (!sockets.length) lines.push('info no helper is running, open a configured browser');
-    else {
+    if (!sockets.length) {
+      if (logsAvailable) lines.push('info no helper is running, open a configured browser');
+    } else {
       for (const socket of sockets) {
         const browser = socket.slice(0, -5);
         const socketPath = path.join(run, socket);
@@ -1232,9 +1259,9 @@ export async function doctor(): Promise<DoctorResult> {
       }
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      lines.push('info no helper is running, open a configured browser');
-    else {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (logsAvailable) lines.push('info no helper is running, open a configured browser');
+    } else {
       lines.push(`fix check access to the helper run directory at ${run}`);
       ok = false;
     }

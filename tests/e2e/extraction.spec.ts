@@ -36,7 +36,7 @@ const exportedCode = [
   '',
   '<table><tr><td>Cell&#27; text</td></tr></table> [After](https://example.test/after-table) **the table**.',
   '',
-  '## Actual',
+  '## Actual ###',
   'Actual answer.',
   '',
   '# Other',
@@ -55,6 +55,10 @@ const quoteFixtures = {
 };
 const fixtures: Record<string, string> = {
   code: `<h1>Code sample</h1><pre><code>${code}</code></pre>${ordinary}`,
+  headingHashes:
+    '<h1>Issue #</h1><p>Incident fields.</p><h2>Order <em>reference</em> ##</h2>' +
+    '<p>Reference details.</p><h3>Ticket <a href="/reference">#</a></h3><p>Linked detail.</p>' +
+    '<h1>C# examples</h1><p>Static examples.</p>',
   codeBreaks:
     '<h1>Code lines</h1><pre><code class="language-js"><span>const limit = 8;</span>' +
     '<br><br><span>return limit;</span><br>  ```<br>[example](/sample)</code></pre>' +
@@ -580,9 +584,35 @@ test.describe('extraction correctness', () => {
       const found = await call(seam, 'find', { id: ids.exported, query: 'Actual answer.' });
       expect(found.data.matches).toEqual([{ line: 'Actual answer.', section: '1.1' }]);
       const selected = await call(seam, 'read', { id: ids.exported, section: '1.1' });
-      expect(selected.text).toContain('## Actual\nActual answer.');
+      expect(selected.text).toContain('## Actual ###\nActual answer.');
       expect(selected.text).not.toContain('literal heading');
       expect(selected.text).not.toContain('Other answer.');
+    });
+
+    test(`${seam} preserves literal final hashes in HTML headings`, async () => {
+      const id = ids.headingHashes;
+      const plain = await call(seam, 'read', { id });
+      expect(plain.text).toContain(String.raw`# Issue \#`);
+      expect(plain.text).toContain(String.raw`## Order _reference_ \##`);
+      expect(plain.text).toContain(String.raw`### Ticket \#`);
+      expect(plain.data.sections).toMatchObject([
+        { number: '1', title: String.raw`Issue \#` },
+        { number: '1.1', title: String.raw`Order _reference_ \##` },
+        { number: '1.1.1', title: String.raw`Ticket \#` },
+        { number: '2', title: 'C# examples' },
+      ]);
+      const linked = await call(seam, 'read', { id, full: true, links: true });
+      expect(linked.text).toContain(String.raw`### Ticket [\#](/reference)`);
+
+      for (const [line, section] of [
+        ['Issue #', '1'],
+        ['Order reference ##', '1.1'],
+        ['Ticket #', '1.1.1'],
+        ['C# examples', '2'],
+      ]) {
+        const found = await call(seam, 'find', { id, query: line });
+        expect(found.data.matches).toEqual([{ line, section }]);
+      }
     });
 
     test(`${seam} preserves code whitespace and literal Markdown`, async () => {

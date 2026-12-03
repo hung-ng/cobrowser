@@ -1078,6 +1078,66 @@ test('doctor reports non-socket entries at helper socket paths', async () => {
   });
 });
 
+test('doctor diagnoses when the log path prevents the installed helper from starting', async () => {
+  await withInstall(async (install) => {
+    const logs = path.join(install.home, 'logs');
+    const archive = path.join(install.root, 'archive', 'logs');
+    const launch = () => {
+      const helper = exec(path.join(install.home, 'hosts/original'), [], {
+        cwd: install.root,
+        env: { ...process.env, HOME: path.join(install.root, 'user'), NODE_OPTIONS: '' },
+        timeout: 5_000,
+      });
+      helper.child.stdin?.end();
+      return helper;
+    };
+    const assertObstruction = async () => {
+      await expect(launch()).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining(logs),
+      });
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(1);
+      expect(JSON.parse(doctor.stdout).lines).toContain(
+        `fix restore a directory you own at ${logs} so browser helpers can start`,
+      );
+      expect(doctor.stdout).not.toContain('open a configured browser');
+    };
+
+    expect(await exists(logs)).toBe(false);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+
+    if (process.getuid?.() !== 0) {
+      await mkdir(path.join(install.home, 'run'), { mode: 0o700 });
+      await chmod(install.home, 0o500);
+      try {
+        await assertObstruction();
+      } finally {
+        await chmod(install.home, 0o700);
+      }
+      expect(await exists(logs)).toBe(false);
+    }
+
+    await symlink(archive, logs, 'dir');
+    await assertObstruction();
+    expect((await lstat(logs)).isSymbolicLink()).toBe(true);
+    expect(await exists(archive)).toBe(false);
+
+    await mkdir(archive, { recursive: true, mode: 0o700 });
+    await chmod(archive, 0);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+    await expect(launch()).resolves.toMatchObject({ stdout: '' });
+    expect(await readFile(path.join(archive, 'helper-original.log'), 'utf8')).toContain(
+      'listening on',
+    );
+
+    await rm(logs);
+    await writeFile(logs, 'Keep this file.');
+    await assertObstruction();
+    expect(await readFile(logs, 'utf8')).toBe('Keep this file.');
+  });
+});
+
 const corruptions: [string, (manifest: any) => void][] = [
   [
     'missing extension name',
