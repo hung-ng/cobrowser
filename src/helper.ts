@@ -395,6 +395,7 @@ function tabsCommand(offset: number, params: RequestBody, browser: string): stri
   if (params.limit !== undefined) args.push('--limit', commandArg(params.limit));
   args.push('--offset', String(offset));
   if (params.maxChars !== undefined) args.push('--max-chars', commandArg(params.maxChars));
+  if (!params.textOnly) args.push('--json');
   return args.join(' ');
 }
 
@@ -675,15 +676,17 @@ function windowParam(value: unknown): number | 'front' | undefined {
 }
 
 function formatRead(
-  tab: TabInfo,
+  tab: GuardedTabInfo,
   page: ConvertedPage,
+  documentEpoch: string,
   params: RequestBody,
   note: string,
   browser: string,
 ): RenderedRead {
   const sections = flattenSections(page.sections);
   const sectionCount = sections.some((section) => section.level > 0) ? sections.length : 0;
-  const title = oneLine(page.title || tab.title || '(untitled)');
+  const tabTitle = tab.documentEpoch === documentEpoch ? tab.title : undefined;
+  const title = oneLine(page.title || tabTitle || '(untitled)');
   const url = safeUrl(page.url);
   const header = `## ${tab.id} · ${siteForUrl(url)} · ${title}\n${url}\n${page.words.toLocaleString()} words · ${sectionCount} sections`;
   const budget = responseTextBudget(params);
@@ -1114,12 +1117,22 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           } else if (parsedSince !== undefined) body.sinceMs = parsedSince;
           body.window = windowParam(body.window);
           body.active = optionalBoolean(body.active, 'active');
+          body.textOnly = optionalBoolean(body.textOnly, 'textOnly');
           const offset = integerParam(body.offset, 'offset', 0, 0);
           const limit = integerParam(body.limit, 'limit', 50, 1, 200);
-          const maxChars = responseCap(body);
+          const maxChars = maxCharsFor(body.maxChars);
           const budget = responseTextBudget(body);
-          const textCap = budget.available;
-          const result = await extensionRequest('tabs', body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const socketCap = responseCap(body);
+          const pageCap = body.textOnly
+            ? socketCap
+            : Math.min(socketCap, maxChars - structuredOverhead);
+          const result = await extensionRequest('tabs', {});
           assertRequestActive();
           const tabs = result.tabs as TabInfo[];
           const selected = filterTabs(
@@ -1130,49 +1143,65 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const continuationParams =
             body.window === 'front' ? { ...body, window: result.frontWindowId } : body;
           const visible = selected.slice(offset, offset + limit);
-          const render = () => {
-            const end = offset + visible.length;
-            const next =
-              end < selected.length ? tabsCommand(end, continuationParams, browser) : undefined;
-            return (
+          const render = (page: TabInfo[], params = continuationParams) => {
+            const end = offset + page.length;
+            const next = end < selected.length ? tabsCommand(end, params, browser) : undefined;
+            const text =
               [
-                ...visible.map(formatTabLine),
+                ...page.map(formatTabLine),
                 `${Math.min(end, selected.length)} of ${selected.length} tabs${result.hidden ? ` · ${result.hidden} hidden by denylist` : ''}`,
-              ].join('\n') + (next ? `\n\nmore: ${next}` : '')
-            );
-          };
-          let text = render();
-          while (visible.length && jsonTextSize(text) > textCap) {
-            visible.pop();
-            text = render();
-          }
-          if (!visible.length && offset < selected.length)
-            text = withNext(
-              'The character cap is too small to list a tab.',
-              tabsCommand(
-                offset,
-                {
-                  ...continuationParams,
-                  maxChars: continuationMaxChars(maxCharsFor(body.maxChars)),
-                },
-                browser,
-              ),
-              budget,
-            );
-          else text = capText(text, textCap).text;
-          const payload = capResponse(
-            {
+              ].join('\n') + (next ? `\n\nmore: ${next}` : '');
+            return {
               ok: true,
               text,
-              data: {
-                tabs: visible.map(compactTab),
-                count: selected.length,
-                hidden: result.hidden || 0,
-                total: selected.length,
-              },
-            },
-            maxChars,
-          );
+              data: body.textOnly
+                ? undefined
+                : {
+                    tabs: page.map(compactTab),
+                    count: selected.length,
+                    hidden: result.hidden || 0,
+                    total: selected.length,
+                  },
+            };
+          };
+          let payload = render(visible);
+          while (visible.length && JSON.stringify(payload).length > pageCap) {
+            visible.pop();
+            payload = render(visible);
+          }
+          if (!visible.length) {
+            if (offset < selected.length) {
+              const firstPage = render([selected[offset]], {
+                ...continuationParams,
+                maxChars: Number.MAX_SAFE_INTEGER,
+              });
+              const retryCap = Math.min(
+                Number.MAX_SAFE_INTEGER,
+                maxChars - pageCap + JSON.stringify(firstPage).length,
+              );
+              const retry = tabsCommand(
+                offset,
+                { ...continuationParams, maxChars: retryCap },
+                browser,
+              );
+              if (jsonTextSize(`\n\nnext: ${retry}`) <= budget.available) {
+                payload.text = withNext(
+                  'The character cap is too small to list a tab.',
+                  retry,
+                  budget,
+                );
+              } else {
+                const advice = `Raise maxChars to ${retryCap} and retry.`;
+                payload.text =
+                  jsonTextSize(advice) <= budget.available
+                    ? advice
+                    : capText(`Raise maxChars to ${retryCap}.`, budget.available).text;
+              }
+            } else {
+              payload.text = capText(payload.text, budget.available).text;
+            }
+            if (JSON.stringify(payload).length > pageCap) payload.data = undefined;
+          }
           await ensureActive(
             visible.map((tab) => tab.url),
             visible.map((tab) => ({
@@ -1278,7 +1307,9 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             documentEpoch,
             reloaded,
             note,
-            rendered: render ? formatRead(tab, page, body, note, browser) : undefined,
+            rendered: render
+              ? formatRead(tab, page, documentEpoch, body, note, browser)
+              : undefined,
           };
         };
         if (command === 'read') {

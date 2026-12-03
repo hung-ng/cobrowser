@@ -333,6 +333,14 @@ function toolTextResponse(
   return response(id, { ...(isError ? { isError } : {}), content: [{ type: 'text', text }] });
 }
 
+function toolStructuredResponse(
+  id: string | number | null | undefined,
+  text: string,
+  data: unknown,
+): string {
+  return response(id, { content: [{ type: 'text', text }], structuredContent: { data } });
+}
+
 function boundedTextResponse(
   text: string,
   maxChars: number,
@@ -365,13 +373,8 @@ function boundedToolResponse(
   maxChars: number,
 ): string {
   const text = typeof result.text === 'string' ? result.text : '';
-  const withData = (value: string) =>
-    response(id, {
-      content: [{ type: 'text', text: value }],
-      structuredContent: { data: result.data ?? null },
-    });
   const withoutData = (value: string) => toolTextResponse(id, value);
-  const full = withData(text);
+  const full = toolStructuredResponse(id, text, result.data ?? null);
   if (full.length <= maxChars) return full;
   const noData = withoutData(text);
   if (noData.length <= maxChars) return noData;
@@ -531,7 +534,10 @@ export async function runMcp(browser?: string): Promise<void> {
             });
           }
         }
-        result = await requestBrowser('tabs', commandArgs);
+        const structuredResponseOverhead =
+          toolStructuredResponse(request.id, '', null).length -
+          JSON.stringify({ ok: true, text: '', data: null }).length;
+        result = await requestBrowser('tabs', { ...commandArgs, structuredResponseOverhead });
       } else if (name === 'read_tab')
         result = await requestBrowser('read', {
           ...commandArgs,

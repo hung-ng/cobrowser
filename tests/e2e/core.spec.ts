@@ -601,14 +601,17 @@ test.describe.serial('core loop', () => {
       for (const transport of ['socket', 'json', 'mcp']) {
         const before = await invariant();
         const seen: number[] = [];
+        const maxChars = 650;
         let offset = 0;
         for (let attempt = 0; attempt < 10; attempt++) {
-          const args = { match: 'capped-tabs-', offset, maxChars: 360 };
+          const args = { match: 'capped-tabs-', offset, maxChars };
           let text: string;
+          let data;
           if (transport === 'socket') {
             const result = await helperRequest('tabs', args);
-            expect(JSON.stringify(result).length).toBeLessThanOrEqual(360);
+            expect(JSON.stringify(result).length).toBeLessThanOrEqual(maxChars);
             text = String(result.text || '');
+            data = result.data;
           } else if (transport === 'json') {
             const result = await command(
               '--browser',
@@ -619,11 +622,13 @@ test.describe.serial('core loop', () => {
               '--offset',
               String(offset),
               '--max-chars',
-              '360',
+              String(maxChars),
               '--json',
             );
-            expect(result.stdout.length).toBeLessThanOrEqual(360);
-            text = JSON.parse(result.stdout).text;
+            expect(result.stdout.length).toBeLessThanOrEqual(maxChars);
+            const parsed = JSON.parse(result.stdout);
+            text = parsed.text;
+            data = parsed.data;
           } else {
             const [result] = await mcp({
               jsonrpc: '2.0',
@@ -631,13 +636,15 @@ test.describe.serial('core loop', () => {
               method: 'tools/call',
               params: { name: 'list_tabs', arguments: args },
             });
-            expect(JSON.stringify(result).length).toBeLessThanOrEqual(360);
+            expect(JSON.stringify(result).length).toBeLessThanOrEqual(maxChars);
             text = result.result.content[0].text;
+            data = result.result.structuredContent.data;
           }
           const rows = [...text.matchAll(/^(\d+)\s+[*z ]+\s*article\.test/gm)].map((match) =>
             Number(match[1]),
           );
           expect(rows.length).toBeGreaterThan(0);
+          expect(data.tabs.map(({ id }: { id: number }) => id)).toEqual(rows);
           seen.push(...rows);
           const next = /more: cobrowser --browser chromium tabs .*--offset (\d+)/.exec(text);
           if (!next) break;
@@ -1426,6 +1433,79 @@ test.describe.serial('core loop', () => {
       delayedRelease?.();
       delayedRelease = undefined;
       await loading.close();
+    }
+  });
+
+  test('uses the loaded document title for a read started during navigation', async () => {
+    type ReadFixture = typeof globalThis & {
+      untitledRead?: { reads: number; restore: () => void };
+    };
+    const page = await context.newPage();
+    const previous = url('article.test', '/guard-race');
+    const destination = url('article.test', '/untitled-after-wait');
+    let markRequested!: () => void;
+    const requested = new Promise<void>((resolve) => {
+      markRequested = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route(destination, async (route) => {
+      markRequested();
+      await released;
+      await route.fulfill({ contentType: 'text/html', body: '<p>New untitled document.</p>' });
+    });
+    let navigation: Promise<unknown> | undefined;
+    let read: Promise<unknown> | undefined;
+    const serviceWorker = await worker();
+    try {
+      await page.goto(previous);
+      const id = await serviceWorker.evaluate(async (href) => {
+        return (await chrome.tabs.query({ url: href }))[0].id!;
+      }, previous);
+      navigation = page.goto(destination);
+      void navigation.catch(() => undefined);
+      await requested;
+      const pending = await serviceWorker.evaluate((tabId) => chrome.tabs.get(tabId), id);
+      expect(pending).toMatchObject({ status: 'loading', title: 'Guard race', url: previous });
+      await serviceWorker.evaluate((tabId) => {
+        const scope = globalThis as ReadFixture;
+        const get = chrome.tabs.get;
+        const state = {
+          reads: 0,
+          restore() {
+            chrome.tabs.get = get;
+            delete scope.untitledRead;
+          },
+        };
+        scope.untitledRead = state;
+        chrome.tabs.get = (async (target: number) => {
+          const tab = await get(target);
+          if (target === tabId) state.reads++;
+          return tab;
+        }) as typeof chrome.tabs.get;
+      }, id);
+      const response = helperRequest('read', { id });
+      read = response;
+      void response.catch(() => undefined);
+      await expect
+        .poll(() => serviceWorker.evaluate(() => (globalThis as ReadFixture).untitledRead?.reads))
+        .toBeGreaterThanOrEqual(3);
+      release();
+      await navigation;
+      const before = await invariant();
+      const result = await response;
+      expect(result).toMatchObject({ ok: true });
+      expect(result.text).toContain('New untitled document.');
+      expect(result.text).toContain('(untitled)');
+      expect(result.text).not.toContain('Guard race');
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      release();
+      await page.close();
+      await read?.catch(() => undefined);
+      await serviceWorker.evaluate(() => (globalThis as ReadFixture).untitledRead?.restore());
     }
   });
 

@@ -243,10 +243,54 @@ test('a late config replacement failure rolls back all browser files', async () 
   });
 });
 
-test('failed rollback retains the previous file and reports recovery instructions', async () => {
+test('setup retries an interrupted registry replacement without losing custom browsers', async () => {
   await withInstall(async ({ root, home, run }) => {
-    const original = await readFile(path.join(home, 'config.json'), 'utf8');
-    const preload = await installFault(root, path.join(home, 'config.json'), true);
+    const otherHosts = path.join(root, 'other native hosts');
+    const installed = await run(previousSource, [
+      'setup',
+      '--browser',
+      'other',
+      '--native-hosts-dir',
+      otherHosts,
+    ]);
+    expect(installed.code, installed.stderr).toBe(0);
+
+    const configFile = path.join(home, 'config.json');
+    const fault = path.join(root, 'interrupt-registry-replacement.mjs');
+    await writeFile(
+      fault,
+      `import fs from 'node:fs/promises';
+import path from 'node:path';
+const rename = fs.rename;
+fs.rename = async (from, to) => {
+  if (to === ${JSON.stringify(configFile)} && path.basename(from) === 'staged')
+    process.kill(process.pid, 'SIGKILL');
+  return rename(from, to);
+};`,
+    );
+    await expect(run(currentSource, ['setup', '--browser', 'opera'], fault)).rejects.toMatchObject({
+      signal: 'SIGKILL',
+    });
+
+    const retried = await run(currentSource, ['setup', '--browser', 'opera']);
+    expect(retried.code, retried.stderr).toBe(0);
+    const config = JSON.parse(await readFile(configFile, 'utf8'));
+    expect(config.configuredBrowsers).toEqual(['opera', 'other']);
+    expect(config.nativeHosts).toContainEqual({ browser: 'other', directory: otherHosts });
+    for (const browser of ['opera', 'other'])
+      expect(await readFile(path.join(home, 'hosts', browser), 'utf8')).toContain(
+        `/runtime/${currentVersion}/helper.js`,
+      );
+    const doctor = await run(currentSource, ['doctor', '--json']);
+    expect(doctor.code, doctor.stdout).toBe(0);
+  });
+});
+
+test('failed rollback retains the previous file and reports recovery instructions', async () => {
+  await withInstall(async ({ root, home, operaHosts, run }) => {
+    const manifest = path.join(operaHosts, 'cobrowser.json');
+    const original = await readFile(manifest, 'utf8');
+    const preload = await installFault(root, manifest, true);
     const result = await run(currentSource, ['setup', '--browser', 'opera'], preload);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('restore');
@@ -257,10 +301,8 @@ test('failed rollback retains the previous file and reports recovery instruction
     const recoveryFile = path.join(home, recovery!);
     expect(result.stderr).toContain(recoveryFile);
     const journal = JSON.parse(await readFile(recoveryFile, 'utf8'));
-    const config = journal.files.find((file: { target: string }) =>
-      file.target.endsWith('/config.json'),
-    );
-    expect(await readFile(config.backup, 'utf8')).toBe(original);
+    const saved = journal.files.find((file: { target: string }) => file.target === manifest);
+    expect(await readFile(saved.backup, 'utf8')).toBe(original);
     expect(
       JSON.parse(await readFile(path.join(home, 'extension/manifest.json'), 'utf8')).version,
     ).toBe(previousVersion);

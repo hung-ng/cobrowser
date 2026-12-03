@@ -583,7 +583,8 @@ async function installSetup(
       { path: path.join(root, 'hosts', browser), kind: 'file' as const },
       { path: path.join(directory, 'cobrowser.json'), kind: 'file' as const },
     ]),
-    { path: config, kind: 'file' },
+    // A retry needs the saved browser directories even if this setup is interrupted.
+    { path: config, kind: 'file', keepUntilReplaced: true },
   ]);
   const messages: string[] = [];
   let reloadExtension = true;

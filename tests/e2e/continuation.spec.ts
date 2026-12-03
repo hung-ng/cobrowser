@@ -204,6 +204,17 @@ const tabs = new Map([
     },
   ],
 ]);
+for (let index = 1; index <= 50; index++) {
+  const id = 100 + index;
+  tabs.set(id, {
+    id,
+    windowId: 1,
+    active: false,
+    url: `https://docs.example.test/projects/${'platform-architecture-and-infrastructure/'.repeat(3)}design-notes-${index}/references`,
+    title: `Design notes ${index} | Platform architecture and infrastructure`,
+    status: 'complete',
+  });
+}
 const originalTabs = [...tabs.values()].map(({ id, active, windowId, url }) => ({
   id,
   active,
@@ -263,10 +274,10 @@ async function follow(command: string) {
 }
 
 async function followJson(command: string) {
-  return JSON.parse(await follow(`${command} --json`));
+  return JSON.parse(await follow(command.endsWith(' --json') ? command : `${command} --json`));
 }
 
-async function mcpRead(args: Record<string, unknown>) {
+async function mcpTool(name: string, args: Record<string, unknown>, id: string | number = 1) {
   const child = spawn(
     process.execPath,
     [path.join(root, 'dist/cli.js'), '--browser', 'probe', 'mcp'],
@@ -278,9 +289,9 @@ async function mcpRead(args: Record<string, unknown>) {
   child.stdin.end(
     JSON.stringify({
       jsonrpc: '2.0',
-      id: 1,
+      id,
       method: 'tools/call',
-      params: { name: 'read_tab', arguments: args },
+      params: { name, arguments: args },
     }) + '\n',
   );
   await once(child, 'exit');
@@ -290,6 +301,8 @@ async function mcpRead(args: Record<string, unknown>) {
   expect(JSON.stringify(response).length).toBeLessThanOrEqual(Number(args.maxChars ?? 20_000));
   return response.result;
 }
+
+const mcpRead = (args: Record<string, unknown>) => mcpTool('read_tab', args);
 
 async function readAllTabs(first: string, retry: (cap: number) => Promise<string>) {
   const pending = [first];
@@ -485,6 +498,64 @@ test.describe('public continuations', () => {
     const second = await followJson(next!);
     expect(second.data.tabs).toMatchObject([{ id: 45 }]);
     expect(splitContinuation(second.text).next).toBeUndefined();
+  });
+
+  test('keeps every structured tab row reachable at the default cap', async () => {
+    const match = 'Design notes';
+    const allIds = Array.from({ length: 50 }, (_, index) => 150 - index);
+    const socket = await rawRequest('tabs', { match });
+    expect(socket.body.length).toBeLessThanOrEqual(20_000);
+    const { stdout } = await cli('tabs', '--match', match, '--json');
+    expect(stdout.length).toBeLessThanOrEqual(20_000);
+    const rpc = await mcpTool('list_tabs', { match });
+    const longId = '"'.repeat(100);
+    const fullRpc = await mcpTool('list_tabs', { match, maxChars: 40_000 }, longId);
+    const exactCap = JSON.stringify({ jsonrpc: '2.0', id: longId, result: fullRpc }).length - 1;
+    const nearLimit = await mcpTool('list_tabs', { match, maxChars: exactCap }, longId);
+    for (const source of [
+      socket.payload,
+      JSON.parse(stdout),
+      { text: rpc.content[0].text, data: rpc.structuredContent?.data },
+      { text: nearLimit.content[0].text, data: nearLimit.structuredContent?.data },
+    ]) {
+      const ids: number[] = [];
+      let page = source;
+      expect(splitContinuation(page.text).next).toBeDefined();
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const text = String(page.text);
+        const rows = page.data.tabs.map(({ id }: { id: number }) => id);
+        expect(rows.length).toBeGreaterThan(0);
+        expect(rows).toEqual(
+          [...text.matchAll(/^(\d+)\s+.*docs\.example\.test/gm)].map(([, id]) => Number(id)),
+        );
+        ids.push(...rows);
+        const { next } = splitContinuation(text);
+        if (!next) break;
+        expect(next).toContain("--match 'Design notes'");
+        expect(next).toMatch(/ --json$/);
+        expect(next).toMatch(new RegExp(`--offset ${ids.length}( |$)`));
+        page = await followJson(next);
+      }
+      expect(ids).toEqual(allIds);
+    }
+    const plain = await cli('tabs', '--match', match);
+    expect(plain.stdout.trimEnd().split('\n').at(-1)).toBe('50 of 50 tabs');
+  });
+
+  test('retries the same structured tab offset when no complete row fits', async () => {
+    const args = { match: 'Design notes', offset: 2 };
+    const socket = await rawRequest('tabs', { ...args, maxChars: 150 });
+    expect(socket.body.length).toBeLessThanOrEqual(150);
+    expect(socket.payload.data?.tabs ?? []).toEqual([]);
+    const { next } = splitContinuation(socket.payload.text);
+    expect(next).toMatch(/--offset 2 --max-chars \d+ --json$/);
+    expect((await followJson(next!)).data.tabs[0].id).toBe(148);
+
+    const small = await mcpTool('list_tabs', { ...args, maxChars: 100 });
+    const cap = Number(/^Raise maxChars to (\d+)\.$/.exec(small.content[0].text)?.[1]);
+    expect(cap).toBeGreaterThan(100);
+    const retried = await mcpTool('list_tabs', { ...args, maxChars: cap });
+    expect(retried.structuredContent.data.tabs[0].id).toBe(148);
   });
 
   for (const cap of [64, 90, 100, 110, 120, 180, 350]) {

@@ -4,6 +4,7 @@ import path from 'node:path';
 interface InstallTarget {
   path: string;
   kind: 'file' | 'directory';
+  keepUntilReplaced?: boolean;
 }
 
 interface InstallEntry extends InstallTarget {
@@ -152,7 +153,8 @@ export class InstallTransaction {
       for (const entry of this.entries) {
         destination = entry.path;
         try {
-          await fsp.rename(entry.path, entry.backup);
+          if (entry.keepUntilReplaced) await fsp.copyFile(entry.path, entry.backup);
+          else await fsp.rename(entry.path, entry.backup);
           entry.backedUp = true;
         } catch (error) {
           if (!isMissing(error)) throw error;
@@ -163,14 +165,13 @@ export class InstallTransaction {
     } catch {
       for (const entry of [...this.entries].reverse()) {
         try {
+          const restoreBackup = entry.backedUp && (entry.installed || !entry.keepUntilReplaced);
           if (entry.installed) {
             await fsp.rename(entry.path, entry.staged);
             entry.installed = false;
           }
-          if (entry.backedUp) {
-            await fsp.rename(entry.backup, entry.path);
-            entry.backedUp = false;
-          }
+          if (restoreBackup) await fsp.rename(entry.backup, entry.path);
+          entry.backedUp = false;
         } catch {
           this.retainRecovery = true;
         }

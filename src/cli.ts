@@ -170,8 +170,9 @@ Use -- before positional arguments that start with --.
 `;
 
 async function main() {
-  const { args, literal } = splitCommandArgs(process.argv.slice(2));
-  const json = hasFlag(args, '--json');
+  const { args: commandArgs, literal } = splitCommandArgs(process.argv.slice(2));
+  const args = commandArgs.filter((arg) => arg !== '--json');
+  const json = args.length !== commandArgs.length;
   jsonRequested = json;
   const help = hasFlag(args, '--help');
   const version = hasFlag(args, '--version');
@@ -272,7 +273,7 @@ async function main() {
     return;
   }
   if (command === 'tabs') {
-    const body: Record<string, unknown> = {};
+    const body: Record<string, unknown> = json ? {} : { textOnly: true };
     body.match = takeFlag(args, '--match');
     const since = takeFlag(args, '--since');
     if (since) {
