@@ -24,6 +24,33 @@ describe('extracted code whitespace', () => {
 });
 
 describe('rendered search text', () => {
+  it('searches nested HTML cells once and keeps their source section', () => {
+    const markdown = [
+      '# Summary',
+      '',
+      '<table title="A closing tag: </table>">',
+      '<tr><td>Outer table<table><tr><td>Nested <strong>result</strong></td></tr></table></td></tr>',
+      '</table>',
+      '',
+      '## Details',
+      'Next section.',
+    ].join('\n');
+    expect(findInMarkdown(markdown, 'Nested result')).toEqual([
+      { line: 'Nested result', section: '1' },
+    ]);
+    expect(findInMarkdown(markdown, 'Next section')).toEqual([
+      { line: 'Next section.', section: '1.1' },
+    ]);
+  });
+
+  it('redacts credentials in decoded HTML cell text', () => {
+    const markdown =
+      '<table><tr><td>https://reader&colon;private&commat;example.test/path</td></tr></table>';
+    expect(findInMarkdown(markdown, 'example.test/path')).toEqual([
+      { line: 'https://example.test/path', section: '0' },
+    ]);
+  });
+
   it.each([
     ['Literal a\\_b and a\\*b.', 'a_b', 'Literal a_b and a*b.'],
     ['Please *do not* enter.', 'Please do not enter.', 'Please do not enter.'],

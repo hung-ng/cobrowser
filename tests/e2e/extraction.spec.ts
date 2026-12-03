@@ -54,8 +54,10 @@ const fixtures: Record<string, string> = {
     '<pre><code>![Fenced sample](fenced.png)</code></pre>' +
     ordinary,
   imageTable:
-    '<h1>Image table</h1><table><tr><td><img alt="Use [Map](stage) &lt;stage&gt; &amp; key" src="/map.png">' +
-    '<img src="/decoration.png"></td><td>Other cell</td></tr></table>',
+    '<h1>Image table</h1><table>\n<tr><td><img alt="Use [Map](stage) &lt;stage&gt; &amp; key" src="/map.png">' +
+    '<img src="/decoration.png"></td><td>Other cell</td>\n' +
+    '<td>Read <strong>this</strong> first<br>&lt; 100</td></tr>\n</table>' +
+    '<h2>After the table</h2><pre><code>&lt;table&gt;literal code&lt;/table&gt;</code></pre>',
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
   backticks:
     '<h1>Inline delimiters</h1><p>Use <code>x\\</code> here.</p><p>Keep <code>x\\*</code> literal.</p><p>Prose `<em>styled</em>` stays plain.</p><p>Escaped ` then <code>y\\</code> and <em>styled</em>.</p>' +
@@ -355,6 +357,17 @@ test.describe('extraction correctness', () => {
       expect(content).toContain('<td>[image: Use \\[Map\\](stage) &lt;stage&gt; &amp; key]</td>');
       expect(content).toContain('<td>Other cell</td>');
       expect(content).not.toMatch(/<img|map\.png|decoration\.png/);
+    });
+
+    test(`${seam} searches rendered cells in a retained HTML table`, async () => {
+      for (const [query, line, section] of [
+        ['Read this first', 'Read this first', '1'],
+        ['< 100', '< 100', '1'],
+        ['literal code', '<table>literal code</table>', '1.1'],
+      ]) {
+        const result = await call(seam, 'find', { id: ids.imageTable, query });
+        expect(result.data.matches).toEqual([{ line, section }]);
+      }
     });
 
     test(`${seam} searches rendered prose and literal code`, async () => {

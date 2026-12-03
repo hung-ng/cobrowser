@@ -230,6 +230,23 @@ test('preserves PDF text containing operator and object terminators', async ({ p
   expect(second.text).not.toContain('BETA report');
 });
 
+test('reads page content streams through an indirect PDF array in order', async ({ pdf }) => {
+  const id = pdf.add([
+    pdfTextPage('Title page'),
+    {
+      streams: ['BT /F1 12 Tf 72 720 Td (First stream) Tj', '0 -20 Td (Second stream) Tj ET'],
+      compressed: true,
+      indirectContents: true,
+    },
+  ]);
+  const page = JSON.parse(await pdf.cli('read', String(id), '--page', '2', '--json'));
+  expect(page.data.pages).toBe(2);
+  expect(page.text).toContain('First stream\n\nSecond stream');
+  expect(page.text).not.toContain('Title page');
+  const found = await pdf.request('find', { id, query: 'Second stream' });
+  expect(found.data.matches).toEqual([{ line: 'Second stream', section: '2' }]);
+});
+
 test('makes unoutlined physical pages readable as separate sections', async ({ pdf }) => {
   const id = pdf.add([pdfTextPage('Alpha '.repeat(800)), pdfTextPage('Beta '.repeat(800))]);
   const overview = JSON.parse(await pdf.cli('read', String(id), '--json'));
@@ -249,9 +266,24 @@ test('makes unoutlined physical pages readable as separate sections', async ({ p
   expect(page.text).not.toContain('Alpha');
 });
 
+test('finds PDF phrases drawn by consecutive text operators', async ({ pdf }) => {
+  const id = pdf.add([
+    {
+      streams: [
+        'BT /F1 12 Tf 72 720 Td 24 TL (Quarter) Tj (ly) Tj ( ) Tj (results) Tj',
+        "[-250 (are ready.)] TJ (Next line) ' ET",
+      ],
+    },
+  ]);
+  const page = await pdf.request('read', { id, page: 1 });
+  expect(page.text).toContain('Quarterly results are ready.\n\nNext line');
+  const found = await pdf.request('find', { id, query: 'Quarterly results' });
+  expect(found.data.matches).toEqual([{ line: 'Quarterly results are ready.', section: '1' }]);
+});
+
 test('reads distinct XYZ bookmark bodies on one physical page', async ({ pdf }) => {
   const id = pdf.add(
-    [{ streams: ['BT /F1 12 Tf 72 720 Td (First body) Tj 0 -300 Td (Second body) Tj ET'] }],
+    [{ streams: ['BT /F1 12 Tf 72 720 Td (First ) Tj (body) Tj 0 -300 Td (Second body) Tj ET'] }],
     [
       { title: 'First title', page: 0, top: 720 },
       { title: 'Second title', page: 0, top: 420, action: true },

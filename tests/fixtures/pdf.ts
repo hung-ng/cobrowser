@@ -11,6 +11,7 @@ export interface PdfPageFixture {
   streams: string[];
   compressed?: boolean;
   filter?: string;
+  indirectContents?: boolean;
 }
 
 export function pdfLiteralText(text: string): string {
@@ -41,9 +42,15 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
         `<< /Length ${bytes.length}${filter ? ` /Filter /${filter}` : ''} >>\nstream\n${bytes.toString('latin1')}\nendstream`,
       );
     }
+    let contentsEntry = `[${contents.map((id) => `${id} 0 R`).join(' ')}]`;
+    if (page.indirectContents) {
+      const arrayId = nextId++;
+      objects.set(arrayId, `% Page content streams\n${contentsEntry}`);
+      contentsEntry = `${arrayId} 0 R`;
+    }
     objects.set(
       pageIds[index],
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents [${contents.map((id) => `${id} 0 R`).join(' ')}] >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents ${contentsEntry} >>`,
     );
   }
   if (outline.length) {

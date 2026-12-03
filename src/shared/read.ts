@@ -261,6 +261,7 @@ function pdfNumber(token: PdfToken | undefined): number | undefined {
 
 function pdfTextOperators(body: string): PdfTextChunk[] {
   const chunks: PdfTextChunk[] = [];
+  let currentChunk: PdfTextChunk | undefined;
   let operands: PdfToken[] = [];
   let inText = false;
   let positioned = false;
@@ -273,15 +274,21 @@ function pdfTextOperators(body: string): PdfTextChunk[] {
     line = pdfMultiply(line, [1, 0, 0, 1, x, y]);
     matrix = [...line];
     positioned = true;
+    currentChunk = undefined;
   };
   const show = (text: string) => {
-    if (!inText || !text.trim()) return;
+    if (currentChunk) {
+      currentChunk.text += text;
+      return;
+    }
+    if (!text.trim()) return;
     const point = pdfMultiply(transform, matrix);
-    chunks.push({
+    currentChunk = {
       text,
       x: positioned ? point[4] : undefined,
       y: positioned ? point[5] : undefined,
-    });
+    };
+    chunks.push(currentChunk);
   };
   for (const token of pdfTokens(body).tokens) {
     if (token.kind !== 'word' || token.value.startsWith('/') || pdfNumber(token) !== undefined) {
@@ -293,18 +300,27 @@ function pdfTextOperators(body: string): PdfTextChunk[] {
     if (token.value === 'BT') {
       inText = true;
       positioned = false;
+      currentChunk = undefined;
       matrix = [1, 0, 0, 1, 0, 0];
       line = [...matrix];
     } else if (token.value === 'ET') inText = false;
     else if (token.value === 'q') saved.push([...transform]);
-    else if (token.value === 'Q') transform = saved.pop() || transform;
-    else if (token.value === 'cm' && numbers.length === 6 && numbers.every((n) => n !== undefined))
+    else if (token.value === 'Q') {
+      transform = saved.pop() || transform;
+      currentChunk = undefined;
+    } else if (
+      token.value === 'cm' &&
+      numbers.length === 6 &&
+      numbers.every((n) => n !== undefined)
+    ) {
       transform = pdfMultiply(transform, numbers as PdfMatrix);
-    else if (inText) {
+      currentChunk = undefined;
+    } else if (inText) {
       if (token.value === 'Tm' && numbers.length === 6 && numbers.every((n) => n !== undefined)) {
         matrix = numbers as PdfMatrix;
         line = [...matrix];
         positioned = true;
+        currentChunk = undefined;
       } else if (
         (token.value === 'Td' || token.value === 'TD') &&
         numbers.length === 2 &&
@@ -326,7 +342,8 @@ function pdfTextOperators(body: string): PdfTextChunk[] {
           if (value.kind === 'text') text += value.value;
           else {
             const adjustment = pdfNumber(value);
-            if (adjustment !== undefined && adjustment <= -100 && text && !/\s$/.test(text))
+            const shown = text || currentChunk?.text;
+            if (adjustment !== undefined && adjustment <= -100 && shown && !/\s$/.test(shown))
               text += ' ';
           }
         }
@@ -468,15 +485,26 @@ function pdfStreamLength(body: string): number | undefined {
   return pdfTokenReference(values) === undefined ? pdfNumber(values[0]) : undefined;
 }
 
-function pdfReferences(body: string, key: string): number[] {
+function pdfReferences(
+  body: string,
+  key: string,
+  objects?: ReadonlyMap<number, PdfObject>,
+): number[] {
   const value = pdfDictionaryValue(body, key);
-  if (value[0]?.kind !== 'array') {
-    const single = pdfTokenReference(value);
-    return single === undefined ? [] : [single];
-  }
+  if (value[0]?.kind === 'array') return pdfArrayReferences(value[0].values);
+  const single = pdfTokenReference(value);
+  if (single === undefined) return [];
+  const referencedBody = objects?.get(single)?.body;
+  const arrayStart = /^(?:\s|%[^\r\n]*[\r\n])*\[/.exec(referencedBody ?? '');
+  return arrayStart && referencedBody
+    ? pdfArrayReferences(pdfTokens(referencedBody, arrayStart[0].length, true).tokens)
+    : [single];
+}
+
+function pdfArrayReferences(items: PdfToken[]): number[] {
   const references: number[] = [];
-  for (let index = 0; index < value[0].values.length; index++) {
-    const reference = pdfTokenReference(value[0].values.slice(index, index + 3));
+  for (let index = 0; index < items.length; index++) {
+    const reference = pdfTokenReference(items.slice(index, index + 3));
     if (reference !== undefined) references.push(reference);
   }
   return references;
@@ -653,10 +681,11 @@ function pdfOutlineEntries(
 
 function pdfPageText(
   page: PdfObject,
+  objects: ReadonlyMap<number, PdfObject>,
   streams: Map<number, string[]>,
   limits: PdfLimits,
 ): PdfTextChunk[] {
-  const contentReferences = pdfReferences(page.body, 'Contents');
+  const contentReferences = pdfReferences(page.body, 'Contents', objects);
   const documents = contentReferences.length
     ? contentReferences.flatMap((reference) => streams.get(reference) || [])
     : pdfStreamDocuments(page.body, limits);
@@ -711,7 +740,9 @@ function extractPdfDocument(base64: string): PdfDocumentText {
     };
   }
   const pageIndexes = new Map(pageReferences.map((id, index) => [id, index]));
-  const pageChunks = pageReferences.map((id) => pdfPageText(objects.get(id)!, streams, limits));
+  const pageChunks = pageReferences.map((id) =>
+    pdfPageText(objects.get(id)!, objects, streams, limits),
+  );
   const outline = pdfOutlineEntries(objects, pageIndexes);
   const headings = new Map<number, Map<number, string[]>>();
   let missedOutlines = false;

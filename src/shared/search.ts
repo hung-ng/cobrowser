@@ -1,5 +1,7 @@
+import { parseHTML } from 'linkedom';
 import { markdownHeadings } from './headings.js';
 import { inlineCodeEnds, markdownLines } from './markdown.js';
+import { redactEmbeddedUrls } from './url.js';
 
 export interface SearchMatch {
   line: string;
@@ -92,20 +94,67 @@ function inlineText(text: string): string {
     .join('');
 }
 
-function* renderedLines(markdown: string): Generator<string> {
-  for (const line of markdownLines(markdown)) {
+function htmlTableEnd(markdown: string, start: number): number | undefined {
+  const tag = /<!--[\s\S]*?-->|<(\/?)([a-z][\w:-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>/gi;
+  tag.lastIndex = start;
+  let depth = 0;
+  for (let match = tag.exec(markdown); match; match = tag.exec(markdown)) {
+    if (match[2]?.toLowerCase() !== 'table') continue;
+    depth += match[1] ? -1 : 1;
+    if (depth === 0) return tag.lastIndex;
+  }
+  return undefined;
+}
+
+function renderedTableCells(html: string): string[] {
+  const { document } = parseHTML(html);
+  return Array.from(document.querySelectorAll<HTMLElement>('caption, th, td')).flatMap((cell) => {
+    for (const nested of cell.querySelectorAll('table')) nested.replaceWith('\n');
+    return cell.innerText
+      .split(/\r?\n/)
+      .map((line) => redactEmbeddedUrls(inlineText(line.trim())))
+      .filter(Boolean);
+  });
+}
+
+function* renderedLines(markdown: string): Generator<string[]> {
+  const lines = markdownLines(markdown);
+  let offset = 0;
+  let unclosedTable = false;
+  for (const line of lines) {
+    const lineStart = offset;
+    offset += line.raw.length;
     if (line.kind === 'fence') {
-      yield '';
+      yield [];
       continue;
     }
     if (line.kind === 'code') {
-      yield line.content;
+      yield [line.content];
       continue;
     }
     let content = line.content.trimStart();
+    if (!unclosedTable && /^ {0,3}<table(?=[\s>]|$)/i.test(line.content)) {
+      const end = htmlTableEnd(markdown, lineStart + line.raw.indexOf(content));
+      unclosedTable = end === undefined;
+      if (end !== undefined) {
+        const table = [content];
+        while (offset < end) {
+          const next = lines.next();
+          if (next.done) break;
+          table.push(next.value.content);
+          offset += next.value.raw.length;
+        }
+        const visible = renderedTableCells(table.join('\n'));
+        const suffix = markdown.slice(end, offset).trim();
+        if (suffix) visible.push(inlineText(suffix));
+        yield visible;
+        for (let index = 1; index < table.length; index++) yield [];
+        continue;
+      }
+    }
     if (/^ {0,3}#{1,6}[\t ]+/.test(line.content))
       content = content.replace(/^#{1,6}[\t ]+/, '').replace(/[\t ]+#+[\t ]*$/, '');
-    yield inlineText(content);
+    yield [inlineText(content)];
   }
 }
 
@@ -145,7 +194,7 @@ export function findInMarkdown(markdown: string, query: string, limit = 20): Sea
   const stack: Array<{ level: number; number: string; children: number }> = [];
   let roots = 0;
   let lineIndex = 0;
-  for (const line of renderedLines(markdown)) {
+  for (const lines of renderedLines(markdown)) {
     const heading = headings.get(lineIndex++);
     if (heading) {
       const { level } = heading;
@@ -160,11 +209,13 @@ export function findInMarkdown(markdown: string, query: string, limit = 20): Sea
       }
       stack.push({ level, number: section, children: 0 });
     }
-    const index = line.toLowerCase().indexOf(needle);
-    if (index < 0) continue;
-    const [start, end] = matchBounds(line, index, needle.length);
-    matches.push({ line: excerpt(line, start, end), section });
-    if (matches.length >= limit) break;
+    for (const line of lines) {
+      const index = line.toLowerCase().indexOf(needle);
+      if (index < 0) continue;
+      const [start, end] = matchBounds(line, index, needle.length);
+      matches.push({ line: excerpt(line, start, end), section });
+      if (matches.length >= limit) return matches;
+    }
   }
   return matches;
 }
