@@ -948,22 +948,34 @@ async function doctorInstallRoot(requestedRoot: string): Promise<string> {
   const physicalRoot = await fsp.realpath(requestedRoot).catch(() => requestedRoot);
   const browsers = configuredNativeHostBrowsers(physicalRoot);
   const stableRoot = stableInstallRoot(requestedRoot, physicalRoot, browsers);
-  if (stableRoot === requestedRoot) return stableRoot;
-  let installedThroughAlias = false;
+  let aliasRoot: string | undefined;
   for (const { browser, directory } of nativeHostRecords(physicalRoot)) {
     try {
       const manifest = JSON.parse(
         await fsp.readFile(path.join(directory, 'cobrowser.json'), 'utf8'),
-      );
-      if (isNativeHostManifest(manifest, path.join(stableRoot, 'hosts', browser)))
-        return stableRoot;
-      if (isNativeHostManifest(manifest, path.join(requestedRoot, 'hosts', browser)))
-        installedThroughAlias = true;
+      ) as { path?: unknown } | null;
+      const launcher = manifest?.path;
+      if (
+        typeof launcher !== 'string' ||
+        !path.isAbsolute(launcher) ||
+        !isNativeHostManifest(manifest, launcher)
+      )
+        continue;
+      const registeredRoot = path.dirname(path.dirname(launcher));
+      if (launcher !== path.join(registeredRoot, 'hosts', browser)) continue;
+      if (registeredRoot === stableRoot) return stableRoot;
+      if (registeredRoot === requestedRoot) aliasRoot = requestedRoot;
+      else if (
+        !aliasRoot &&
+        (await fsp.realpath(registeredRoot)) === physicalRoot &&
+        (await fsp.realpath(launcher)) === path.join(physicalRoot, 'hosts', browser)
+      )
+        aliasRoot = registeredRoot;
     } catch {
       // Doctor reports missing and invalid manifests below.
     }
   }
-  return installedThroughAlias ? requestedRoot : stableRoot;
+  return aliasRoot ?? stableRoot;
 }
 
 function diagnoseNativeHosts(root: string, runtime: string) {

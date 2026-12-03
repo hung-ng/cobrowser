@@ -938,9 +938,10 @@ function safeLogEntry(value: unknown, browser: string): ReadLogRecord | undefine
   if (typeof source.tabId === 'number' && Number.isSafeInteger(source.tabId) && source.tabId >= 0)
     entry.tabId = source.tabId;
   let denylistUrl: string | undefined;
-  const url = typeof source.url === 'string' ? safeUrl(source.url, MAX_LOG_URL_CHARS) : '';
+  const savedUrl = typeof source.url === 'string' ? source.url : '';
+  const url = safeUrl(savedUrl, MAX_LOG_URL_CHARS);
   if (url) {
-    if (logPathMayBeShortened(url)) {
+    if (logPathMayBeShortened(savedUrl)) {
       const saved = source.denylistUrl;
       if (
         typeof saved !== 'string' ||
@@ -949,7 +950,7 @@ function safeLogEntry(value: unknown, browser: string): ReadLogRecord | undefine
       )
         return undefined;
       denylistUrl = saved;
-    } else denylistUrl = logDenylistUrl(url);
+    } else denylistUrl = logDenylistUrl(savedUrl);
     if (!denylistUrl) return undefined;
     entry.url = oneLine(url, MAX_LOG_URL_CHARS);
   }

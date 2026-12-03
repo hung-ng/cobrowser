@@ -2011,9 +2011,16 @@ test.describe.serial('core loop', () => {
       expect(record).not.toMatch(/synthetic-log-|extra-log-query|extra-log-fragment/);
 
       const legacy = { ...JSON.parse(record), tabId: 999_999, denylistUrl: undefined };
-      await writeFile(readsLog, `${JSON.stringify(legacy)}\n${'x'.repeat(5_000_001)}\n`, {
-        flag: 'a',
-      });
+      const legacyFull = {
+        ...legacy,
+        tabId: 999_998,
+        url: logUrl.replace('private-log-tail', 'older-log-tail'),
+      };
+      await writeFile(
+        readsLog,
+        `${JSON.stringify(legacy)}\n${JSON.stringify(legacyFull)}\n${'x'.repeat(5_000_001)}\n`,
+        { flag: 'a' },
+      );
       await page.goto(url('temporary.test', `/ordinary-log?q=${'y'.repeat(2100)}`));
       await command('--browser', 'chromium', 'read', String(id));
       const current = JSON.parse((await readFile(readsLog, 'utf8')).trim());
@@ -2029,9 +2036,14 @@ test.describe.serial('core loop', () => {
           method: 'tools/call',
           params: { name: 'read_log', arguments: { limit: 3 } },
         });
-      const cliLog = await command('--browser', 'chromium', 'log', '--json', '--limit', '3');
+      const cliLog = await command('--browser', 'chromium', 'log', '--json', '--limit', '4');
       const visibleRecord = expect.objectContaining({ tabId: id, url: logUrl.slice(0, 2_000) });
       expect(JSON.parse(cliLog.stdout).data).toContainEqual(visibleRecord);
+      expect
+        .soft(JSON.parse(cliLog.stdout).data)
+        .toContainEqual(
+          expect.objectContaining({ tabId: legacyFull.tabId, url: legacyFull.url.slice(0, 2_000) }),
+        );
       expect
         .soft(JSON.parse(cliLog.stdout).data)
         .not.toContainEqual(expect.objectContaining({ tabId: legacy.tabId }));
@@ -2043,7 +2055,7 @@ test.describe.serial('core loop', () => {
       expectInvariantUnchanged(before, await invariant());
       for (const output of [cliLog.stdout, JSON.stringify(socketLog), JSON.stringify(mcpLog)])
         expect(output).not.toMatch(
-          /denylistUrl|private-log-tail|synthetic-log-|extra-log-query|extra-log-fragment/,
+          /denylistUrl|private-log-tail|older-log-tail|synthetic-log-|extra-log-query|extra-log-fragment/,
         );
 
       await serviceWorker.evaluate(
@@ -2058,6 +2070,17 @@ test.describe.serial('core loop', () => {
         .soft((await failedCommand('--browser', 'chromium', 'log', '--limit', '3')).stderr)
         .toContain('DENIED');
       expectInvariantUnchanged(beforeDenied, await invariant());
+
+      await serviceWorker.evaluate(
+        (pattern) => chrome.storage.local.set({ denylist: [pattern] }),
+        denyPattern.replace('private-log-tail', 'older-log-tail'),
+      );
+      const beforeLegacy = await invariant();
+      expect.soft(await helperRequest('log', { limit: 3 })).toMatchObject({
+        ok: false,
+        error: { code: 'DENIED' },
+      });
+      expectInvariantUnchanged(beforeLegacy, await invariant());
     } finally {
       await serviceWorker.evaluate((previous) => {
         return previous === undefined

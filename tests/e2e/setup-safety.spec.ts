@@ -478,8 +478,10 @@ test('doctor recognizes and setup repairs an older registration through an alias
       JSON.stringify({ ...manifest, path: path.join(alias, 'hosts/original') }),
     );
     await writeFile(launcher, (await readFile(launcher, 'utf8')).replaceAll(install.home, alias));
-    const doctor = await install.run(['doctor', '--json'], { home: alias });
-    expect(doctor.code, doctor.stdout).toBe(0);
+    for (const home of [alias, install.home]) {
+      const doctor = await install.run(['doctor', '--json'], { home });
+      expect(doctor.code, doctor.stdout).toBe(0);
+    }
 
     const repaired = await install.run(['setup', '--browser', 'original'], { home: alias });
     expect(repaired.code, repaired.stderr).toBe(0);
@@ -617,17 +619,38 @@ for (const separateAlias of [false, true]) {
 test('setup keeps a short alias when the physical socket path is too long', async () => {
   await withInstall(async (install) => {
     const alias = path.join(install.root, 'short');
+    const alternate = path.join(install.root, 'alternate');
     const physicalHome = path.join(install.root, 'deep'.repeat(30));
     await mkdir(physicalHome);
     await symlink(physicalHome, alias, 'dir');
+    await symlink(physicalHome, alternate, 'dir');
     const result = await install.run(setupArgs(install.root, 'short'), { home: alias });
     expect(result.code, result.stderr).toBe(0);
     const manifest = JSON.parse(
       await readFile(path.join(install.root, 'short hosts/cobrowser.json'), 'utf8'),
     );
     expect(manifest.path).toBe(path.join(alias, 'hosts/short'));
-    const doctor = await install.run(['doctor', '--json'], { home: alias });
-    expect(doctor.code, doctor.stdout).toBe(0);
+    const claude = path.join(install.root, 'claude');
+    await mkdir(claude);
+    await writeFile(path.join(install.root, 'bin/claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await writeFile(
+      path.join(claude, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          cobrowser: {
+            type: 'stdio',
+            command: process.execPath,
+            args: [path.join(alias, 'runtime', currentVersion, 'cli.js'), 'mcp'],
+            env: { COBROWSER_HOME: alias },
+          },
+        },
+      }),
+    );
+    for (const home of [alias, alternate]) {
+      const doctor = await install.run(['doctor', '--json'], { home });
+      expect(doctor.code, doctor.stdout).toBe(0);
+      expect(JSON.parse(doctor.stdout).lines).toContain('ok claude MCP registration is current');
+    }
   });
 });
 

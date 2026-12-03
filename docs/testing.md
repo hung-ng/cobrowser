@@ -54,13 +54,15 @@ Options tests save from multiple editors and verify the resulting policy through
 
 Helper-process tests coordinate simultaneous starts and socket replacement through a private Node preload. They verify that failed binds, stale probes and old-process shutdown leave the surviving helper reachable through the socket and CLI. A read-log test runs two helpers against a full shared log. The CLI, socket and MCP check each browser's history after rotation, including when Chrome's current policy denies a historical Chrome entry and Brave still returns its own entries. Privacy tests compare capture-time document epochs across same-URL reloads, changing policies and byte-bounded guard batches. Link tests preserve code while converting nested list links, and continuation tests follow every returned command at small caps.
 
+A separate Chromium case logs an encoded path longer than the display limit and rotates the file. A new denylist rule then blocks that closed tab's historical entry through the CLI, socket and MCP. Before the rule is added, those entry points return the shortened URL and omit the private field. The test checks that the saved path has no credentials, query or fragment. It also checks that older entries still use complete URLs when available and that entries with missing paths stay out of the results.
+
 Screenshot tests delay real Chrome API delivery while synthetic local pages switch in the requested window. Before the fix, the public socket and CLI returned one tab's pixels with the other tab's ID. The regression now rejects the capture before sending a native image or writing an output file. Controls cover stable targets, switches in another window, pause and same-URL reload.
 
 Distribution checks build and pack a temporary source copy, install it with an empty offline npm cache, remove access to development dependencies, and exercise the installed CLI and copied helper/client runtime inside a CommonJS project. They also cover failed builds and failed rollback. Set `COBROWSER_TEST_NODE` to an absolute Node binary path to check runtime compatibility separately from the development Node version.
 
 ## Browser coverage
 
-On 2026-12-03, `npm run check` passed at `82f4f7c` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 160 unit tests, 412 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+On 2026-12-03, `npm run check` passed at `7abc85f` on macOS and at `79020ce` on Debian 13 arm64 in an isolated OrbStack VM. Each full check passed 161 unit tests, 416 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`. Debian also passed both focused read-log cases at `7abc85f`, which adds support for complete URLs in older logs.
 
 The Linux distribution run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2.
 
