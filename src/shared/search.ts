@@ -9,6 +9,9 @@ export interface SearchMatch {
   section: string;
 }
 
+type TextRange = [start: number, end: number];
+type SearchLine = SearchMatch & { cellRanges?: TextRange[] };
+
 const escapable = /^[!-/:-@\[-`{-~]$/;
 const punctuation = /[\p{P}\p{S}]/u;
 
@@ -246,42 +249,67 @@ function* plainSearchLines(text: string): Generator<SearchMatch> {
   yield { line: text.slice(start), section: '0' };
 }
 
-function* sheetSearchLines(markdown: string): Generator<SearchMatch> {
+function* sheetSearchLines(markdown: string, needle: string): Generator<SearchLine> {
+  const needsPipe = needle.includes('|');
   let row = 0;
   for (const { line } of plainSearchLines(markdown)) {
     if (row++ === 1) continue;
-    // Consume escaped literals before interpreting the markers added for Markdown table cells.
-    const renderedRow = line.replace(/\\(.)|<br>|&#(?:9|32);/g, (match, escaped?: string) => {
-      if (escaped !== undefined) return escaped;
-      if (match === '<br>') return '\n';
-      return match === '&#9;' ? '\t' : ' ';
-    });
-    yield* plainSearchLines(redactEmbeddedUrls(renderedRow));
+    // Literal pipes are escaped, and ordinary rows can be checked before decoding cells.
+    if (needsPipe && !line.includes('\\|')) continue;
+    if (!/[\\<&]/.test(line) && !line.toLowerCase().includes(needle)) continue;
+    const cells = line.slice(2, -2).split(' | ');
+    let renderedLine = '| ';
+    let cellRanges: TextRange[] = [];
+    for (const [column, cell] of cells.entries()) {
+      if (column) renderedLine += ' | ';
+      const decoded = cell.replace(/\\(.)|<br>|&#(?:9|32);/g, (match, escaped?: string) => {
+        if (escaped !== undefined) return escaped;
+        if (match === '<br>') return '\n';
+        return match === '&#9;' ? '\t' : ' ';
+      });
+      let first = true;
+      for (const { line: cellLine } of plainSearchLines(redactEmbeddedUrls(decoded))) {
+        if (!first) {
+          yield { line: renderedLine, section: '0', cellRanges };
+          renderedLine = '';
+          cellRanges = [];
+        }
+        const start = renderedLine.length;
+        renderedLine += cellLine;
+        cellRanges.push([start, renderedLine.length]);
+        first = false;
+      }
+    }
+    yield { line: `${renderedLine} |`, section: '0', cellRanges };
   }
 }
 
-function findInLines(lines: Iterable<SearchMatch>, query: string, limit: number): SearchMatch[] {
-  const needle = query.trim().toLowerCase();
+function findInLines(lines: Iterable<SearchLine>, needle: string, limit: number): SearchMatch[] {
   if (!needle) return [];
   const matches: SearchMatch[] = [];
-  for (const { line, section } of lines) {
-    const index = line.toLowerCase().indexOf(needle);
-    if (index < 0) continue;
-    const [start, end] = matchBounds(line, index, needle.length);
-    matches.push({ line: excerpt(line, start, end), section });
-    if (matches.length >= limit) break;
+  for (const { line, section, cellRanges = [[0, line.length]] } of lines) {
+    for (const [offset, end] of cellRanges) {
+      const part = line.slice(offset, end);
+      const index = part.toLowerCase().indexOf(needle);
+      if (index < 0) continue;
+      const [matchStart, matchEnd] = matchBounds(part, index, needle.length);
+      matches.push({ line: excerpt(line, offset + matchStart, offset + matchEnd), section });
+      if (matches.length >= limit) return matches;
+      break;
+    }
   }
   return matches;
 }
 
 export function findInMarkdown(markdown: string, query: string, limit = 20): SearchMatch[] {
-  return findInLines(markdownSearchLines(markdown), query, limit);
+  return findInLines(markdownSearchLines(markdown), query.trim().toLowerCase(), limit);
 }
 
 export function findInPlainText(text: string, query: string, limit = 20): SearchMatch[] {
-  return findInLines(plainSearchLines(text), query, limit);
+  return findInLines(plainSearchLines(text), query.trim().toLowerCase(), limit);
 }
 
 export function findInSheetTable(markdown: string, query: string, limit = 20): SearchMatch[] {
-  return findInLines(sheetSearchLines(markdown), query, limit);
+  const needle = query.trim().toLowerCase();
+  return findInLines(sheetSearchLines(markdown, needle), needle, limit);
 }

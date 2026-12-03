@@ -302,7 +302,9 @@ test.describe('extraction correctness', () => {
             ? 'Code,Notes,Owner,Status\r\n' +
               '"\r\n    repeat task\r\n\r\n","  retain spaces  ",,\r\n' +
               'Plain,,Keep column,\r\nWhitespace,"\t  ",,\r\nEmpty,"",,\r\n' +
-              'Last," a "\r\nLiteral,<br> &#32; &#9;'
+              'Last," a "\r\nLiteral,<br> &#32; &#9;\r\n' +
+              'Ordinary,Note,Owner\r\n'.repeat(25) +
+              'Pipe,label | literal,Reviewer'
             : '<html><body>Sheet viewer fixture.</body></html>',
         });
       },
@@ -458,6 +460,8 @@ test.describe('extraction correctness', () => {
           '| Empty |',
           '| Last | &#32;a&#32; |',
           String.raw`| Literal | \<br\> \&#32; \&#9; |`,
+          ...Array<string>(25).fill('| Ordinary | Note | Owner |'),
+          String.raw`| Pipe | label \| literal | Reviewer |`,
         ].join('\n'),
       );
       for (const query of ['<br>', '&#32;', '&#9;']) {
@@ -470,6 +474,17 @@ test.describe('extraction correctness', () => {
       expect.soft(code.data.matches).toEqual([{ line: '    repeat task', section: '0' }]);
       const spaces = await call(seam, 'find', { id: ids.sheet, query: 'retain spaces' });
       expect.soft(spaces.data.matches).toEqual([{ line: ' |   retain spaces   |', section: '0' }]);
+    });
+
+    test(`${seam} matches literal pipes inside cells and returns the surrounding row`, async () => {
+      for (const query of ['|', 'label | literal']) {
+        const found = await call(seam, 'find', { id: ids.sheet, query });
+        expect
+          .soft(found.data.matches)
+          .toEqual([{ line: '| Pipe | label | literal | Reviewer |', section: '0' }]);
+      }
+      const separateCells = await call(seam, 'find', { id: ids.sheet, query: 'Note | Owner' });
+      expect(separateCells.data.matches).toEqual([]);
     });
 
     test(`${seam} keeps block links out of plain reads and search`, async () => {

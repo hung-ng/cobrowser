@@ -45,7 +45,7 @@ const FEED_HOSTS =
   /(^|\.)((x|twitter|reddit|linkedin|facebook|instagram)\.com|threads\.net|bsky\.app)$/i;
 const LINK_BLOCKS =
   'address, article, aside, blockquote, dd, div, dl, dt, fieldset, figcaption, figure, footer, ' +
-  'form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, li, main, menu, nav, ol, p, pre, section, table, ul';
+  'form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, li, main, menu, nav, ol, p, pre, section, summary, table, ul';
 
 export function convertSnapshot(snapshot: PageSnapshot, full = false): ConvertedPage {
   const { document } = parseHTML(snapshot.html);
@@ -83,6 +83,10 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     return alt ? `[image: ${formatAlt(alt)}]` : '';
   }
   turndown.use(gfm);
+  turndown.addRule('disclosureSummary', {
+    filter: (node) => node.nodeName === 'SUMMARY' && node.parentElement?.nodeName === 'DETAILS',
+    replacement: (content) => `\n\n${content}\n\n`,
+  });
   turndown.addRule('preformattedText', {
     filter: 'pre',
     replacement: (_content, node) => {

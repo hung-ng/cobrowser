@@ -1387,6 +1387,59 @@ test.describe.serial('core loop', () => {
     expect(rawFind).toMatchObject({ ok: true, data: { matches: [] } });
   });
 
+  test('keeps an open disclosure summary separate from its text', async () => {
+    const page = await context.newPage();
+    const href = url('article.test', '/disclosure');
+    try {
+      await page.route(href, (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: article(
+            'Installation guide',
+            '<h1>Install</h1><details open><summary>System <strong>requirements</strong></summary>' +
+              '<em>Four GB</em> RAM is required.</details><h2>Diagnostics</h2><p>Check the logs.</p>' +
+              '<h1>Appendix</h1><p>Other information.</p>',
+          ),
+        }),
+      );
+      await page.goto(href);
+      const id = await (
+        await worker()
+      ).evaluate(async (url) => (await chrome.tabs.query({ url }))[0]?.id, href);
+      expect(id).toBeDefined();
+      const before = await invariant();
+
+      const read = JSON.parse(
+        (await command('--browser', 'chromium', 'read', String(id), '--json')).stdout,
+      );
+      expect(read.text).toContain(
+        '# Install\n\nSystem **requirements**\n\n_Four GB_ RAM is required.\n\n## Diagnostics',
+      );
+      expect(read.data.sections).toMatchObject([
+        { number: '1', title: 'Install' },
+        { number: '1.1', title: 'Diagnostics' },
+        { number: '2', title: 'Appendix' },
+      ]);
+      const full = await helperRequest('read', { id, full: true, section: '1' });
+      expect(full.text).toContain('System **requirements**\n\n_Four GB_ RAM is required.');
+      expect(full.text).not.toContain('Appendix');
+      const found = await helperRequest('find', { id, query: 'Four GB RAM' });
+      expect(found).toMatchObject({
+        data: { matches: [{ section: '1', line: 'Four GB RAM is required.' }] },
+      });
+      const [result] = await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'find_in_tab', arguments: { id, query: 'System requirements' } },
+      });
+      expect(result.result.content).toEqual([{ type: 'text', text: '1. [1] System requirements' }]);
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+    }
+  });
+
   test('reads a sleeping tab and reports the reload', async () => {
     const sleeping = await context.newPage();
     await sleeping.goto(url('article.test', '/sleeping'));
