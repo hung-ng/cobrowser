@@ -302,7 +302,7 @@ test.describe('extraction correctness', () => {
             ? 'Code,Notes,Owner,Status\r\n' +
               '"\r\n    repeat task\r\n\r\n","  retain spaces  ",,\r\n' +
               'Plain,,Keep column,\r\nWhitespace,"\t  ",,\r\nEmpty,"",,\r\n' +
-              'Last," a "'
+              'Last," a "\r\nLiteral,<br> &#32; &#9;'
             : '<html><body>Sheet viewer fixture.</body></html>',
         });
       },
@@ -457,8 +457,19 @@ test.describe('extraction correctness', () => {
           '| Whitespace | &#9;&#32;&#32; |',
           '| Empty |',
           '| Last | &#32;a&#32; |',
+          String.raw`| Literal | \<br\> \&#32; \&#9; |`,
         ].join('\n'),
       );
+      for (const query of ['<br>', '&#32;', '&#9;']) {
+        const found = await call(seam, 'find', { id: ids.sheet, query });
+        expect
+          .soft(found.data.matches)
+          .toEqual([{ line: '| Literal | <br> &#32; &#9; |', section: '0' }]);
+      }
+      const code = await call(seam, 'find', { id: ids.sheet, query: 'repeat task' });
+      expect.soft(code.data.matches).toEqual([{ line: '    repeat task', section: '0' }]);
+      const spaces = await call(seam, 'find', { id: ids.sheet, query: 'retain spaces' });
+      expect.soft(spaces.data.matches).toEqual([{ line: ' |   retain spaces   |', section: '0' }]);
     });
 
     test(`${seam} keeps block links out of plain reads and search`, async () => {

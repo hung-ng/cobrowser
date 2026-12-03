@@ -262,10 +262,7 @@ function disconnectForProtocol(port: chrome.runtime.Port, message: string) {
 }
 
 function tabNotFound(tabId: number): Error {
-  return Object.assign(
-    new Error(`Tab ${tabId} was not found. Run cobrowser tabs and choose an existing tab.`),
-    { code: 'TAB_NOT_FOUND' },
-  );
+  return Object.assign(new Error(`Tab ${tabId} was not found.`), { code: 'TAB_NOT_FOUND' });
 }
 
 async function getTab(tabId: number): Promise<chrome.tabs.Tab> {

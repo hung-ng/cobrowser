@@ -33,6 +33,7 @@ export interface ConvertedPage {
   title: string;
   markdown: string;
   plainText?: boolean;
+  sheetTable?: boolean;
   words: number;
   sections: SectionNode[];
   pages: string[];
@@ -242,6 +243,7 @@ export function convertSpecialSnapshot(snapshot: PageSnapshot): ConvertedPage {
   } else if (special.kind === 'google-sheet') markdown = csvToMarkdown(special.text || '');
   else markdown = (special.text || '').trim();
   markdown = redactEmbeddedUrls(stripUnsafeControls(markdown));
+  const sheetTable = special.kind === 'google-sheet' && Boolean(markdown);
   if (!markdown)
     markdown =
       special.kind === 'pdf'
@@ -256,6 +258,7 @@ export function convertSpecialSnapshot(snapshot: PageSnapshot): ConvertedPage {
     title: snapshot.title,
     markdown,
     plainText,
+    sheetTable,
     words,
     sections,
     pages: documentPages?.length ? documentPages : splitPages(markdown, 20_000),

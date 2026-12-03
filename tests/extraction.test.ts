@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { convertSnapshot, convertSpecialSnapshot, plainLinks } from '../src/shared/read.js';
-import { findInMarkdown } from '../src/shared/search.js';
+import { findInMarkdown, findInSheetTable } from '../src/shared/search.js';
 import { buildSectionTree, flattenSections } from '../src/shared/sections.js';
 
 function converted(html: string) {
@@ -103,8 +103,9 @@ describe('rendered search text', () => {
       ].join('\n'),
     );
     for (const cell of [...cells, markup])
-      expect(findInMarkdown(read, cell)).toEqual([{ line: `| ${cell} |`, section: '0' }]);
-    expect(findInMarkdown(read, 'Literal <br>')).toHaveLength(1);
+      expect(findInSheetTable(read, cell)).toEqual([{ line: `| ${cell} |`, section: '0' }]);
+    expect(findInSheetTable(read, '<br>')).toEqual([{ line: 'Literal <br> |', section: '0' }]);
+    expect(findInSheetTable(read, '---')).toEqual([]);
   });
 
   it('searches nested HTML cells once and keeps their source section', () => {

@@ -939,6 +939,102 @@ test.describe('public continuations', () => {
     }
   });
 
+  test('pins missing-tab recovery and omits a command that cannot fit', async () => {
+    const missing = 888_888;
+    const invocations = [
+      { command: 'read', tool: 'read_tab', tail: [], params: {} },
+      { command: 'find', tool: 'find_in_tab', tail: ['phrase'], params: { query: 'phrase' } },
+      { command: 'query', tool: 'query_tab', tail: ['article'], params: { selector: 'article' } },
+      { command: 'selection', tool: 'get_selection', tail: [], params: {} },
+    ];
+    let alternateRequests = 0;
+    const alternate = createServer((_request, reply) => {
+      alternateRequests++;
+      reply.end(JSON.stringify({ ok: true, text: 'Alternate browser' }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      alternate.once('error', reject);
+      alternate.listen(path.join(home, 'run/alternate.sock'), resolve);
+    });
+    const messages = async (maxChars: number) => {
+      const helperReplies = await Promise.all(
+        invocations.map(async ({ command, tail, params }) => {
+          const socket = await rawRequest(command, { id: missing, ...params, maxChars });
+          expect(socket.body.length).toBeLessThanOrEqual(maxChars);
+          expect(socket.payload.error.code).toBe('TAB_NOT_FOUND');
+          const cliError = await cli(
+            command,
+            String(missing),
+            ...tail,
+            '--max-chars',
+            String(maxChars),
+            '--json',
+          ).catch((error) => error);
+          expect(cliError.code).toBe(1);
+          expect(cliError.stdout.length).toBeLessThanOrEqual(maxChars);
+          const reply = JSON.parse(cliError.stdout);
+          expect(reply.error.code).toBe('TAB_NOT_FOUND');
+          return [socket.payload.error.message, reply.error.message] as string[];
+        }),
+      );
+      const rpc = exec(process.execPath, [path.join(root, 'dist/cli.js'), 'mcp'], {
+        env: environment(),
+        timeout: 5_000,
+      });
+      rpc.child.stdin!.end(
+        invocations
+          .map(({ tool, params }, index) =>
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: index + 1,
+              method: 'tools/call',
+              params: {
+                name: tool,
+                arguments: { id: missing, ...params, browser: 'probe', maxChars },
+              },
+            }),
+          )
+          .join('\n') + '\n',
+      );
+      const { stdout } = await rpc;
+      const replies = stdout
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      expect(replies.map(({ id }) => id).sort()).toEqual([1, 2, 3, 4]);
+      const mcpMessages = replies.map((reply) => {
+        expect(JSON.stringify(reply).length).toBeLessThanOrEqual(maxChars);
+        expect(reply.result?.isError || reply.error?.code === -32000).toBe(true);
+        const message = reply.result?.content[0].text ?? reply.error.message;
+        expect(message).toContain('TAB_NOT_FOUND');
+        return message as string;
+      });
+      return [...helperReplies.flat(), ...mcpMessages];
+    };
+
+    try {
+      const recovery = 'cobrowser --browser probe tabs --max-chars 500';
+      const full = await messages(500);
+      for (const message of full)
+        expect.soft(message).toContain(`run ${recovery} and choose an existing tab.`);
+      const generated = /run (cobrowser .+?) and choose an existing tab/i.exec(full[0])?.[1];
+      expect(generated).toBeDefined();
+      const { stdout, stderr } = await exec(
+        process.execPath,
+        [path.join(root, 'dist/cli.js'), ...generated!.split(' ').slice(1)],
+        { env: { ...environment(), FORCE_COLOR: undefined, NO_COLOR: undefined } },
+      ).catch((error) => error);
+      expect.soft(stderr).toBe('');
+      expect.soft(stdout).toMatch(/^43\s/m);
+      expect(alternateRequests).toBe(0);
+
+      for (const message of await messages(100))
+        expect.soft(message).not.toMatch(/\brun\b|cobrowser|--browser/i);
+    } finally {
+      await new Promise<void>((resolve) => alternate.close(() => resolve()));
+    }
+  });
+
   test('keeps an outline with one page whole across continuation cap changes', async () => {
     const rpc = await mcpRead({ id: 49 });
     expect(rpc.structuredContent.data.pages).toBe(1);

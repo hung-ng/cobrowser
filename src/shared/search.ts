@@ -246,6 +246,20 @@ function* plainSearchLines(text: string): Generator<SearchMatch> {
   yield { line: text.slice(start), section: '0' };
 }
 
+function* sheetSearchLines(markdown: string): Generator<SearchMatch> {
+  let row = 0;
+  for (const { line } of plainSearchLines(markdown)) {
+    if (row++ === 1) continue;
+    // Consume escaped literals before interpreting the markers added for Markdown table cells.
+    const renderedRow = line.replace(/\\(.)|<br>|&#(?:9|32);/g, (match, escaped?: string) => {
+      if (escaped !== undefined) return escaped;
+      if (match === '<br>') return '\n';
+      return match === '&#9;' ? '\t' : ' ';
+    });
+    yield* plainSearchLines(redactEmbeddedUrls(renderedRow));
+  }
+}
+
 function findInLines(lines: Iterable<SearchMatch>, query: string, limit: number): SearchMatch[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
@@ -266,4 +280,8 @@ export function findInMarkdown(markdown: string, query: string, limit = 20): Sea
 
 export function findInPlainText(text: string, query: string, limit = 20): SearchMatch[] {
   return findInLines(plainSearchLines(text), query, limit);
+}
+
+export function findInSheetTable(markdown: string, query: string, limit = 20): SearchMatch[] {
+  return findInLines(sheetSearchLines(markdown), query, limit);
 }

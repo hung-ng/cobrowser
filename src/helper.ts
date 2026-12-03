@@ -38,7 +38,7 @@ import {
   type ConvertedPage,
   type PageSnapshot,
 } from './shared/read.js';
-import { findInMarkdown, findInPlainText } from './shared/search.js';
+import { findInMarkdown, findInPlainText, findInSheetTable } from './shared/search.js';
 import { parseDuration } from './shared/duration.js';
 import { shellCommandArg, shellCommandTextArgs } from './shared/command.js';
 import {
@@ -112,6 +112,16 @@ function responseTextBudget(params: RequestBody): ResponseTextBudget {
     available: Math.max(0, socketCap - envelope),
     overhead: maxCharsFor(params.maxChars) - socketCap + envelope,
   };
+}
+
+function boundedRecoveryMessage(
+  code: string,
+  message: string,
+  fallback: string,
+  cap: number,
+): string {
+  const errorSize = JSON.stringify({ ok: false, error: { code, message } }).length;
+  return errorSize <= cap ? message : fallback;
 }
 
 function oneLine(value: unknown, maxLength = 200): string {
@@ -718,14 +728,15 @@ function formatRead(
         browser,
       );
       const message = `Section ${sectionNumber} was not found. Run ${recovery} to see the outline.`;
-      const errorSize = JSON.stringify({
-        ok: false,
-        error: { code: 'BAD_REQUEST', message },
-      }).length;
       // Leave room for the client's response envelope so the command stays whole.
       throw error(
         'BAD_REQUEST',
-        errorSize <= responseCap(params) ? message : 'Section not found. Read without a section.',
+        boundedRecoveryMessage(
+          'BAD_REQUEST',
+          message,
+          'Section not found. Read without a section.',
+          responseCap(params),
+        ),
       );
     }
     return pagedText(
@@ -1470,9 +1481,12 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const maxChars = maxCharsFor(body.maxChars);
           const { available: textCap, overhead } = responseTextBudget(body);
           const item = await readOne(id);
-          const matches = item.page.plainText
-            ? findInPlainText(item.page.markdown, query)
-            : findInMarkdown(readBody(item.page.markdown, {}), query);
+          const { page } = item;
+          const matches = page.sheetTable
+            ? findInSheetTable(page.markdown, query)
+            : page.plainText
+              ? findInPlainText(page.markdown, query)
+              : findInMarkdown(readBody(page.markdown, {}), query);
           const text = matches.length
             ? matches
                 .map(
@@ -1882,7 +1896,24 @@ function createHelperServer(options: HelperServerOptions): http.Server {
         throw error('BAD_REQUEST', 'Unknown cobrowser command. Use a supported cobrowser command.');
       } catch (error: any) {
         const code = normalizeErrorCode(error?.code, 'BAD_REQUEST');
-        const message = oneLine(error?.message || 'The cobrowser request failed.', 500);
+        let message = oneLine(error?.message || 'The cobrowser request failed.', 500);
+        const missingTab =
+          code === 'TAB_NOT_FOUND'
+            ? /^Tab (\d+) was not found\.(?: Run cobrowser tabs and choose an existing tab\.)?$/.exec(
+                message,
+              )
+            : null;
+        if (missingTab) {
+          const recovery = [...commandPrefix(browser), 'tabs'];
+          if (body.maxChars !== undefined) recovery.push('--max-chars', String(errorCap));
+          const problem = `Tab ${missingTab[1]} was not found`;
+          message = boundedRecoveryMessage(
+            code,
+            `${problem}, so run ${recovery.join(' ')} and choose an existing tab.`,
+            `${problem}, so choose an existing tab.`,
+            validatedCap,
+          );
+        }
         send(code === 'BAD_REQUEST' ? 400 : 500, { ok: false, error: { code, message } });
       }
     });
