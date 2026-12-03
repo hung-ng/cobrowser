@@ -1165,8 +1165,44 @@ describe('URL redaction', () => {
     expect(redactUrlLine('See https:user:fixture @example.test/path')).toBe(
       'See https:example.test/path',
     );
+    expect(redactUrlLine('See https:user:fix ture@example.test/path')).toBe(
+      'See https:example.test/path',
+    );
     expect(redactUrlLine('See https://example.test @author')).toBe(
       'See https://example.test @author',
+    );
+    for (const text of [
+      'See https://example.test:8080 @author',
+      'https://example.test:8080 editor@example.test',
+      'https://docs.example\neditor@example.test',
+      'https://intranet\neditor@example.test',
+      'https://café.example\neditor@example.test',
+      'https://docs.example\nweb+https:ordinary@example.test',
+    ]) {
+      expect(redactEmbeddedUrls(text)).toBe(text);
+      expect(redactMarkdownUrls(text)).toBe(text);
+    }
+    for (const separator of ['\n', ',']) {
+      const adjacent = `https://docs.example${separator}https://user:fixture@example.test/page`;
+      const expected = `https://docs.example${separator}https://example.test/page`;
+      expect(redactEmbeddedUrls(adjacent)).toBe(expected);
+      expect(redactMarkdownUrls(adjacent)).toBe(expected);
+    }
+    for (const control of ['\t', '\r', '\n']) {
+      const middle = `https://fixture:fi${control}xture@example.test/page`;
+      const trailing = `https://fixture:123${control}@example.test/page`;
+      const dottedUser = `https://fixture.test${control}:fixture@example.test/page`;
+      expect(redactEmbeddedUrls(middle)).toBe('https://example.test/page');
+      expect(redactMarkdownUrls(middle)).toBe('https://example.test/page');
+      expect(redactEmbeddedUrls(trailing)).toBe('https://example.test/page');
+      expect(redactEmbeddedUrls(dottedUser)).toBe('https://example.test/page');
+    }
+    const bareAfterSpace = 'https://public.example https:fixture:secret@example.test/page';
+    expect(redactEmbeddedUrls(bareAfterSpace)).toBe(
+      'https://public.example https:example.test/page',
+    );
+    expect(redactMarkdownUrls(bareAfterSpace)).toBe(
+      'https://public.example https:example.test/page',
     );
     expect(
       redactMarkdownUrls(String.raw`[Link](https://user:part@escaped\)@example.test/page)`),

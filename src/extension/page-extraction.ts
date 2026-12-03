@@ -18,17 +18,28 @@ export function extractPage(options: ExtractionOptions) {
   const urlAttribute = /^(?:action|cite|data|formaction|href|poster|src)$/i;
   let detachedDocument: Document | undefined;
   let rawNoscript: boolean | undefined;
-  const { pattern, flags } = options.credentialRedaction;
+  const { pattern, flags, hostOrPort } = options.credentialRedaction;
   const authorityCredentials = new RegExp(pattern, flags);
+  const possibleAuthority = new RegExp(hostOrPort);
 
   function redactText(value: string): string {
     if (!value.includes('@')) return value;
     return value.replace(authorityCredentials, (match, prefix: string, authority: string) => {
-      const at = authority.lastIndexOf('@');
-      if (at === -1) return match;
-      const userinfo = authority.slice(0, at);
-      if (userinfo.includes(' ') && !userinfo.includes(':')) return match;
-      return prefix + authority.slice(at + 1);
+      let at = authority.lastIndexOf('@');
+      const gap = /[ \t\r\n]+/.exec(authority);
+      if (gap && gap.index < at) {
+        const first = authority.slice(0, gap.index);
+        const firstAt = first.lastIndexOf('@');
+        const host = first.slice(firstAt + 1);
+        const following = authority[gap.index + gap[0].length];
+        if (
+          following !== ':' &&
+          (following !== '@' || gap[0].includes(' ')) &&
+          possibleAuthority.test(host)
+        )
+          at = firstAt;
+      }
+      return at === -1 ? match : prefix + authority.slice(at + 1);
     });
   }
 
@@ -78,7 +89,11 @@ export function extractPage(options: ExtractionOptions) {
       base.password = '';
       const url = baseHref ? new URL(element.href) : new URL(value, base);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return value;
-      if (!url.username && !url.password) return redactUrlTail(value);
+      if (!url.username && !url.password) {
+        // Resolve ambiguous relative URLs before Markdown loses the document's base URL.
+        const relativeToBase = !relative && !/^https?:[/\\]{2}/i.test(address);
+        return redactUrlTail(options.kind === 'read' && relativeToBase ? url.href : value);
+      }
       url.username = '';
       url.password = '';
       const sanitized = relative ? url.href.slice(url.protocol.length) : url.href;

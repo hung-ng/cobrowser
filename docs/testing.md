@@ -68,7 +68,9 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-On 2026-12-03, `npm run check` passed at `18ffc6a` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each passed 167 unit tests, 464 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+On 2026-12-03, `npm run check` passed at `c3cff53` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each passed 167 unit tests, 464 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+
+Credential redaction tests cover tabs and line breaks inside credentials, neighboring URLs and email addresses, and credentials split across HTML text nodes. The Chromium fixture also checks that query HTML keeps a same-scheme relative `href` intact and that Markdown links preserve where relative references point.
 
 The first Debian run at `1fe7db6` missed one Sheets PDF fetch. Ten focused replays passed. The test now opens each export in its own tab and waits for Chromium to report the completed navigation. Four focused macOS cases also passed with that fixture change.
 

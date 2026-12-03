@@ -2645,11 +2645,22 @@ test.describe.serial('core loop', () => {
         paragraph.id = 'credential-spellings';
         paragraph.textContent = urls;
         document.body.append(paragraph);
+        const splitUrl = document.createElement('p');
+        for (const part of ['https:', 'synthetic-joined:fix\tture@example.test/joined']) {
+          const span = document.createElement('span');
+          span.textContent = part;
+          splitUrl.append(span);
+        }
+        document.body.append(splitUrl);
         const link = document.createElement('a');
         link.id = 'relative-scheme-link';
         link.setAttribute('href', 'http:reference@example.test/path');
         link.textContent = 'Relative reference';
         document.body.append(link);
+        const escapedLink = document.createElement('a');
+        escapedLink.setAttribute('href', 'http:reference\tpath\\<file>@example.test/path');
+        escapedLink.textContent = 'Relative reference with escapes';
+        document.body.append(escapedLink);
       });
       const before = await invariant();
       let tabId: number | undefined;
@@ -2698,7 +2709,14 @@ test.describe.serial('core loop', () => {
       expect.soft(markup.text).toContain('https:example.test/third');
       expect.soft(markup.text).not.toContain('synthetic-title-tab');
       const read = await helperRequest('read', { id: tabId, full: true, links: true });
-      expect.soft(read.text).toContain('[Relative reference](http:reference@example.test/path)');
+      const link = new URL('/reference@example.test/path', page.url());
+      link.username = '';
+      link.password = '';
+      expect.soft(read.text).toContain(`[Relative reference](${link.href})`);
+      const escapedLink = new URL('/referencepath/<file>@example.test/path', link);
+      expect.soft(read.text).toContain(`[Relative reference with escapes](${escapedLink.href})`);
+      expect.soft(read.text).toContain('https:example.test/joined');
+      expect.soft(read.text).not.toContain('synthetic-joined');
       expectInvariantUnchanged(before, await invariant());
     } finally {
       await page.close();

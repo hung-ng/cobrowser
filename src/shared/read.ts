@@ -194,7 +194,7 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     filter: 'img',
     replacement: (_content, node) => describeImage(node, (alt) => turndown.escape(alt)),
   });
-  const markdown = redactMarkdownUrls(stripUnsafeControls(turndown.turndown(content).trim()), true);
+  const markdown = redactMarkdownUrls(stripUnsafeControls(turndown.turndown(content).trim()));
   const words = markdown ? markdown.split(/\s+/).length : 0;
   const sections = buildSectionTree(markdown);
   let host = '';

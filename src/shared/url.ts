@@ -23,37 +23,46 @@ const httpScheme = /(?<![a-z\d+.-])https?:/.source;
 const separators = /[/\\\t\r\n]*/.source;
 const relativeAuthority = `${/(?<![a-z\d.+:/\\-])\/\//.source}${separators}`;
 const httpAuthority = `${httpScheme}${separators}`;
-// Chromium can replace tabs in page titles with spaces before reporting the title.
-const plainUserinfo = /(?:[^\s/\\?#<>]|[\t\r\n]| +(?=@))*/.source;
-const markdownUserinfo = /(?:[^\s/\\?#<>]|[\t\r\n]|\\[\\<>()`*_[\]~|&])*/.source;
+const nextUrl = `(?:${httpScheme}[/\\\\]|(?<=[ \\t\\r\\n])https?:)`;
+const authorityCharacter = `(?!${nextUrl})${/(?:[^\s/\\?#<>]|[\t\r\n])/.source}`;
+const markdownEscape = /\\[\\<>()`*_[\]~|&]/.source;
+const hostOrPort = /^(?:[^:\s]+|\[[\dA-Fa-f:.]+\])(?::\d*)?$/;
+
+function authorityToken(character: string): string {
+  // Browser titles and Markdown conversion can turn a tab inside userinfo into a space.
+  return `${character}*(?: +(?=${character}*@)${character}*)?`;
+}
 
 // Consume the authority even without an at sign so repeated schemes do not rescan a long token.
 export const URL_CREDENTIAL_REDACTION = {
-  pattern: `(${httpAuthority}|${relativeAuthority})(${plainUserinfo})`,
+  pattern: `(${httpAuthority}|${relativeAuthority})(${authorityToken(`(?:${authorityCharacter})`)})`,
   flags: 'gi',
+  hostOrPort: hostOrPort.source,
 };
 const authorityCredentials = new RegExp(
   URL_CREDENTIAL_REDACTION.pattern,
   URL_CREDENTIAL_REDACTION.flags,
 );
 const markdownCredentials = new RegExp(
-  `(${httpAuthority}|${relativeAuthority})(${markdownUserinfo})`,
-  'gi',
-);
-// Browser HTML already resolves and redacts URL attributes before Markdown conversion.
-const browserMarkdownCredentials = new RegExp(
-  `(${httpScheme}//${separators}|${relativeAuthority})(${markdownUserinfo})`,
+  `(${httpAuthority}|${relativeAuthority})(${authorityToken(`(?:${authorityCharacter}|${markdownEscape})`)})`,
   'gi',
 );
 
 function redactCredentials(text: string, pattern: RegExp): string {
   if (!text.includes('@')) return text;
   return text.replace(pattern, (match, prefix: string, authority: string) => {
-    const at = authority.lastIndexOf('@');
-    if (at === -1) return match;
-    const userinfo = authority.slice(0, at);
-    if (userinfo.includes(' ') && !userinfo.includes(':')) return match;
-    return prefix + authority.slice(at + 1);
+    let at = authority.lastIndexOf('@');
+    const gap = /[ \t\r\n]+/.exec(authority);
+    if (gap && gap.index < at) {
+      const first = authority.slice(0, gap.index);
+      const firstAt = first.lastIndexOf('@');
+      const host = first.slice(firstAt + 1);
+      const following = authority[gap.index + gap[0].length];
+      // A complete URL can be followed by an email or a separate mention.
+      if (following !== ':' && (following !== '@' || gap[0].includes(' ')) && hostOrPort.test(host))
+        at = firstAt;
+    }
+    return at === -1 ? match : prefix + authority.slice(at + 1);
   });
 }
 
@@ -61,11 +70,8 @@ export function redactEmbeddedUrls(value: unknown): string {
   return redactCredentials(String(value ?? ''), authorityCredentials);
 }
 
-export function redactMarkdownUrls(markdown: string, fromBrowserHtml = false): string {
-  return redactCredentials(
-    markdown,
-    fromBrowserHtml ? browserMarkdownCredentials : markdownCredentials,
-  );
+export function redactMarkdownUrls(markdown: string): string {
+  return redactCredentials(markdown, markdownCredentials);
 }
 
 export function redactUrlLine(value: unknown): string {
