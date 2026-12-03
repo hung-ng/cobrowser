@@ -881,6 +881,69 @@ fs.lstat = async (file, ...args) => {
   });
 });
 
+test('setup reports unacknowledged helper restarts after installing the runtime', async () => {
+  await withInstall(async (install) => {
+    const socket = path.join(install.home, 'run/original.sock');
+    const staleSocket = path.join(install.root, 'stale-helper.sock');
+    await mkdir(path.dirname(socket), { mode: 0o700 });
+    const restarts: string[] = [];
+    let acknowledgement: 'reject' | 'disconnect' | 'accept' = 'reject';
+    const server = createServer((request, response) => {
+      request.resume();
+      request.on('end', () => {
+        if (request.url === '/v1/status') {
+          response.end(JSON.stringify({ ok: true, data: { connected: true } }));
+          return;
+        }
+        if (request.url !== '/v1/restart') {
+          response.writeHead(404).end();
+          return;
+        }
+        restarts.push(acknowledgement);
+        if (acknowledgement === 'disconnect') request.socket.destroy();
+        else response.writeHead(acknowledgement === 'reject' ? 503 : 200).end('{}');
+      });
+    });
+    const warning = 'Could not confirm the original helper restart';
+    const success = 'original helper restart requested';
+    const upgrade = () => install.run(['setup', '--browser', 'original'], { source: nextSource });
+    try {
+      server.listen(socket);
+      await once(server, 'listening');
+      await chmod(socket, 0o600);
+      for (const outcome of ['reject', 'disconnect', 'accept'] as const) {
+        acknowledgement = outcome;
+        const result = await upgrade();
+        expect(result.code, result.stderr).toBe(0);
+        if (outcome === 'accept') {
+          expect(result.stdout).toContain(success);
+          expect(result.stdout).not.toContain(warning);
+        } else {
+          expect(result.stdout).toContain(warning);
+          expect(result.stdout).not.toContain(success);
+        }
+        await assertRegistrations(install, ['original'], nextVersion);
+      }
+      expect(restarts).toEqual(['reject', 'disconnect', 'accept']);
+      await rename(socket, staleSocket);
+    } finally {
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
+    }
+    const offline = await upgrade();
+    expect(offline.code, offline.stderr).toBe(0);
+    expect(offline.stdout).not.toContain(warning);
+    expect(offline.stdout).not.toContain(success);
+
+    await rename(staleSocket, socket);
+    const stale = await upgrade();
+    expect(stale.code, stale.stderr).toBe(0);
+    expect(stale.stdout).not.toContain(warning);
+    expect(stale.stdout).not.toContain(success);
+  });
+});
+
 async function filesUnder(directory: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   for (const entry of await readdir(directory, { withFileTypes: true })) {

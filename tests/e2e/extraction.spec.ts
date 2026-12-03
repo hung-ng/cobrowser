@@ -73,7 +73,7 @@ const fixtures: Record<string, string> = {
     '<td>Visible <span hidden>draft</span><span style="display:none">private</span>' +
     '<span style="display: none !important">priorityhidden</span>' +
     '<span style="visibility: hidden">vishidden</span> line</td>' +
-    '<td><pre><code>  let value  = 1;\n\n  done()</code></pre></td>' +
+    '<td><pre><code>  let value  = 1;<br><br>  done()</code></pre></td>' +
     '<td><a href="https://example.test/table-source" title="Table reference">Source label</a></td>' +
     '<td id="visibility-override"><span style="visibility: hidden">concealed phrase ' +
     '<b style="visibility: visible">Restored phrase</b></span>' +
@@ -669,6 +669,7 @@ test.describe('extraction correctness', () => {
         'vishidden',
         'concealed phrase',
         'unrendered phrase',
+        '1;  done()',
       ]) {
         const hidden = await call(seam, 'find', { id: ids.imageTable, query });
         expect(hidden.data.matches).toEqual([]);

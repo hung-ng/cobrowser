@@ -703,8 +703,12 @@ async function installSetup(
       const status = !reloadExtension && revision ? await helperStatus(root, browser) : undefined;
       const needsReload =
         reloadExtension || !status?.connected || status.extensionRevision !== revision;
-      if (await restartHelper(root, browser, needsReload))
-        messages.push(`${browser} helper restart requested`);
+      const restart = await restartHelper(root, browser, needsReload);
+      if (restart === 'requested') messages.push(`${browser} helper restart requested`);
+      else if (restart === 'unconfirmed')
+        messages.push(
+          `Could not confirm the ${browser} helper restart, so run cobrowser doctor to check its status.`,
+        );
     }
   }
   await registerMcp('claude', runtime, messages);
@@ -770,17 +774,19 @@ async function prepareRunDirectory(directory: string, messages: string[]): Promi
   return false;
 }
 
+type HelperRestart = 'offline' | 'requested' | 'unconfirmed';
+
 async function restartHelper(
   root: string,
   browser: string,
   reloadExtension: boolean,
-): Promise<boolean> {
+): Promise<HelperRestart> {
   const socketPath = path.join(root, 'run', `${browser}.sock`);
-  if (!fs.existsSync(socketPath)) return false;
+  if (!fs.existsSync(socketPath)) return 'offline';
   return new Promise((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (value: boolean) => {
+    const finish = (value: HelperRestart) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
@@ -790,16 +796,20 @@ async function restartHelper(
       { socketPath, path: '/v1/restart', method: 'POST' },
       (response) => {
         response.resume();
-        response.once('end', () => finish(response.statusCode === 200));
-        response.once('aborted', () => finish(false));
-        response.once('error', () => finish(false));
+        response.once('end', () =>
+          finish(response.statusCode === 200 ? 'requested' : 'unconfirmed'),
+        );
+        response.once('aborted', () => finish('unconfirmed'));
+        response.once('error', () => finish('unconfirmed'));
       },
     );
     timer = setTimeout(() => {
+      finish('unconfirmed');
       request.destroy();
-      finish(false);
     }, 2_000);
-    request.once('error', () => finish(false));
+    request.once('error', (error: NodeJS.ErrnoException) =>
+      finish(error.code === 'ENOENT' || error.code === 'ECONNREFUSED' ? 'offline' : 'unconfirmed'),
+    );
     request.end(JSON.stringify({ reloadExtension }));
   });
 }

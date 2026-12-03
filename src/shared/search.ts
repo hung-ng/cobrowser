@@ -137,6 +137,7 @@ function renderedTableCells(html: string): string[] {
     (cell) => {
       for (const nested of cell.querySelectorAll('table')) nested.replaceWith('\n');
       const code = Array.from(cell.querySelectorAll('pre')).flatMap((block) => {
+        for (const lineBreak of block.querySelectorAll('br')) lineBreak.replaceWith('\n');
         const lines = (block.textContent ?? '').split(/\r?\n/);
         block.replaceWith('\n');
         return lines;
