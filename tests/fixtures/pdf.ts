@@ -13,6 +13,7 @@ export interface PdfPageFixture {
   compressed?: boolean;
   filter?: string;
   indirectContents?: boolean;
+  images?: { width: number; height: number; compressedPixels: Buffer }[];
 }
 
 export function pdfLiteralText(text: string): string {
@@ -30,8 +31,22 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
   objects.set(4, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
   let nextId = 100;
   for (const [index, page] of pages.entries()) {
+    const imageReferences: string[] = [];
+    const drawings: string[] = [];
+    for (const [position, image] of (page.images ?? []).entries()) {
+      const id = nextId++;
+      const name = `/Im${position + 1}`;
+      imageReferences.push(`${name} ${id} 0 R`);
+      drawings.push(`q 72 0 0 72 ${72 * position} 550 cm ${name} Do Q`);
+      objects.set(
+        id,
+        `<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.compressedPixels.length} >>\nstream\n${image.compressedPixels.toString('latin1')}\nendstream`,
+      );
+    }
+    const xObjects = imageReferences.length ? ` /XObject << ${imageReferences.join(' ')} >>` : '';
+    const streams = drawings.length ? [drawings.join('\n'), ...page.streams] : page.streams;
     const contents: number[] = [];
-    for (const source of page.streams) {
+    for (const source of streams) {
       const id = nextId++;
       contents.push(id);
       const bytes = page.compressed
@@ -51,7 +66,7 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
     }
     objects.set(
       pageIds[index],
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents ${contentsEntry} >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >>${xObjects} >> /Contents ${contentsEntry} >>`,
     );
   }
   if (outline.length) {

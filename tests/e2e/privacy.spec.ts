@@ -251,7 +251,7 @@ test.describe.serial('browser privacy', () => {
       args: [
         `--disable-extensions-except=${extension}`,
         `--load-extension=${extension}`,
-        '--host-resolver-rules=MAP article.test 127.0.0.1,MAP private.test 127.0.0.1',
+        '--host-resolver-rules=MAP article.test 127.0.0.1,MAP private.test 127.0.0.1,MAP xn--caf-dma.test 127.0.0.1',
       ],
     });
     await (
@@ -437,6 +437,33 @@ test.describe.serial('browser privacy', () => {
     } finally {
       await page.close();
       await options.close();
+    }
+  });
+
+  test('saves dotted denylist paths and international host names', async () => {
+    const { page, id } = await privatePage('/private./note');
+    const international = await context.newPage();
+    const { page: allowed, id: allowedId } = await privatePage('/private/note');
+    const options = await context.newPage();
+    try {
+      await international.goto(url('xn--caf-dma.test', '/note'));
+      const internationalId = await tabId(international);
+      await options.goto(`chrome-extension://${extensionId}/options.html`);
+      await options.locator('#denylist').fill('article.test./private.\ncafé.test');
+      await options.locator('#save').click();
+      await expect(options.locator('#denylist')).toHaveValue(
+        'article.test/private.\nxn--caf-dma.test',
+      );
+      await unchanged(async () => {
+        for (const denied of [id, internationalId])
+          expect(await socket('read', { id: denied })).toMatchObject({
+            ok: false,
+            error: { code: 'DENIED' },
+          });
+        expect(await socket('read', { id: allowedId })).toMatchObject({ ok: true });
+      });
+    } finally {
+      await Promise.all([page.close(), international.close(), allowed.close(), options.close()]);
     }
   });
 

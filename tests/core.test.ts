@@ -350,6 +350,36 @@ describe('denylist', () => {
     expect(matchesDenylist('https://icloud.com/photos', ['icloud.com/mail'])).toBe(false);
   });
 
+  it('normalizes browser hosts and preserves periods in the path', () => {
+    const patterns = normalizeDenylist([
+      '*.CAFÉ.TEST./private.',
+      '[0:0:0:0:0:0:0:1]/private.',
+      '127.1/private.',
+    ]);
+    expect(patterns).toEqual(['xn--caf-dma.test/private.', '[::1]/private.', '127.0.0.1/private.']);
+    expect(normalizeDenylist(patterns)).toEqual(patterns);
+    expect(matchesDenylist('https://sub.café.test/private./notes', patterns)).toBe(true);
+    expect(matchesDenylist('http://[::1]/private.', patterns)).toBe(true);
+    expect(matchesDenylist('http://127.0.0.1/private.', patterns)).toBe(true);
+    expect(matchesDenylist('https://café.test/private/notes', patterns)).toBe(false);
+    for (const pattern of ['user@bank.test', 'bank.test:80', 'ba%6ek.test', 'bank.test\\other'])
+      expect(normalizeDenylistPattern(pattern)).toBeUndefined();
+  });
+
+  it('resolves whole dot segments like the browser does', () => {
+    const patterns = normalizeDenylist([
+      'bank.test/private/.',
+      'example.test/.',
+      'article.test/other/.%2E/private.',
+    ]);
+    expect(patterns).toEqual(['bank.test/private', 'example.test', 'article.test/private.']);
+    expect(matchesDenylist('https://bank.test/private/note', patterns)).toBe(true);
+    expect(matchesDenylist('https://example.test/notes', patterns)).toBe(true);
+    expect(matchesDenylist('https://article.test/private./notes', patterns)).toBe(true);
+    expect(normalizeDenylistPattern('bank.test/path?query/../private')).toBeUndefined();
+    expect(normalizeDenylistPattern('bank.test/path#fragment/../private')).toBeUndefined();
+  });
+
   it('compares encoded paths without changing stored patterns', () => {
     const patterns = normalizeDenylist(['ARTICLE.TEST/private%20folder', 'article.test/caf%C3%A9']);
     expect(patterns).toEqual(['article.test/private%20folder', 'article.test/caf%c3%a9']);

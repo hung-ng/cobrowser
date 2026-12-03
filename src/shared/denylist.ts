@@ -22,9 +22,20 @@ export const DEFAULT_DENYLIST = [
 export const MAX_DENYLIST_ENTRIES = 256;
 export const MAX_DENYLIST_PATTERN_LENGTH = 2_048;
 
+function normalizePath(path: string): string {
+  if (!/\/(?:\.|%2e){1,2}(?=\/|$)/.test(path)) return path;
+  const segments: string[] = [];
+  for (const segment of path.slice(1).split('/')) {
+    const dots = segment.replaceAll('%2e', '.');
+    if (dots === '..') segments.pop();
+    else if (dots !== '.') segments.push(segment);
+  }
+  return `/${segments.join('/')}`.replace(/\/+$/, '');
+}
+
 export function normalizeDenylistPattern(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim().toLowerCase();
+  const trimmed = value.trim();
   if (
     !trimmed ||
     trimmed.length > MAX_DENYLIST_PATTERN_LENGTH ||
@@ -32,19 +43,26 @@ export function normalizeDenylistPattern(value: unknown): string | undefined {
     /[\s\u0000-\u001f\u007f]/.test(trimmed)
   )
     return undefined;
-  const withoutWildcard = trimmed.replace(/^\*\./, '');
-  const canonical = withoutWildcard.replace(/\/+$/, '').replace(/\.+$/, '');
-  const slash = canonical.indexOf('/');
-  const host = slash < 0 ? canonical : canonical.slice(0, slash);
-  const ipv6 = /^\[[0-9a-f:.]+\]$/i.test(host);
+  const pattern = trimmed.replace(/^\*\./, '').replace(/\/+$/, '');
+  const slash = pattern.indexOf('/');
+  const hostname = (slash < 0 ? pattern : pattern.slice(0, slash)).replace(/\.+$/, '');
+  const rawPath = slash < 0 ? '' : pattern.slice(slash).toLowerCase();
+  const ipv6 = /^\[[0-9a-f:.]+\]$/i.test(hostname);
+  if (!hostname || (!ipv6 && /[\\:@%[\]?#]/.test(hostname)) || /[?#]/.test(rawPath))
+    return undefined;
+  let host: string;
+  try {
+    host = new URL(`http://${hostname}`).hostname.replace(/\.+$/, '');
+  } catch {
+    return undefined;
+  }
   const labels = host.split('.');
   const dnsHost =
     host.length <= 253 &&
     labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
   if (!host || (!ipv6 && !dnsHost)) return undefined;
-  const path = slash < 0 ? '' : canonical.slice(slash);
-  if (path && (!path.startsWith('/') || /[?#]/.test(path))) return undefined;
-  return `${host}${path}`;
+  const path = normalizePath(rawPath);
+  return host.length + path.length <= MAX_DENYLIST_PATTERN_LENGTH ? `${host}${path}` : undefined;
 }
 
 export function normalizeDenylist(value: unknown): string[] {

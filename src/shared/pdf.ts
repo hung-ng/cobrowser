@@ -590,13 +590,10 @@ function pdfOutlineEntries(
 function pdfPageText(
   page: PdfObject,
   objects: ReadonlyMap<number, PdfObject>,
-  streams: Map<number, string[]>,
-  limits: PdfLimits,
+  readStreams: (id: number) => string[],
 ): PdfTextChunk[] {
   const contentReferences = pdfReferences(page.body, 'Contents', objects);
-  const documents = contentReferences.length
-    ? contentReferences.flatMap((reference) => streams.get(reference) || [])
-    : pdfStreamDocuments(page.body, limits);
+  const documents = (contentReferences.length ? contentReferences : [page.id]).flatMap(readStreams);
   return pdfTextOperators(documents.join('\n'));
 }
 
@@ -630,11 +627,18 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
   const objects = parsePdfObjects(source);
   const limits: PdfLimits = { decompressedBytes: 0, notes: new Set() };
   const streams = new Map<number, string[]>();
-  for (const object of objects.values())
-    streams.set(object.id, pdfStreamDocuments(object.body, limits));
+  const readStreams = (id: number) => {
+    const cached = streams.get(id);
+    if (cached) return cached;
+    const object = objects.get(id);
+    if (!object) return [];
+    const documents = pdfStreamDocuments(object.body, limits);
+    streams.set(id, documents);
+    return documents;
+  };
   const pageReferences = pdfPageReferences(objects);
   if (!pageReferences.length) {
-    const documents = [...streams.values()].flat();
+    const documents = [...objects.keys()].flatMap(readStreams);
     if (!documents.length) documents.push(...pdfStreamDocuments(source, limits));
     if (!documents.length && !/\bstream(?:\r\n|\r|\n)/.test(source)) documents.push(source);
     return {
@@ -649,7 +653,7 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
   }
   const pageIndexes = new Map(pageReferences.map((id, index) => [id, index]));
   const pageChunks = pageReferences.map((id) =>
-    pdfPageText(objects.get(id)!, objects, streams, limits),
+    pdfPageText(objects.get(id)!, objects, readStreams),
   );
   const outline = pdfOutlineEntries(objects, pageIndexes);
   const headings = new Map<number, Map<number, string[]>>();

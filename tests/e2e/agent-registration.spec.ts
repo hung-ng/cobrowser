@@ -158,7 +158,8 @@ if (agent === 'codex') {
     config = { ...config, ...parseFixtureToml(fs.readFileSync(projectFile, 'utf8')) };
 }
 if (args[1] === 'get' && agent === 'codex' && args[2] === 'cobrowser' && args[3] === '--json') {
-  if (path.resolve(process.env.CODEX_HOME) !== process.env.COBROWSER_TEST_MCP_LIVE_CODEX_HOME) {
+  const staged = path.resolve(process.env.CODEX_HOME) !== process.env.COBROWSER_TEST_MCP_LIVE_CODEX_HOME;
+  if (staged) {
     if (process.env.COBROWSER_TEST_MCP_FAIL === agent) {
       fs.writeFileSync(file, 'damaged = true');
       console.error('synthetic-secret-that-must-not-be-printed');
@@ -171,6 +172,8 @@ if (args[1] === 'get' && agent === 'codex' && args[2] === 'cobrowser' && args[3]
   }
   const entry = codexFixtureView(config).mcp_servers?.cobrowser;
   if (!entry) process.exit(1);
+  if (staged && process.env.COBROWSER_TEST_MCP_DROP_LAST_ARG === agent)
+    entry.transport.args.pop();
   delete entry.default_tools_approval_mode;
   delete entry.tools;
   console.log(JSON.stringify(entry));
@@ -189,6 +192,7 @@ if (process.env.COBROWSER_TEST_MCP_WRONG === agent) {
 const separator = args.indexOf('--');
 const command = args[separator + 1];
 const commandArgs = args.slice(separator + 2);
+if (process.env.COBROWSER_TEST_MCP_DROP_LAST_ARG === agent) commandArgs.pop();
 const setting = args[args.indexOf('--env') + 1];
 const equal = setting.indexOf('=');
 const transport = { type: 'stdio', command, args: commandArgs, env: { [setting.slice(0, equal)]: setting.slice(equal + 1) } };
@@ -227,6 +231,7 @@ async function fixture(agents: Agent[] = ['claude', 'codex']) {
     COBROWSER_TEST_MCP_LOG: log,
     COBROWSER_TEST_MCP_FAIL: undefined as string | undefined,
     COBROWSER_TEST_MCP_WRONG: undefined as string | undefined,
+    COBROWSER_TEST_MCP_DROP_LAST_ARG: undefined as string | undefined,
     PATH: bin,
     FORCE_COLOR: undefined,
     NO_COLOR: undefined,
@@ -394,6 +399,15 @@ test('doctor rejects misleading names and stale or disabled registrations', asyn
       { ...f.entry(), command: '/old/node' },
       { ...f.entry(), args: ['/old/cli.js', 'mcp'] },
       { ...f.entry(), args: [...f.entry().args, '--unexpected'] },
+      { ...f.entry(), args: [...f.entry().args, '--browser', 'arc', '--browser=chrome'] },
+      { ...f.entry(), args: [...f.entry().args, '--browser=../arc'] },
+      { ...f.entry(), args: [...f.entry().args, '--help'] },
+      { ...f.entry(), args: [...f.entry().args, '--version'] },
+      { ...f.entry(), args: [...f.entry().args, '--max-chars', '0'] },
+      { ...f.entry(), args: [...f.entry().args, '--max-chars', '--browser=arc', '300'] },
+      { ...f.entry(), args: [...f.entry().args, '--max-chars=300', '--max-chars=400'] },
+      { ...f.entry(), args: [...f.entry().args, '--json', '--json'] },
+      { ...f.entry(), args: [...f.entry().args, '--', '--json'] },
       { ...f.entry(), env: { COBROWSER_HOME: '/wrong/home' } },
       { ...f.entry(), env: {} },
       { ...f.entry(), type: 'http' },
@@ -420,6 +434,74 @@ test('doctor rejects misleading names and stale or disabled registrations', asyn
 });
 
 for (const agent of ['claude', 'codex'] as const) {
+  test(`${agent} recognizes and preserves an MCP browser pin during setup`, async () => {
+    const f = await fixture([agent]);
+    try {
+      await f.setup();
+      const current = f.entry();
+      const config = (transport: typeof current) =>
+        agent === 'claude'
+          ? {
+              custom: 'retain',
+              mcpServers: { cobrowser: transport, unrelated: { command: '/keep' } },
+            }
+          : {
+              model: 'retain',
+              mcp_servers: {
+                cobrowser: { name: 'cobrowser', enabled: true, required: true, transport },
+                unrelated: { command: '/keep' },
+              },
+            };
+      const existingEnv = { ...current.env, KEEP: 'existing' };
+      for (const args of [
+        ['mcp', '--browser=OpErA', '--max-chars', '300'],
+        ['--browser=OpErA', '--', 'mcp'],
+        ['--browser=OpErA', 'mcp', '--'],
+        ['--json', 'mcp', '--browser=OpErA'],
+        ['--browser', '--max-chars', '--json', '300', 'OpErA', 'mcp'],
+        ['mcp', '--browser', 'OpErA'],
+        ['--browser', 'OpErA', 'mcp'],
+        ['mcp', '--browser=OpErA'],
+        ['--browser=OpErA', 'mcp'],
+      ]) {
+        await f.save(
+          agent,
+          config({ ...current, args: [current.args[0], ...args], env: existingEnv }),
+        );
+        const doctor = await f.doctor();
+        expect(doctor.ok).toBe(true);
+        expect(doctor.lines).toContain(`ok ${agent} MCP registration is current`);
+      }
+      const unchanged = await readFile(f.files[agent], 'utf8');
+      expect((await f.setup()).stdout).toContain(`${agent} MCP registration is current`);
+      expect(await readFile(f.files[agent], 'utf8')).toBe(unchanged);
+
+      const tail = ['mcp', '--browser=OpErA', '--max-chars', '300', '--json'];
+      const original = config({
+        ...current,
+        command: '/old/node',
+        args: ['/old/cli.js', ...tail],
+        env: existingEnv,
+      });
+      await f.save(agent, original);
+      expect((await f.doctor()).lines).toContain(
+        `fix run cobrowser setup to repair the ${agent} MCP registration`,
+      );
+      f.env.COBROWSER_TEST_MCP_DROP_LAST_ARG = agent;
+      expect((await f.setup()).stdout).toContain(`Could not update the ${agent} MCP registration`);
+      expect(await f.config(agent)).toEqual(original);
+      f.env.COBROWSER_TEST_MCP_DROP_LAST_ARG = undefined;
+
+      expect((await f.setup()).stdout).toContain(`${agent} MCP registration updated`);
+      expect(await f.config(agent)).toEqual(
+        config({ ...current, args: [current.args[0], ...tail], env: existingEnv }),
+      );
+      expect((await f.doctor()).ok).toBe(true);
+    } finally {
+      await f.close();
+    }
+  });
+
   test(`${agent} keeps the old config when an update fails after writing`, async () => {
     const f = await fixture([agent]);
     try {

@@ -4,7 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { validateBrowserName } from './client.js';
 import { physicalPath } from './install-transaction.js';
+import { hasFlag, parseMaxChars, splitCommandArgs, takeFlag } from './shared/command.js';
 
 const exec = promisify(execFile);
 export type AgentCommand = 'claude' | 'codex';
@@ -43,19 +45,45 @@ function configFile(command: AgentCommand): string {
     : path.resolve(process.env.CODEX_HOME || path.join(userHome, '.codex'), 'config.toml');
 }
 
-function matches(value: unknown, runtime: string, root: string): boolean {
-  if (!object(value)) return false;
-  const args = value.args;
-  return (
-    value.type === 'stdio' &&
-    value.command === process.execPath &&
-    Array.isArray(args) &&
-    args.length === 2 &&
-    args[0] === path.join(runtime, 'cli.js') &&
-    args[1] === 'mcp' &&
-    object(value.env) &&
-    value.env.COBROWSER_HOME === root
-  );
+interface McpLaunch {
+  cli: string;
+  tail: string[];
+}
+
+function mcpLaunch(value: unknown): McpLaunch | undefined {
+  if (!object(value) || value.type !== 'stdio' || !Array.isArray(value.args)) return undefined;
+  const [cli, ...tail] = value.args;
+  if (typeof cli !== 'string' || !tail.every((arg) => typeof arg === 'string')) return undefined;
+  const { args, literal } = splitCommandArgs(tail);
+  try {
+    hasFlag(args, '--json');
+    if (hasFlag(args, '--help') || hasFlag(args, '--version')) return undefined;
+    const cap = takeFlag(args, '--max-chars');
+    if (cap !== undefined) parseMaxChars(cap);
+    const browser = takeFlag(args, '--browser');
+    if (browser !== undefined) validateBrowserName(browser);
+    const command = args.shift() ?? literal.shift();
+    if (command !== 'mcp' || args.length || literal.length) return undefined;
+    return { cli, tail };
+  } catch {
+    return undefined;
+  }
+}
+
+function matchingRegistration(
+  value: unknown,
+  runtime: string,
+  root: string,
+): McpLaunch | undefined {
+  if (
+    !object(value) ||
+    value.command !== process.execPath ||
+    !object(value.env) ||
+    value.env.COBROWSER_HOME !== root
+  )
+    return undefined;
+  const launch = mcpLaunch(value);
+  return launch?.cli === path.join(runtime, 'cli.js') ? launch : undefined;
 }
 
 function claudeEntry(config: JsonObject): unknown {
@@ -83,12 +111,13 @@ async function codexEntry(file: string, env = process.env): Promise<JsonObject> 
   }
 }
 
-function codexMatches(config: JsonObject, runtime: string, root: string): boolean {
-  return (
-    config.name === 'cobrowser' &&
-    typeof config.enabled === 'boolean' &&
-    matches(config.transport, runtime, root)
-  );
+function matchingCodexRegistration(
+  config: JsonObject,
+  runtime: string,
+  root: string,
+): McpLaunch | undefined {
+  if (config.name !== 'cobrowser' || typeof config.enabled !== 'boolean') return undefined;
+  return matchingRegistration(config.transport, runtime, root);
 }
 
 function dottedKey(value: string): string[] {
@@ -189,7 +218,7 @@ function assignment(source: string, tokens: Span[]): { key: string[]; value: Spa
 }
 
 // Codex validates syntax; source edits retain policies omitted from its JSON output.
-function updateCodexSource(source: string, runtime: string, root: string): string {
+function updateCodexSource(source: string, args: string[], root: string): string {
   const edits: Edit[] = [];
   const found = new Set<string>();
   let table: string[] = [];
@@ -201,7 +230,7 @@ function updateCodexSource(source: string, runtime: string, root: string): strin
     value.length === expected.length && value.every((part, index) => part === expected[index]);
   const desired: Record<string, string> = {
     command: JSON.stringify(process.execPath),
-    args: JSON.stringify([path.join(runtime, 'cli.js'), 'mcp']),
+    args: JSON.stringify(args),
     'env.COBROWSER_HOME': JSON.stringify(root),
   };
   const remote = (key: string[]) =>
@@ -359,15 +388,19 @@ export async function updateAgentRegistration(
     const target = await physicalPath(configuredFile, 'file');
     const original = await readOptional(target);
     const claude = command === 'claude' ? json(original ?? '{}') : undefined;
-    const previous = claude ? claudeEntry(claude) : undefined;
     const codex = command === 'codex' ? await codexEntry(file).catch(() => undefined) : undefined;
+    const previous = claude ? claudeEntry(claude) : codex?.transport;
     const current = claude
-      ? matches(previous, runtime, root)
-      : codex && codexMatches(codex, runtime, root);
+      ? matchingRegistration(previous, runtime, root)
+      : codex && matchingCodexRegistration(codex, runtime, root);
     if (current) {
       messages.push(`${command} MCP registration is current`);
       return;
     }
+    const tail = mcpLaunch(previous)?.tail ?? ['mcp'];
+    const args = [path.join(runtime, 'cli.js'), ...tail];
+    const matchesTail = (launch: McpLaunch | undefined) =>
+      launch?.tail.length === tail.length && launch.tail.every((arg, index) => arg === tail[index]);
     staging = await fs.mkdtemp(path.join(os.tmpdir(), 'cobrowser-mcp-'));
     const stagedFile = path.join(staging, path.basename(configuredFile));
     if (claude) {
@@ -377,11 +410,9 @@ export async function updateAgentRegistration(
         mode: 0o600,
       });
     } else if (original !== undefined) {
-      await fs.writeFile(
-        stagedFile,
-        codex ? updateCodexSource(original, runtime, root) : original,
-        { mode: 0o600 },
-      );
+      await fs.writeFile(stagedFile, codex ? updateCodexSource(original, args, root) : original, {
+        mode: 0o600,
+      });
     }
     const env = {
       ...process.env,
@@ -401,16 +432,15 @@ export async function updateAgentRegistration(
           `COBROWSER_HOME=${root}`,
           '--',
           process.execPath,
-          path.join(runtime, 'cli.js'),
-          'mcp',
+          ...args,
         ],
         { env, cwd: staging, timeout: 10_000, maxBuffer: 1_000_000 },
       );
     let updated = await fs.readFile(stagedFile, 'utf8');
     if (claude) {
       const entry = claudeEntry(json(updated));
-      if (!matches(entry, runtime, root) || !object(entry))
-        throw new Error('Invalid MCP registration.');
+      const staged = matchingRegistration(entry, runtime, root);
+      if (!matchesTail(staged) || !object(entry)) throw new Error('Invalid MCP registration.');
       const oldEnv = object(previous) && object(previous.env) ? previous.env : {};
       const servers = object(claude.mcpServers) ? claude.mcpServers : {};
       updated = `${JSON.stringify(
@@ -424,8 +454,9 @@ export async function updateAgentRegistration(
         null,
         2,
       )}\n`;
-    } else if (!codexMatches(await codexEntry(file, env), runtime, root)) {
-      throw new Error('Invalid MCP registration.');
+    } else {
+      const staged = matchingCodexRegistration(await codexEntry(file, env), runtime, root);
+      if (!matchesTail(staged)) throw new Error('Invalid MCP registration.');
     }
     if ((await physicalPath(configuredFile, 'file')) !== target)
       throw new Error('Agent config path changed during setup.');
@@ -456,11 +487,15 @@ export async function inspectAgentRegistration(
       );
       return false;
     }
-    const valid =
+    const launch =
       command === 'claude'
-        ? matches(claudeEntry(json(await fs.readFile(configFile(command), 'utf8'))), runtime, root)
-        : codex !== undefined && codexMatches(codex, runtime, root);
-    if (valid) {
+        ? matchingRegistration(
+            claudeEntry(json(await fs.readFile(configFile(command), 'utf8'))),
+            runtime,
+            root,
+          )
+        : codex && matchingCodexRegistration(codex, runtime, root);
+    if (launch) {
       lines.push(`ok ${command} MCP registration is current`);
       return true;
     }

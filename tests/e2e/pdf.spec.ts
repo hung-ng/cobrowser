@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { deflateSync } from 'node:zlib';
 import { extensionBuildRevision } from '../../src/shared/extension-build.js';
 import { PROTOCOL_VERSION, VERSION } from '../../src/shared/constants.js';
 import {
@@ -245,6 +246,21 @@ test('reads page content streams through an indirect PDF array in order', async 
   expect(page.text).not.toContain('Title page');
   const found = await pdf.request('find', { id, query: 'Second stream' });
   expect(found.data.matches).toEqual([{ line: 'Second stream', section: '2' }]);
+});
+
+test('extracts captions when PDF image streams exceed the text decode budget', async ({ pdf }) => {
+  const width = 2048;
+  const height = 4096;
+  const image = { width, height, compressedPixels: deflateSync(Buffer.alloc(width * height, 128)) };
+  const caption = 'Images with a readable caption';
+  const id = pdf.add([{ ...pdfTextPage(caption), images: [image, image, image, image] }]);
+
+  const page = await pdf.request('read', { id, page: 1 });
+  expect(page.ok).toBe(true);
+  expect(page.text).toContain(caption);
+  expect(page.data.note).toBeUndefined();
+  const found = await pdf.request('find', { id, query: caption });
+  expect(found.data.matches).toEqual([{ line: caption, section: '1' }]);
 });
 
 test('makes unoutlined physical pages readable as separate sections', async ({ pdf }) => {

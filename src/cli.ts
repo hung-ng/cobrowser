@@ -9,6 +9,7 @@ import {
   normalizeErrorCode,
   VERSION,
 } from './shared/constants.js';
+import { hasFlag, parseMaxChars, splitCommandArgs, takeFlag } from './shared/command.js';
 import { capContinuationText, capResponse, capText } from './shared/paging.js';
 import { parseDuration } from './shared/duration.js';
 import { redactEmbeddedUrls } from './shared/url.js';
@@ -18,17 +19,6 @@ import { detectBrowsers, doctor, isSimpleBrowserName, setup, SUPPORTED_BROWSERS 
 
 let jsonRequested = false;
 let jsonMaxChars = MAX_CHARS;
-
-function takeFlag(args: string[], name: string): string | undefined {
-  const i = args.findIndex((arg) => arg === name || arg.startsWith(`${name}=`));
-  if (i < 0) return undefined;
-  const separate = args[i] === name;
-  const value = separate ? args[i + 1] : args[i].slice(name.length + 1);
-  if (!value || (separate && value.startsWith('--')))
-    throw Object.assign(new Error(`Use ${name} with a value.`), { code: 'BAD_REQUEST' });
-  args.splice(i, separate ? 2 : 1);
-  return value;
-}
 
 function ensureNoArgs(args: string[]) {
   if (args.length)
@@ -46,12 +36,6 @@ function takeJsonString(args: string[], name: string): string | undefined {
   if (typeof parsed !== 'string')
     throw Object.assign(new Error(`Use ${name} with a JSON string.`), { code: 'BAD_REQUEST' });
   return parsed;
-}
-function hasFlag(args: string[], name: string): boolean {
-  const i = args.indexOf(name);
-  if (i < 0) return false;
-  args.splice(i, 1);
-  return true;
 }
 function minimalJson(maxChars: number, array = false, ok?: boolean): string {
   const status = ok === undefined ? '' : JSON.stringify({ ok });
@@ -179,9 +163,7 @@ Use -- before positional arguments that start with --.
 `;
 
 async function main() {
-  const args = process.argv.slice(2);
-  const optionEnd = args.indexOf('--');
-  const literal = optionEnd < 0 ? [] : args.splice(optionEnd).slice(1);
+  const { args, literal } = splitCommandArgs(process.argv.slice(2));
   const json = hasFlag(args, '--json');
   jsonRequested = json;
   const help = hasFlag(args, '--help');
@@ -483,15 +465,6 @@ function validateDuration(value: string): void {
     });
   }
 }
-function parseMaxChars(value: string): number {
-  const result = Number(value);
-  if (!Number.isSafeInteger(result) || result < 1)
-    throw Object.assign(new Error('Use a positive character limit such as 20000.'), {
-      code: 'BAD_REQUEST',
-    });
-  return result;
-}
-
 function parseIntegerFlag(value: string, name: string, minimum = 1): number {
   const result = Number(value);
   if (!Number.isSafeInteger(result) || result < minimum)
