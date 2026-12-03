@@ -747,6 +747,7 @@ function bytesToBase64(bytes: Uint8Array): string {
 const MAX_SPECIAL_TEXT_BYTES = 32 * 1024 * 1024;
 const MAX_SPECIAL_FRAME_BYTES = 48 * 1024 * 1024;
 const SPECIAL_FETCH_TIMEOUT_MS = 15_000;
+const HTML_EXPORT_TYPES = ['text/html', 'application/xhtml+xml'];
 const MAX_SELECTION_CHARS = 4 * 1024 * 1024;
 const MAX_QUERY_VALUE_CHARS = 50_000;
 
@@ -885,6 +886,7 @@ async function fetchSpecial(
   const targets =
     kind === 'google-doc' ? [target, target.replace('format=md', 'format=txt')] : [target];
   let lastStatus = 0;
+  let unexpectedExport = false;
   let emptyGoogleDoc: { kind: 'google-doc'; text: string; sourceUrls: string[] } | undefined;
   for (const requestUrl of targets) {
     check();
@@ -898,6 +900,10 @@ async function fetchSpecial(
       if (kind !== 'google-doc' || text.trim())
         return { kind, text, sourceUrls: pageResult.sourceUrls };
       emptyGoogleDoc = { kind, text: '', sourceUrls: pageResult.sourceUrls };
+      continue;
+    }
+    if (pageResult?.unexpectedContentType) {
+      unexpectedExport = true;
       continue;
     }
     if (pageResult?.status) lastStatus = pageResult.status;
@@ -929,6 +935,17 @@ async function fetchSpecial(
       }
       if (!response.ok) {
         lastStatus = response.status;
+        await response.body?.cancel().catch(() => undefined);
+        await checks.finish(attempt, response.url, 'diagnostic');
+        continue;
+      }
+      const contentType = response.headers
+        .get('content-type')
+        ?.split(';', 1)[0]
+        .trim()
+        .toLowerCase();
+      if (kind !== 'pdf' && HTML_EXPORT_TYPES.includes(contentType ?? '')) {
+        unexpectedExport = true;
         await response.body?.cancel().catch(() => undefined);
         await checks.finish(attempt, response.url, 'diagnostic');
         continue;
@@ -973,6 +990,13 @@ async function fetchSpecial(
       { code: 'UNREADABLE' },
     );
   if (emptyGoogleDoc) return emptyGoogleDoc;
+  if (unexpectedExport)
+    throw Object.assign(
+      new Error(
+        'The export returned a web page, so open the document in the browser and try again.',
+      ),
+      { code: 'UNREADABLE' },
+    );
   throw Object.assign(
     new Error('The document could not be fetched; check that it opens in the browser and retry.'),
     { code: 'UNREADABLE' },
@@ -1068,6 +1092,7 @@ async function fetchSpecialInPage(
             key,
             url,
             kind,
+            excludedContentTypes: kind === 'pdf' ? undefined : HTML_EXPORT_TYPES,
             accept: file ? undefined : attempt.accept,
             deadline: checks.deadline,
           },

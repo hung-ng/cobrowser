@@ -21,6 +21,31 @@ describe('extracted code whitespace', () => {
     expect(page.markdown).toContain(`\n${code}\n`);
     expect(page.markdown).toContain('```\n\nAfter.');
   });
+
+  it('keeps bare and highlighted preformatted text literal in reads and search', () => {
+    const source =
+      'Status: *literal* [name](type)  \n\n# literal heading\n    keep spacing\n  ```\nLast line';
+    const highlighted = source
+      .replace('Status:', '<span class="token">Status:</span>')
+      .replace('\n    keep spacing', '<br>    keep spacing');
+    for (const pre of [source, highlighted]) {
+      const page = converted(`<h1>Output</h1><pre>${pre}</pre><h2>After</h2>`);
+      const read = plainLinks(page.markdown);
+      expect(read).toBe(['# Output', '', '````', source, '````', '', '## After'].join('\n'));
+      expect(
+        flattenSections(page.sections).map(({ number, title }) => ({ number, title })),
+      ).toEqual([
+        { number: '1', title: 'Output' },
+        { number: '1.1', title: 'After' },
+      ]);
+      expect(findInMarkdown(read, '# literal heading')).toEqual([
+        { line: '# literal heading', section: '1' },
+      ]);
+      expect(findInMarkdown(read, '[name](type)')).toEqual([
+        { line: 'Status: *literal* [name](type)  ', section: '1' },
+      ]);
+    }
+  });
 });
 
 describe('rendered search text', () => {

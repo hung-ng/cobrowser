@@ -2454,6 +2454,48 @@ test.describe.serial('core loop', () => {
     }
   });
 
+  test('tries the Google Docs text export when Markdown returns an HTML page', async () => {
+    await context.route('https://docs.google.com/**', async (route) => {
+      const target = new URL(route.request().url());
+      if (target.searchParams.get('format') === 'txt') {
+        await route.fulfill({
+          contentType: 'text/plain',
+          body: 'Content from the plain text export.',
+        });
+        return;
+      }
+      await route.fulfill({
+        contentType: 'text/html; charset=UTF-8',
+        body: target.pathname.endsWith('/export')
+          ? '<h1>Sign-in interstitial fixture</h1>'
+          : article('HTML export fixture', '<h1>Document viewer fixture</h1>'),
+      });
+    });
+    const page = await context.newPage();
+    try {
+      await page.goto('https://docs.google.com/document/d/html-export/edit');
+      const id = await (
+        await worker()
+      ).evaluate(async (href) => (await chrome.tabs.query({ url: href }))[0].id!, page.url());
+      const read = await command('--browser', 'chromium', 'read', String(id));
+      expect(read.stdout).toContain('Content from the plain text export.');
+      expect(read.stdout).not.toContain('Sign-in interstitial fixture');
+
+      await page.goto('https://docs.google.com/spreadsheets/d/html-export/edit');
+      const before = await invariant();
+      const sheet = await helperRequest('read', { id });
+      expect(sheet).toMatchObject({
+        ok: false,
+        error: { code: 'UNREADABLE', message: expect.stringContaining('returned a web page') },
+      });
+      expect(JSON.stringify(sheet)).not.toContain('Sign-in interstitial fixture');
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+      await context.unroute('https://docs.google.com/**');
+    }
+  });
+
   test('keeps outlined PDF pages addressable through the helper', async () => {
     const page = await context.newPage();
     await page.goto(url('article.test', '/outlined.pdf'));

@@ -73,6 +73,22 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     return alt ? `[image: ${formatAlt(alt)}]` : '';
   }
   turndown.use(gfm);
+  turndown.addRule('preformattedText', {
+    filter: (node) => node.nodeName === 'PRE' && node.firstChild?.nodeName !== 'CODE',
+    replacement: (_content, node) => {
+      let pre = node;
+      if (node.querySelector('br')) {
+        pre = node.cloneNode(true) as typeof node;
+        for (const lineBreak of Array.from(pre.querySelectorAll('br'))) lineBreak.replaceWith('\n');
+      }
+      const text = pre.textContent ?? '';
+      let fenceLength = 3;
+      for (const match of text.matchAll(/^ {0,3}(`{3,})/gm))
+        fenceLength = Math.max(fenceLength, match[1].length + 1);
+      const fence = '`'.repeat(fenceLength);
+      return `\n\n${fence}\n${text.replace(/\n$/, '')}\n${fence}\n\n`;
+    },
+  });
   turndown.addRule('retainedTable', {
     filter: (node) =>
       node.nodeName === 'TABLE' &&

@@ -413,26 +413,32 @@ function boundedScreenshotResponse(
   const dataUrl = result.data?.dataUrl || '';
   const metadata = result.data ? { ...result.data, dataUrl: undefined } : undefined;
   const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
-  if (match && match[2].length <= maxChars) {
-    const content = [{ type: 'image', data: match[2], mimeType: match[1] }];
+  if (!match)
+    return boundedToolResponse(
+      id,
+      { text: 'The browser returned no screenshot.', data: metadata },
+      maxChars,
+    );
+
+  const [, mimeType, data] = match;
+  const imageLength =
+    response(id, { content: [{ type: 'image', data: '', mimeType }] }).length + jsonTextSize(data);
+  if (imageLength <= maxChars) {
+    const content = [{ type: 'image', data, mimeType }];
     const withMetadata = response(id, {
       content,
       structuredContent: { data: metadata ?? null },
     });
     if (withMetadata.length <= maxChars) return withMetadata;
-    const image = response(id, { content });
-    if (image.length <= maxChars) return image;
+    return response(id, { content });
   }
-  return boundedToolResponse(
-    id,
-    {
-      text: match
-        ? 'The screenshot was omitted because it exceeds the response cap; call screenshot with a larger maxChars value.'
-        : 'The browser returned no screenshot.',
-      data: metadata,
-    },
-    maxChars,
+
+  const retry = `Raise maxChars to ${imageLength}.`;
+  const detailed = `The screenshot was omitted. Use a larger maxChars value of ${imageLength}.`;
+  const text = [detailed, retry, `maxChars=${imageLength}`].find(
+    (advice) => toolTextResponse(id, advice).length <= maxChars,
   );
+  return boundedToolResponse(id, { text: text ?? retry, data: metadata }, maxChars);
 }
 
 export async function runMcp(browser?: string): Promise<void> {

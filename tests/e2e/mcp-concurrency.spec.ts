@@ -488,7 +488,40 @@ test('MCP keeps the screenshot when only its metadata exceeds the cap', async ()
     expect(omitted.result.content).toEqual([
       { type: 'text', text: expect.stringContaining('screenshot was omitted') },
     ]);
+    expect(omitted.result.content[0].text).toContain(String(imageLength));
     expect(JSON.stringify(omitted).length).toBeLessThan(imageLength);
+  } finally {
+    await f.close();
+  }
+});
+
+test('MCP gives a sufficient screenshot retry cap with the original request ID', async () => {
+  const f = await fixture({ screenshot: { dataUrl: `data:image/png;base64,${screenshotPng}` } });
+  try {
+    const escapedId = '"\\'.repeat(40);
+    const empty = { result: { content: [{ type: 'text', text: '' }] } };
+    const escapedEnvelope = JSON.stringify({ jsonrpc: '2.0', id: escapedId, ...empty }).length;
+    for (const [id, maxChars] of [
+      [1, 100],
+      [escapedId, escapedEnvelope + 14],
+    ] as const) {
+      f.send(tool(id, 'screenshot', { maxChars }));
+      const omitted = await f.next((message) => message.id === id);
+      expect(JSON.stringify(omitted).length).toBeLessThanOrEqual(maxChars);
+      const match = /maxChars(?: to |=)(\d+)/.exec(omitted.result.content[0].text);
+      const retryCap = Number(match?.[1]);
+      const image = {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'image', data: screenshotPng, mimeType: 'image/png' }] },
+      };
+      expect(retryCap).toEqual(JSON.stringify(image).length);
+      f.send(tool(id, 'screenshot', { maxChars: retryCap }));
+      const retried = await f.next(
+        (message) => message.id === id && message.result?.content[0]?.type === 'image',
+      );
+      expect(retried).toEqual(image);
+    }
   } finally {
     await f.close();
   }
