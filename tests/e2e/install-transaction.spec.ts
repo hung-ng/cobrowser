@@ -1,7 +1,9 @@
 import { chromium, test, expect, type Worker } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import http from 'node:http';
+import { createConnection } from 'node:net';
 import {
   cp,
   lstat,
@@ -392,11 +394,45 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
     ]);
     expect(install.code, install.stderr).toBe(0);
     const extension = path.join(home, 'extension');
-    const context = await chromium.launchPersistentContext(profile, {
-      channel: 'chromium',
-      headless: process.env.HEADED !== '1',
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+    const launch = () =>
+      chromium.launchPersistentContext(profile, {
+        channel: 'chromium',
+        headless: process.env.HEADED !== '1',
+        args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+      });
+    const client = new CobrowserClient({
+      home,
+      browser: 'chromium',
+      timeoutMs: 500,
+      responseTimeoutMs: 500,
     });
+    const priorRevision = extensionBuildRevision(path.join(previousSource, 'dist/extension'));
+    const nextRevision = extensionBuildRevision(path.join(currentSource, 'dist/extension'));
+    expect(priorRevision).toBeTruthy();
+    expect(nextRevision).toBeTruthy();
+    expect(nextRevision).not.toBe(priorRevision);
+    async function expectConnected(version: string, revision: string | undefined) {
+      await expect
+        .poll(() => client.request('status').catch(() => undefined), { timeout: 10_000 })
+        .toMatchObject({
+          ok: true,
+          data: { connected: true, version, extensionRevision: revision },
+        });
+    }
+    const socketPath = path.join(home, 'run/chromium.sock');
+    async function expectSocketRemoved() {
+      await expect.poll(() => lstat(socketPath).catch(() => undefined)).toBeUndefined();
+    }
+    const read = (version: string, id: number) =>
+      runInstalled(version, ['--browser', 'chromium', 'read', String(id), '--json']);
+    async function expectDenied(version: string, id: number) {
+      const result = await read(version, id);
+      expect(result.code, result.stderr).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code: 'DENIED' } });
+    }
+    const privateUrl = 'http://upgrade.test/private';
+    const denylist = ['upgrade.test/private'];
+    const context = await launch();
     try {
       const extensions = await context.newPage();
       await extensions.goto('chrome://extensions');
@@ -405,25 +441,6 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
         await developerMode.click();
       await extensions.close();
 
-      const client = new CobrowserClient({
-        home,
-        browser: 'chromium',
-        timeoutMs: 500,
-        responseTimeoutMs: 500,
-      });
-      const priorRevision = extensionBuildRevision(path.join(previousSource, 'dist/extension'));
-      const nextRevision = extensionBuildRevision(path.join(currentSource, 'dist/extension'));
-      expect(priorRevision).toBeTruthy();
-      expect(nextRevision).toBeTruthy();
-      expect(nextRevision).not.toBe(priorRevision);
-      async function expectConnected(version: string, revision: string | undefined) {
-        await expect
-          .poll(() => client.request('status').catch(() => undefined), { timeout: 10_000 })
-          .toMatchObject({
-            ok: true,
-            data: { connected: true, version, extensionRevision: revision },
-          });
-      }
       await expectConnected(previousVersion, priorRevision);
       const beforeWorker = context
         .serviceWorkers()
@@ -439,11 +456,10 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
       const background = context.pages()[0] ?? (await context.newPage());
       const foreground = await context.newPage();
       await background.goto('http://upgrade.test/article');
-      await foreground.goto('http://upgrade.test/private');
+      await foreground.goto(privateUrl);
       await background.evaluate(() => window.scrollTo(0, 125));
       await foreground.evaluate(() => window.scrollTo(0, 250));
       await foreground.bringToFront();
-      const denylist = ['upgrade.test/private'];
       await beforeWorker.evaluate((denylist) => chrome.storage.local.set({ denylist }), denylist);
 
       const state = async (worker: Worker) => {
@@ -470,13 +486,7 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
       const articleTab = before.tabs.find((tab) => tab.url === background.url());
       expect(privateTab).toMatchObject({ active: true });
       expect(articleTab).toMatchObject({ active: false });
-      const read = (version: string, id: number) =>
-        runInstalled(version, ['--browser', 'chromium', 'read', String(id), '--json']);
-      const deniedBefore = await read(previousVersion, privateTab!.id!);
-      expect(JSON.parse(deniedBefore.stdout)).toMatchObject({
-        ok: false,
-        error: { code: 'DENIED' },
-      });
+      await expectDenied(previousVersion, privateTab!.id!);
       expect(await state(beforeWorker)).toEqual(before);
 
       const upgrade = await run(currentSource, ['setup', '--browser', 'chromium']);
@@ -488,20 +498,58 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
         .find((worker) => worker !== beforeWorker && worker.url().endsWith('/service-worker.js'))!;
       expect(afterWorker).toBeDefined();
       expect(await state(afterWorker)).toEqual(before);
-      expect(await afterWorker.evaluate(() => chrome.storage.local.get('denylist'))).toEqual({
-        denylist,
-      });
-      const denied = await read(currentVersion, privateTab!.id!);
-      expect(JSON.parse(denied.stdout)).toMatchObject({ ok: false, error: { code: 'DENIED' } });
+      await expectDenied(currentVersion, privateTab!.id!);
       const allowed = await read(currentVersion, articleTab!.id!);
       expect(allowed.code, allowed.stderr).toBe(0);
       expect(JSON.parse(allowed.stdout).text).toContain('Installed background content.');
       expect(await state(afterWorker)).toEqual(before);
+
+      const options = await context.newPage();
+      await options.goto(new URL('options.html', afterWorker.url()).href);
+      await options.bringToFront();
+      const beforeRerun = await state(afterWorker);
+      expect(beforeRerun.tabs).toContainEqual(
+        expect.objectContaining({ url: options.url(), active: true }),
+      );
+      const oldSocket = createConnection(socketPath);
+      try {
+        await once(oldSocket, 'connect');
+        oldSocket.resume();
+        const rerun = await run(currentSource, ['setup', '--browser', 'chromium']);
+        expect(rerun.code, rerun.stderr).toBe(0);
+        expect(rerun.stdout).toContain('chromium helper restart requested');
+        await expect.poll(() => oldSocket.destroyed).toBe(true);
+      } finally {
+        oldSocket.destroy();
+      }
+      await expectConnected(currentVersion, nextRevision);
+      expect(context.serviceWorkers()).toContain(afterWorker);
+      expect(await options.title()).toBe('cobrowser options');
+      expect(await state(afterWorker)).toEqual(beforeRerun);
     } finally {
       await context.close();
     }
-    await expect
-      .poll(() => lstat(path.join(home, 'run/chromium.sock')).catch(() => undefined))
-      .toBeUndefined();
+    await expectSocketRemoved();
+
+    const reopened = await launch();
+    try {
+      await expectConnected(currentVersion, nextRevision);
+      const worker = reopened
+        .serviceWorkers()
+        .find((candidate) => candidate.url().endsWith('/service-worker.js'))!;
+      expect(worker).toBeDefined();
+      const privatePage = await reopened.newPage();
+      await privatePage.route(privateUrl, (route) => route.fulfill({ body: 'Private fixture' }));
+      await privatePage.goto(privateUrl);
+      const tabId = await worker.evaluate(
+        async (url) => (await chrome.tabs.query({ url }))[0]?.id,
+        privateUrl,
+      );
+      expect(tabId).toBeDefined();
+      await expectDenied(currentVersion, tabId!);
+    } finally {
+      await reopened.close();
+    }
+    await expectSocketRemoved();
   });
 });

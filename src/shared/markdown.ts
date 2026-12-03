@@ -6,14 +6,29 @@ interface MarkdownLine {
   kind: 'prose' | 'code' | 'fence' | 'html-table';
 }
 
-function htmlTableEnd(markdown: string, start: number): number | undefined {
+export function* htmlTags(
+  source: string,
+  start = 0,
+): Generator<{ start: number; end: number; name: string; closing: boolean }> {
   const tag = /<!--[\s\S]*?-->|<(\/?)([a-z][\w:-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>/gi;
   tag.lastIndex = start;
+  for (let match = tag.exec(source); match; match = tag.exec(source)) {
+    if (match[2])
+      yield {
+        start: match.index,
+        end: tag.lastIndex,
+        name: match[2].toLowerCase(),
+        closing: Boolean(match[1]),
+      };
+  }
+}
+
+function htmlTableEnd(markdown: string, start: number): number | undefined {
   let depth = 0;
-  for (let match = tag.exec(markdown); match; match = tag.exec(markdown)) {
-    if (match[2]?.toLowerCase() !== 'table') continue;
-    depth += match[1] ? -1 : 1;
-    if (depth === 0) return tag.lastIndex;
+  for (const tag of htmlTags(markdown, start)) {
+    if (tag.name !== 'table') continue;
+    depth += tag.closing ? -1 : 1;
+    if (depth === 0) return tag.end;
   }
   return undefined;
 }

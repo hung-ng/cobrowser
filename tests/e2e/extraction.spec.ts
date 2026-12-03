@@ -59,6 +59,7 @@ const fixtures: Record<string, string> = {
     '<td>Read <strong>this</strong> first<br>&lt; 100</td>' +
     '<td>Keep <code>`alpha` *beta* [name](type)</code> literal.</td>' +
     '<td>Visible <span hidden>draft</span><span style="display:none">private</span> line</td>' +
+    '<td><a href="https://example.test/table-source" title="Table reference">Source label</a></td>' +
     '</tr>\n</table>' +
     '<h2>After the table</h2><pre><code>&lt;table&gt;literal code&lt;/table&gt;</code></pre>',
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
@@ -380,6 +381,15 @@ test.describe('extraction correctness', () => {
       ]);
       const hidden = await call(seam, 'find', { id: ids.imageTable, query: 'private' });
       expect(hidden.data.matches).toEqual([]);
+    });
+
+    test(`${seam} keeps HTML table link destinations only with links`, async () => {
+      const plain = await call(seam, 'read', { id: ids.imageTable, full: true });
+      expect(plain.text).toContain('Source label');
+      expect(plain.text).not.toContain('https://example.test/table-source');
+      expect(plain.text).toContain('<code>`alpha` *beta* [name](type)</code>');
+      const linked = await call(seam, 'read', { id: ids.imageTable, full: true, links: true });
+      expect(linked.text).toContain('href="https://example.test/table-source"');
     });
 
     test(`${seam} searches rendered prose and literal code`, async () => {
