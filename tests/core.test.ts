@@ -44,7 +44,12 @@ import {
 import { findInMarkdown } from '../src/shared/search.js';
 import { googleExportUrl, isPdfUrl, specialKind } from '../src/shared/special.js';
 import { normalizeOpenTimes } from '../src/shared/open-times.js';
-import { redactEmbeddedUrls, redactUrl } from '../src/shared/url.js';
+import {
+  redactEmbeddedUrls,
+  redactMarkdownUrls,
+  redactUrl,
+  redactUrlLine,
+} from '../src/shared/url.js';
 import {
   browserHostDirectory,
   isSimpleBrowserName,
@@ -99,13 +104,21 @@ describe('filters', () => {
       id: 42,
       windowId: 1,
       active: true,
-      title: 'Public report https:/title-user:fixture@example.test/report',
+      title: 'Public report',
       url: 'https://url-user:fixture@site.test/public-path',
     };
-    expect(filterTabs([tab], { match: 'title-user' })).toEqual([]);
-    expect(filterTabs([tab], { match: 'url-user' })).toEqual([]);
-    expect(filterTabs([tab], { match: 'public report site.test public-path' })).toEqual([tab]);
-    expect(tab.url).toContain('url-user');
+    for (const prefix of ['https://', 'https:/', 'https:', 'https:\\', 'https:/\\']) {
+      const title = `Public report ${prefix}title-user:fixture@example.test/report`;
+      const candidate = { ...tab, title };
+      expect(filterTabs([candidate], { match: 'title-user' }), prefix).toEqual([]);
+      expect(filterTabs([candidate], { match: 'url-user' }), prefix).toEqual([]);
+      expect(
+        filterTabs([candidate], { match: 'public report site.test public-path' }),
+        prefix,
+      ).toEqual([candidate]);
+      expect(candidate.title).toBe(title);
+      expect(candidate.url).toBe(tab.url);
+    }
   });
 
   it('treats tabs without open times as older than a since filter', () => {
@@ -1130,6 +1143,37 @@ describe('URL redaction', () => {
         'See https://user:pass@example.test/private and https://example.test/public.',
       ),
     ).toBe('See https://example.test/private and https://example.test/public.');
+  });
+
+  it('redacts URL credentials while keeping authority delimiters and URL paths', () => {
+    for (const prefix of ['https:', 'https:\\', 'https:/\\']) {
+      expect(redactEmbeddedUrls(`See ${prefix}user:fixture@example.test/page.`)).toBe(
+        `See ${prefix}example.test/page.`,
+      );
+    }
+    expect(redactEmbeddedUrls('Contact user@example.test.')).toBe('Contact user@example.test.');
+    const opaque = 'web+https:user@example.test';
+    const path = String.raw`https:/\example.test\user@example.test/path`;
+    expect(redactEmbeddedUrls(opaque)).toBe(opaque);
+    expect(redactEmbeddedUrls(path)).toBe(path);
+    expect(redactEmbeddedUrls('See https:user:fixture\t@example.test/path')).toBe(
+      'See https:example.test/path',
+    );
+    expect(redactUrlLine('See https:user:fixture\t@example.test/path')).toBe(
+      'See https:example.test/path',
+    );
+    expect(redactUrlLine('See https:user:fixture @example.test/path')).toBe(
+      'See https:example.test/path',
+    );
+    expect(redactUrlLine('See https://example.test @author')).toBe(
+      'See https://example.test @author',
+    );
+    expect(
+      redactMarkdownUrls(String.raw`[Link](https://user:part@escaped\)@example.test/page)`),
+    ).toBe('[Link](https://example.test/page)');
+    expect(redactEmbeddedUrls(String.raw`See https:\example.test\user@example.test`)).toBe(
+      String.raw`See https:\example.test\user@example.test`,
+    );
   });
 
   it('removes credentials from protocol-relative links and quoted passwords', () => {

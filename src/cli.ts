@@ -13,7 +13,7 @@ import {
 import { hasFlag, parseMaxChars, splitCommandArgs, takeFlag } from './shared/command.js';
 import { capContinuationText, capResponse, capText } from './shared/paging.js';
 import { parseDuration } from './shared/duration.js';
-import { redactEmbeddedUrls } from './shared/url.js';
+import { redactUrlLine } from './shared/url.js';
 import { runMcp } from './mcp.js';
 import { isSectionNumber } from './shared/sections.js';
 import {
@@ -532,12 +532,7 @@ function parseIntegerFlag(value: string, name: string, minimum = 1): number {
 }
 main().catch((error: any) => {
   const code = normalizeErrorCode(error?.code);
-  const message = redactEmbeddedUrls(
-    String(error?.message || 'The command failed.')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim(),
-  ).slice(0, 500);
+  const message = redactUrlLine(error?.message || 'The command failed.').slice(0, 500);
   if (jsonRequested) {
     const output = jsonOutput({ ok: false, error: { code, message } }, jsonMaxChars);
     process.stdout.write(output.length < jsonMaxChars ? `${output}\n` : output);

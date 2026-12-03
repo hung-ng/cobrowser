@@ -1,4 +1,6 @@
-type ExtractionOptions =
+import type { URL_CREDENTIAL_REDACTION } from '../shared/url.js';
+
+type ExtractionOptions = { credentialRedaction: typeof URL_CREDENTIAL_REDACTION } & (
   | { kind: 'read' }
   | {
       kind: 'query';
@@ -7,7 +9,8 @@ type ExtractionOptions =
       limit: number;
       maxValueChars: number;
       offset: number;
-    };
+    }
+);
 
 export function extractPage(options: ExtractionOptions) {
   const htmlNamespace = 'http://www.w3.org/1999/xhtml';
@@ -15,6 +18,24 @@ export function extractPage(options: ExtractionOptions) {
   const urlAttribute = /^(?:action|cite|data|formaction|href|poster|src)$/i;
   let detachedDocument: Document | undefined;
   let rawNoscript: boolean | undefined;
+  const { pattern, flags } = options.credentialRedaction;
+  const authorityCredentials = new RegExp(pattern, flags);
+
+  function redactText(value: string): string {
+    if (!value.includes('@')) return value;
+    return value.replace(authorityCredentials, (match, prefix: string, authority: string) => {
+      const at = authority.lastIndexOf('@');
+      if (at === -1) return match;
+      const userinfo = authority.slice(0, at);
+      if (userinfo.includes(' ') && !userinfo.includes(':')) return match;
+      return prefix + authority.slice(at + 1);
+    });
+  }
+
+  function redactUrlTail(value: string): string {
+    const start = value.search(/[?#]/);
+    return start === -1 ? value : value.slice(0, start) + redactText(value.slice(start));
+  }
 
   function attributeIs(attribute: Attr, name: string): boolean {
     return htmlSyntax
@@ -40,32 +61,42 @@ export function extractPage(options: ExtractionOptions) {
   function outputAttributeValue(attribute: Attr, passwordInput: boolean): string | undefined {
     if (passwordInput && attributeIs(attribute, 'value')) return undefined;
     const value = attribute.value;
-    if (!value.includes('@') || !urlAttribute.test(attribute.localName)) return value;
+    if (!value.includes('@')) return value;
+    if (!urlAttribute.test(attribute.localName)) return redactText(value);
     // Use the browser's URL parsing rules while keeping unrelated attributes as written.
     const address = value.replace(/[\t\r\n]/g, '').replace(/^[\u0000-\u0020]+/, '');
     const relative = /^[/\\]{2}/.test(address);
-    if (!relative && !/^https?:/i.test(address)) return value;
+    if (!relative && !/^https?:/i.test(address)) return redactUrlTail(value);
     try {
       const element = attribute.ownerElement;
       const baseHref = element instanceof HTMLBaseElement && attributeIs(attribute, 'href');
       // Template contents can have an inert owner document with no usable base URL.
-      const base = element?.ownerDocument === document ? element.baseURI : document.baseURI;
+      const base = new URL(
+        element?.ownerDocument === document ? element.baseURI : document.baseURI,
+      );
+      base.username = '';
+      base.password = '';
       const url = baseHref ? new URL(element.href) : new URL(value, base);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return value;
-      if (!url.username && !url.password) return value;
+      if (!url.username && !url.password) return redactUrlTail(value);
       url.username = '';
       url.password = '';
-      return relative ? url.toString().slice(url.protocol.length) : url.toString();
+      const sanitized = relative ? url.href.slice(url.protocol.length) : url.href;
+      return redactUrlTail(sanitized);
     } catch {
-      return value;
+      return redactText(value);
     }
   }
 
-  function hasPrivateAttributes(root: Element): boolean {
+  function hasPrivateMarkup(root: Element): boolean {
     const roots: Array<Element | DocumentFragment> = [root];
     while (roots.length) {
-      const elements = document.createNodeIterator(roots.pop()!, NodeFilter.SHOW_ELEMENT);
+      const elements = document.createNodeIterator(roots.pop()!);
       for (let node = elements.nextNode(); node; node = elements.nextNode()) {
+        if (node.nodeType !== Node.ELEMENT_NODE) {
+          if (node.nodeValue && redactText(node.nodeValue) !== node.nodeValue) return true;
+          continue;
+        }
         const element = node as Element;
         const passwordInput = isPasswordInput(element);
         for (const attribute of element.attributes)
@@ -131,7 +162,7 @@ export function extractPage(options: ExtractionOptions) {
   }
 
   function redactedHtml(element: Element): string {
-    if (!hasPrivateAttributes(element)) return element.outerHTML;
+    if (!hasPrivateMarkup(element)) return element.outerHTML;
     const detached = (detachedDocument ??= htmlSyntax
       ? document.implementation.createHTMLDocument()
       : document.implementation.createDocument(null, ''));
@@ -154,9 +185,11 @@ export function extractPage(options: ExtractionOptions) {
           // The detached document escapes noscript text, even when the live document does not.
           const placeholder = detached.createComment('');
           parent.appendChild(placeholder);
-          rawText.push({ placeholder, text: child.nodeValue ?? '' });
+          rawText.push({ placeholder, text: redactText(child.nodeValue ?? '') });
         } else {
-          parent.appendChild(detached.importNode(child, false));
+          const copied = detached.importNode(child, false);
+          if (copied.nodeValue) copied.nodeValue = redactText(copied.nodeValue);
+          parent.appendChild(copied);
         }
       }
     }
@@ -196,20 +229,8 @@ export function extractPage(options: ExtractionOptions) {
         ? (node as HTMLElement).innerText
         : node.textContent || '';
     // Redact the whole element before a chunk can split a URL or its credentials.
-    const text = raw
-      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-      .replace(/(https?:\/+|(?<!:)\/\/)[^/\s?#<>]*@/gi, '$1')
-      .replace(/https?:\/\/[^\s<>"']+/gi, (candidate) => {
-        try {
-          const parsed = new URL(candidate);
-          if (!parsed.username && !parsed.password) return candidate;
-          parsed.username = '';
-          parsed.password = '';
-          return parsed.toString();
-        } catch {
-          return candidate;
-        }
-      });
+    const clean = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+    const text = options.html ? clean : redactText(clean);
     const numbered = `${index ? '\n\n' : ''}${index + 1}. ${text}`;
     const end = position + numbered.length;
     if (options.offset < end) {

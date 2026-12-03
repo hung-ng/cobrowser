@@ -4,7 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizeErrorCode, READ_RESPONSE_TIMEOUT_MS } from './shared/constants.js';
-import { redactEmbeddedUrls } from './shared/url.js';
+import { redactUrlLine } from './shared/url.js';
 
 export interface ClientOptions {
   home?: string;
@@ -143,12 +143,8 @@ function cleanAgent(value: unknown): string {
 
 function cleanErrorMessage(value: unknown): string {
   return (
-    redactEmbeddedUrls(
-      String(value ?? 'The browser helper returned an error. Try again.')
-        .replace(/[\u0000-\u001f\u007f]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    ).slice(0, 500) || 'The browser helper returned an error. Try again.'
+    redactUrlLine(value ?? 'The browser helper returned an error. Try again.').slice(0, 500) ||
+    'The browser helper returned an error. Try again.'
   );
 }
 

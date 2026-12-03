@@ -2634,13 +2634,30 @@ test.describe.serial('core loop', () => {
         `http://synthetic-tab-authority:fixture@credentials.test:${port}/filter-public-path`,
       );
       await page.evaluate(() => {
-        document.title =
-          'Filter example https://synthetic-title-authority:fixture@example.test/title';
+        const urls = [
+          'https:synthetic-title-authority:fixture@example.test/title',
+          String.raw`https:\synthetic-title-backslash:fixture@example.test/other`,
+          'https:synthetic-title-tab:fixture\t@example.test/third',
+          'web+https:ordinary@example.test',
+        ].join(' ');
+        document.title = `Filter example ${urls}`;
+        const paragraph = document.createElement('pre');
+        paragraph.id = 'credential-spellings';
+        paragraph.textContent = urls;
+        document.body.append(paragraph);
+        const link = document.createElement('a');
+        link.id = 'relative-scheme-link';
+        link.setAttribute('href', 'http:reference@example.test/path');
+        link.textContent = 'Relative reference';
+        document.body.append(link);
       });
       const before = await invariant();
+      let tabId: number | undefined;
       for (const [match, expected] of [
         ['synthetic-tab-authority', 0],
         ['synthetic-title-authority', 0],
+        ['synthetic-title-backslash', 0],
+        ['synthetic-title-tab', 0],
         ['credentials.test filter-public-path filter example', 1],
       ] as const) {
         const cliResult = JSON.parse(
@@ -2655,7 +2672,33 @@ test.describe.serial('core loop', () => {
         });
         for (const data of [cliResult.data, socketResult.data, rpc.result.structuredContent.data])
           expect.soft(data.tabs, match).toHaveLength(expected);
+        if (expected) tabId = cliResult.data.tabs[0]?.id;
       }
+      expect(tabId).toBeDefined();
+      const query = await helperRequest('query', { id: tabId, selector: '#credential-spellings' });
+      expect
+        .soft(query.text)
+        .toBe(
+          String.raw`1. https:example.test/title https:\example.test/other https:example.test/third web+https:ordinary@example.test`,
+        );
+      const html = await helperRequest('query', {
+        id: tabId,
+        selector: '#relative-scheme-link',
+        html: true,
+      });
+      const original =
+        '<a id="relative-scheme-link" href="http:reference@example.test/path">Relative reference</a>';
+      expect.soft(html.text).toBe(`1. ${original}`);
+      expect.soft(html.data).toMatchObject({ values: [original] });
+      const markup = await helperRequest('query', {
+        id: tabId,
+        selector: '#credential-spellings',
+        html: true,
+      });
+      expect.soft(markup.text).toContain('https:example.test/third');
+      expect.soft(markup.text).not.toContain('synthetic-title-tab');
+      const read = await helperRequest('read', { id: tabId, full: true, links: true });
+      expect.soft(read.text).toContain('[Relative reference](http:reference@example.test/path)');
       expectInvariantUnchanged(before, await invariant());
     } finally {
       await page.close();

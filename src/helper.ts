@@ -48,7 +48,7 @@ import {
   DirectoryLockTimeout,
   recoverDirectoryLockWaiters,
 } from './shared/directory-lock.js';
-import { redactEmbeddedUrls, redactUrl } from './shared/url.js';
+import { redactEmbeddedUrls, redactUrl, redactUrlLine } from './shared/url.js';
 import { stripUnsafeControls } from './shared/text.js';
 
 interface NativeMessage {
@@ -126,12 +126,7 @@ function boundedRecoveryMessage(
 }
 
 function oneLine(value: unknown, maxLength = 200): string {
-  const text = redactEmbeddedUrls(
-    String(value ?? '')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim(),
-  );
+  const text = redactUrlLine(value);
   return measuredCapText(text, maxLength).text;
 }
 
@@ -1599,9 +1594,11 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           );
           assertRequestActive();
           const values = Array.isArray(result?.values)
-            ? result.values.map((value: unknown) =>
-                redactEmbeddedUrls(stripUnsafeControls(String(value))),
-              )
+            ? result.values.map((value: unknown) => {
+                const clean = stripUnsafeControls(String(value));
+                // The extension already parsed HTML attributes in their document context.
+                return html ? clean : redactEmbeddedUrls(clean);
+              })
             : undefined;
           const output =
             typeof result?.text === 'string'

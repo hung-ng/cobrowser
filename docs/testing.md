@@ -24,7 +24,7 @@ npm run test:distribution
 
 Set `HEADED=1` to show the test browser. Set `KEEP_E2E=1` to retain temporary profiles and logs for debugging.
 
-The tests cover tab filtering, whole and paged reads, cache invalidation, loading pages, shared requests, pause and denylist enforcement, output limits, special documents, screenshots, MCP, setup, and helper lifecycle. Credential redaction tests check tab matching through the CLI, socket and MCP. The suite also follows capped tab lists, reads pages across MCP, CLI JSON and socket clients, rejects password selections, and preserves Unicode agent names in the log. Command tests compare active tabs, focused windows, and tab counts before and after each read.
+The tests cover tab filtering, whole and paged reads, cache invalidation, loading pages, shared requests, pause and denylist enforcement, output limits, special documents, screenshots, MCP, setup, and helper lifecycle. Credential redaction tests check tab matching through the CLI, socket and MCP. The same fixture covers browser-accepted alternative HTTP spellings in tab titles and query text. The suite also follows capped tab lists, reads pages across MCP, CLI JSON and socket clients, rejects password selections, and preserves Unicode agent names in the log. Command tests compare active tabs, focused windows, and tab counts before and after each read.
 
 Extraction tests preserve code blank lines and section headings, search visible phrases across Markdown formatting, keep Unicode matches in their excerpts, and distinguish empty rendered text from missing `innerText`. Paged reads reconstruct paragraph separators exactly. Selection tests cover open, closed and nested shadow roots, retained selections after blur, ordinary controls and API fallback. Captured native frames confirm that denied password selections send no text or mask length. HTML snapshots drop credentials from URL attributes containing tabs or line breaks, including links in templates. A large selection stays within its native cap and preserves whole Unicode characters at the cutoff.
 
@@ -68,7 +68,7 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-On 2026-12-03, `npm run check` passed at `64f7308` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each passed 166 unit tests, 464 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+On 2026-12-03, `npm run check` passed at `18ffc6a` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each passed 167 unit tests, 464 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
 
 The first Debian run at `1fe7db6` missed one Sheets PDF fetch. Ten focused replays passed. The test now opens each export in its own tab and waits for Chromium to report the completed navigation. Four focused macOS cases also passed with that fixture change.
 

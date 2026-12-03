@@ -6,7 +6,7 @@ import { plainInlineLinks } from './links.js';
 import { buildSectionTree, type SectionNode } from './sections.js';
 import { splitPages } from './paging.js';
 import type { SpecialKind } from './special.js';
-import { redactEmbeddedUrls } from './url.js';
+import { redactEmbeddedUrls, redactMarkdownUrls } from './url.js';
 import { extractPdfDocument } from './pdf.js';
 import { stripUnsafeControls } from './text.js';
 
@@ -194,7 +194,7 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     filter: 'img',
     replacement: (_content, node) => describeImage(node, (alt) => turndown.escape(alt)),
   });
-  const markdown = redactEmbeddedUrls(stripUnsafeControls(turndown.turndown(content).trim()));
+  const markdown = redactMarkdownUrls(stripUnsafeControls(turndown.turndown(content).trim()), true);
   const words = markdown ? markdown.split(/\s+/).length : 0;
   const sections = buildSectionTree(markdown);
   let host = '';
@@ -287,7 +287,8 @@ export function convertSpecialSnapshot(snapshot: PageSnapshot): ConvertedPage {
     extractionNote = extracted.note;
   } else if (special.kind === 'google-sheet') markdown = csvToMarkdown(special.text || '');
   else markdown = (special.text || '').trim();
-  markdown = redactEmbeddedUrls(stripUnsafeControls(markdown));
+  markdown = stripUnsafeControls(markdown);
+  markdown = plainText ? redactEmbeddedUrls(markdown) : redactMarkdownUrls(markdown);
   const sheetTable = special.kind === 'google-sheet' && Boolean(markdown);
   if (!markdown)
     markdown =

@@ -11,7 +11,7 @@ import {
 } from '../shared/constants.js';
 import { googleExportUrl, specialKind } from '../shared/special.js';
 import { normalizeOpenTimes, type OpenTimes } from '../shared/open-times.js';
-import { redactEmbeddedUrls } from '../shared/url.js';
+import { redactUrlLine, URL_CREDENTIAL_REDACTION } from '../shared/url.js';
 import {
   DocumentFetchTracker,
   documentFetchError,
@@ -125,14 +125,7 @@ async function assertNotPaused(expected: string) {
 
 const storageSession = () => (chrome.storage as any).session as chrome.storage.StorageArea;
 function cleanErrorMessage(value: unknown, fallback: string): string {
-  return (
-    redactEmbeddedUrls(
-      String(value ?? fallback)
-        .replace(/[\u0000-\u001f\u007f]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    ).slice(0, 500) || fallback
-  );
+  return redactUrlLine(value ?? fallback).slice(0, 500) || fallback;
 }
 function setConnectionState(connected: boolean, connectionError?: string) {
   const safeError = connectionError
@@ -1205,7 +1198,7 @@ async function snapshot(tabId: number) {
     const executions = await chrome.scripting.executeScript({
       target: { tabId },
       func: extractPage,
-      args: [{ kind: 'read' }],
+      args: [{ kind: 'read', credentialRedaction: URL_CREDENTIAL_REDACTION }],
     });
     const result = executions[0]?.result;
     if (!result || result.html === undefined)
@@ -1277,6 +1270,7 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
           limit: Math.max(1, Math.min(100, limit)),
           maxValueChars: MAX_QUERY_VALUE_CHARS,
           offset,
+          credentialRedaction: URL_CREDENTIAL_REDACTION,
         },
       ],
     });

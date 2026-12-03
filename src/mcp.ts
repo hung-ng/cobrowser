@@ -14,7 +14,7 @@ import {
 import { MAX_SECTION_NUMBER_CHARS } from './shared/sections.js';
 import { DURATION_PATTERN, parseDuration } from './shared/duration.js';
 import { capContinuationText, capText, jsonTextSize } from './shared/paging.js';
-import { redactEmbeddedUrls } from './shared/url.js';
+import { redactUrlLine } from './shared/url.js';
 
 interface RpcRequest {
   jsonrpc?: string;
@@ -310,12 +310,7 @@ export async function* readMcpLines(input: AsyncIterable<Buffer>): AsyncGenerato
 }
 
 function cleanErrorMessage(value: unknown, fallback: string): string {
-  return redactEmbeddedUrls(
-    String(value ?? fallback)
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim(),
-  ).slice(0, 500);
+  return redactUrlLine(value ?? fallback).slice(0, 500);
 }
 
 function response(id: string | number | null | undefined, result: unknown) {
