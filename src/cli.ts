@@ -81,14 +81,17 @@ function jsonOutput(result: any, maxChars: number): string {
 }
 
 function boundedJson(value: unknown, maxChars: number): string {
-  const stringify = (candidate: unknown) => JSON.stringify(candidate, null, 2);
+  const stringify = (candidate: unknown) => {
+    const pretty = JSON.stringify(candidate, null, 2);
+    return pretty.length <= maxChars ? pretty : JSON.stringify(candidate);
+  };
   const full = stringify(value);
   if (full.length <= maxChars) return full;
   if (Array.isArray(value)) {
     const items: unknown[] = [];
     for (const item of value) {
       const candidate = [...items, item];
-      if (stringify(candidate).length > maxChars) break;
+      if (JSON.stringify(candidate).length > maxChars) break;
       items.push(item);
     }
     const empty = stringify(items);
@@ -101,15 +104,17 @@ function boundedJson(value: unknown, maxChars: number): string {
       const kept: unknown[] = [];
       for (const entry of item) {
         const candidate = { ...reduced, [key]: [...kept, entry] };
-        if (stringify(candidate).length > maxChars) break;
+        if (JSON.stringify(candidate).length > maxChars) break;
         kept.push(entry);
       }
       reduced[key] = kept;
     }
-    if (stringify(reduced).length <= maxChars) return stringify(reduced);
+    const formatted = stringify(reduced);
+    if (formatted.length <= maxChars) return formatted;
     for (const key of Object.keys(reduced).reverse()) {
       delete reduced[key];
-      if (stringify(reduced).length <= maxChars) return stringify(reduced);
+      const output = stringify(reduced);
+      if (output.length <= maxChars) return output;
     }
     return stringify({}).length <= maxChars
       ? stringify({})

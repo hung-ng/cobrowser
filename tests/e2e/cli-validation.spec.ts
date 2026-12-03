@@ -1,11 +1,70 @@
 import { test, expect } from '@playwright/test';
 import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const cli = path.resolve(import.meta.dirname, '../../dist/cli.js');
 const env = { ...process.env, FORCE_COLOR: undefined, NO_COLOR: undefined };
+
+test('uses compact JSON when it fits more complete browser rows and doctor lines', async () => {
+  const home = await mkdtemp('/tmp/cb-cli-json-');
+  const fixtureEnv = {
+    ...env,
+    HOME: home,
+    CLAUDE_CONFIG_DIR: home,
+    CODEX_HOME: home,
+    COBROWSER_HOME: home,
+    CHROME_CONFIG_HOME: home,
+    XDG_CONFIG_HOME: home,
+    PATH: '',
+  };
+  try {
+    const browsers = ['arc', 'brave'];
+    await writeFile(
+      path.join(home, 'config.json'),
+      JSON.stringify({ configuredBrowsers: browsers }),
+    );
+    const all = browsers.map((browser) => ({ browser, running: false }));
+    const first = all.slice(0, 1);
+    for (const expected of [all, first]) {
+      const cap = JSON.stringify(expected).length;
+      const { stdout } = await exec(
+        process.execPath,
+        [cli, 'browsers', '--json', '--max-chars', String(cap)],
+        { env: fixtureEnv },
+      );
+      expect(stdout.length).toBeLessThanOrEqual(cap);
+      expect(JSON.parse(stdout)).toEqual(expected);
+    }
+    const pretty = JSON.stringify(first, null, 2);
+    const { stdout } = await exec(
+      process.execPath,
+      [cli, 'browsers', '--json', '--max-chars', String(pretty.length)],
+      { env: fixtureEnv },
+    );
+    expect(stdout).toBe(pretty);
+
+    const doctor = (...args: string[]) =>
+      exec(process.execPath, [cli, 'doctor', '--json', ...args], { env: fixtureEnv }).catch(
+        (error) => error,
+      );
+    const uncapped = await doctor();
+    expect(uncapped.code).toBe(1);
+    const report = JSON.parse(uncapped.stdout) as { ok: boolean; lines: string[] };
+    expect(report.lines.length).toBeGreaterThan(1);
+    for (const expected of [report, { ...report, lines: report.lines.slice(0, 1) }]) {
+      const cap = JSON.stringify(expected).length;
+      const capped = await doctor('--max-chars', String(cap));
+      expect(capped.code).toBe(1);
+      expect(capped.stdout.length).toBeLessThanOrEqual(cap);
+      expect(JSON.parse(capped.stdout)).toEqual(expected);
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 test('caps early argument errors regardless of global option order', async () => {
   for (const cap of [1, 10, 64]) {
