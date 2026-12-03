@@ -750,13 +750,36 @@ function formatRead(
     };
   }
   const outline = sectionOutline(sections, (title) => readSectionTitle(title, params));
+  const outlineText = `${prefix}${outline}${note ? `\n\n${note}` : ''}`;
   const firstSection = page.sections[0]?.number;
-  const next =
+  const firstSectionCommand = (commandParams: RequestBody) =>
     firstSection === undefined
-      ? pageCommand(tab.id, undefined, 1, params, browser)
-      : readCommand([tab.id], { ...params, section: firstSection }, browser);
+      ? pageCommand(tab.id, undefined, 1, commandParams, browser)
+      : readCommand([tab.id], { ...commandParams, section: firstSection }, browser);
+  const next = firstSectionCommand(params);
+  const outlineSize = jsonTextSize(outlineText);
+  if (outlineSize + jsonTextSize(`\n\nnext: ${next}`) <= budget.available)
+    return { ...renderReadContinuation(outlineText, next, budget), pages: rendered.pages };
+
+  // The first-section command on retry includes the larger cap.
+  const largestNext = firstSectionCommand({ ...params, maxChars: Number.MAX_SAFE_INTEGER });
+  const retryCap = Math.min(
+    Number.MAX_SAFE_INTEGER,
+    budget.overhead + outlineSize + jsonTextSize(`\n\nnext: ${largestNext}`),
+  );
+  const retry = readCommand([tab.id], { ...params, maxChars: retryCap }, browser);
+  const previewCap = budget.available - jsonTextSize(`\n\nnext: ${retry}`);
+  let previewSize = jsonTextSize(header);
+  let preview = previewSize <= previewCap ? header : '';
+  for (const row of outline.split('\n')) {
+    const addition = `${preview === header ? '\n\n' : '\n'}${row}`;
+    const size = jsonTextSize(addition);
+    if (previewSize + size > previewCap) break;
+    preview += addition;
+    previewSize += size;
+  }
   return {
-    ...renderReadContinuation(`${prefix}${outline}${note ? `\n\n${note}` : ''}`, next, budget),
+    ...renderReadContinuation(preview, retry, budget),
     pages: rendered.pages,
   };
 }

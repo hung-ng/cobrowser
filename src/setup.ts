@@ -897,40 +897,18 @@ async function doctorInstallRoot(requestedRoot: string): Promise<string> {
   return installedThroughAlias ? requestedRoot : stableRoot;
 }
 
-export async function doctor(): Promise<DoctorResult> {
+function diagnoseNativeHosts(root: string, runtime: string) {
+  const configured = configuredNativeHostBrowsers(root);
+  const browsers: string[] = [];
   const lines: string[] = [];
   let ok = true;
-  const nodeMajor = Number(process.versions.node.split('.')[0]);
-  if (nodeMajor >= 20) lines.push(`ok Node ${process.versions.node}`);
-  else {
-    lines.push(`fix Node 20 or newer is required, found ${process.versions.node}`);
-    ok = false;
-  }
-  const root = await doctorInstallRoot(home());
-  const runtime = path.join(root, 'runtime', VERSION);
-  let runtimeReady = false;
-  try {
-    await validateBuildFiles(runtime, ['package.json']);
-    await validateSourceBuild(runtime);
-    const metadata = JSON.parse(fs.readFileSync(path.join(runtime, 'package.json'), 'utf8'));
-    runtimeReady = metadata?.type === 'module' && metadata.version === VERSION;
-  } catch {
-    runtimeReady = false;
-  }
-  if (runtimeReady) lines.push(`ok runtime ${VERSION} is installed`);
-  else {
-    lines.push(`fix run cobrowser setup to install runtime ${VERSION}`);
-    ok = false;
-  }
-  let nativeHostFound = false;
-  const configuredBrowsers = configuredNativeHostBrowsers(root);
   for (const { browser, directory } of nativeHostRecords(root)) {
     const manifest = path.join(directory, 'cobrowser.json');
     const launcher = path.join(root, 'hosts', browser);
-    let belongsToRoot = configuredBrowsers.has(browser) || fs.existsSync(launcher);
+    let belongsToRoot = configured.has(browser) || fs.existsSync(launcher);
     if (!fs.existsSync(manifest)) {
       if (!belongsToRoot) continue;
-      nativeHostFound = true;
+      browsers.push(browser);
       lines.push(
         `fix reinstall the ${browser} native host with cobrowser setup --browser ${browser}`,
       );
@@ -956,17 +934,52 @@ export async function doctor(): Promise<DoctorResult> {
       valid = false;
     }
     if (!belongsToRoot) continue;
-    nativeHostFound = true;
+    browsers.push(browser);
     if (valid) lines.push(`ok ${browser} native host is installed`);
     else {
       lines.push(`fix recreate the ${browser} launcher with cobrowser setup --browser ${browser}`);
       ok = false;
     }
   }
-  if (!nativeHostFound) {
+  if (!browsers.length) {
     lines.push('fix run cobrowser setup --browser <browser> to install a native host');
     ok = false;
   }
+  return { ok, lines, browsers };
+}
+
+export async function doctor(): Promise<DoctorResult> {
+  const lines: string[] = [];
+  let ok = true;
+  const nodeMajor = Number(process.versions.node.split('.')[0]);
+  if (nodeMajor >= 20) lines.push(`ok Node ${process.versions.node}`);
+  else {
+    lines.push(`fix Node 20 or newer is required, found ${process.versions.node}`);
+    ok = false;
+  }
+  const root = await doctorInstallRoot(home());
+  const runtime = path.join(root, 'runtime', VERSION);
+  const nativeHosts = diagnoseNativeHosts(root, runtime);
+  const repairBrowsers = nativeHosts.browsers
+    .filter((browser) => browser !== 'arc' || process.platform === 'darwin')
+    .sort();
+  const setupCommand = `cobrowser setup --browser ${repairBrowsers.join(',') || '<browser>'}`;
+  let runtimeReady = false;
+  try {
+    await validateBuildFiles(runtime, ['package.json']);
+    await validateSourceBuild(runtime);
+    const metadata = JSON.parse(fs.readFileSync(path.join(runtime, 'package.json'), 'utf8'));
+    runtimeReady = metadata?.type === 'module' && metadata.version === VERSION;
+  } catch {
+    runtimeReady = false;
+  }
+  if (runtimeReady) lines.push(`ok runtime ${VERSION} is installed`);
+  else {
+    lines.push(`fix run ${setupCommand} to install runtime ${VERSION}`);
+    ok = false;
+  }
+  lines.push(...nativeHosts.lines);
+  if (!nativeHosts.ok) ok = false;
   const extension = path.join(root, 'extension', 'manifest.json');
   let extensionReady = false;
   try {
@@ -990,23 +1003,23 @@ export async function doctor(): Promise<DoctorResult> {
   }
   if (extensionReady) lines.push(`ok extension build is present at ${path.dirname(extension)}`);
   else if (extensionVersion && extensionVersion !== VERSION) {
-    lines.push(`fix run cobrowser setup to update the extension to version ${VERSION}`);
+    lines.push(`fix run ${setupCommand} to update the extension to version ${VERSION}`);
     ok = false;
   } else if (extensionKey && extensionKey !== PUBLIC_KEY) {
-    lines.push('fix run cobrowser setup and reload the extension with its stable key');
+    lines.push(`fix run ${setupCommand} and reload the extension with its stable key`);
     ok = false;
   } else {
-    lines.push('fix run cobrowser setup to restore the extension files');
+    lines.push(`fix run ${setupCommand} to restore the extension files`);
     ok = false;
   }
   const skill = path.join(userHome(), '.agents', 'skills', 'cobrowser', 'SKILL.md');
   if (isCobrowserSkill(skill)) lines.push('ok cobrowser agent skill is installed');
   else {
-    lines.push('fix run cobrowser setup to install the agent skill');
+    lines.push(`fix run ${setupCommand} to install the agent skill`);
     ok = false;
   }
-  if (!(await checkMcpRegistration('claude', runtime, lines))) ok = false;
-  if (!(await checkMcpRegistration('codex', runtime, lines))) ok = false;
+  if (!(await inspectAgentRegistration('claude', runtime, setupCommand, lines))) ok = false;
+  if (!(await inspectAgentRegistration('codex', runtime, setupCommand, lines))) ok = false;
   const installedRevision = extensionReady
     ? extensionBuildRevision(path.dirname(extension))
     : undefined;
@@ -1034,7 +1047,9 @@ export async function doctor(): Promise<DoctorResult> {
           lines.push(`fix ${browser} helper did not answer a status check`);
           ok = false;
         } else if (status.version !== VERSION || status.protocol !== PROTOCOL_VERSION) {
-          lines.push(`fix run cobrowser setup to update the ${browser} helper`);
+          lines.push(
+            `fix run cobrowser setup --browser ${browser} to update the ${browser} helper`,
+          );
           ok = false;
         } else if (
           installedRevision &&
@@ -1053,12 +1068,4 @@ export async function doctor(): Promise<DoctorResult> {
     lines.push('info no helper is running, open a configured browser');
   }
   return { ok, lines };
-}
-
-async function checkMcpRegistration(
-  command: AgentCommand,
-  runtime: string,
-  lines: string[],
-): Promise<boolean> {
-  return inspectAgentRegistration(command, runtime, lines);
 }

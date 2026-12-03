@@ -474,6 +474,7 @@ export async function updateAgentRegistration(
 export async function inspectAgentRegistration(
   command: AgentCommand,
   runtime: string,
+  setupCommand: string,
   lines: string[],
 ): Promise<boolean> {
   const file = await executable(command);
@@ -502,6 +503,6 @@ export async function inspectAgentRegistration(
   } catch {
     // CLI errors can include credentials, so doctor reports only the repair command.
   }
-  lines.push(`fix run cobrowser setup to repair the ${command} MCP registration`);
+  lines.push(`fix run ${setupCommand} to repair the ${command} MCP registration`);
   return false;
 }

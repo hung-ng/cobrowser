@@ -47,6 +47,14 @@ const htmlForTab = new Map([
     52,
     `<html><body><pre><code>${'left\tright in a code sample.\n'.repeat(25)}${'\\'.repeat(50)} right</code></pre></body></html>`,
   ],
+  [
+    53,
+    `<html><body>${Array.from(
+      { length: 22 },
+      (_, index) =>
+        `<h2>Chapter ${index + 1}</h2><p>${plain} <a href="https://example.test/reference">Reference</a></p>`,
+    ).join('')}</body></html>`,
+  ],
 ]);
 let home = '';
 let helper: ChildProcessWithoutNullStreams;
@@ -181,6 +189,17 @@ const tabs = new Map([
       active: false,
       url: 'https://example.test/tabbed-code',
       title: 'Tabbed code',
+      status: 'complete',
+    },
+  ],
+  [
+    53,
+    {
+      id: 53,
+      windowId: 1,
+      active: false,
+      url: 'https://example.test/handbook',
+      title: 'Handbook',
       status: 'complete',
     },
   ],
@@ -694,6 +713,57 @@ test.describe('public continuations', () => {
       if (pageSize === undefined) expect(await follow(next!)).toContain('word0 word1');
       else expect(next).toContain(`--page-size ${pageSize}`);
     }
+  });
+
+  test('shows complete heading rows and retries a capped outline before opening a section', async () => {
+    const maxChars = 350;
+    const args = { id: 53, full: true, links: true, pageSize: 300, maxChars };
+    const socket = await rawRequest('read', args);
+    expect(socket.body.length).toBeLessThanOrEqual(maxChars);
+    const rpc = await mcpRead(args);
+    for (const text of [socket.payload.text, rpc.content[0].text]) {
+      const { content, next } = splitContinuation(text);
+      const rows = content.split('\n\n')[1].split('\n');
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.length).toBeLessThan(22);
+      for (const [index, row] of rows.entries()) {
+        expect(row).toBe(`${index + 1}. Chapter ${index + 1} (84 words)`);
+      }
+      expect(next).toMatch(
+        /^cobrowser --browser probe read 53 --page-size 300 --full --links --max-chars \d+$/,
+      );
+      const cap = Number(/--max-chars (\d+)$/.exec(next!)?.[1]);
+      expect(cap).toBeGreaterThan(maxChars);
+      const complete = splitContinuation(await follow(next!));
+      expect(complete.content.split('\n\n')[1].split('\n')).toEqual(
+        Array.from({ length: 22 }, (_, index) => `${index + 1}. Chapter ${index + 1} (84 words)`),
+      );
+      expect(complete.next).toBe(
+        `cobrowser --browser probe read 53 --section 1 --page-size 300 --full --links --max-chars ${cap}`,
+      );
+    }
+  });
+
+  test('keeps the remaining tabs reachable when the first outline is capped', async () => {
+    const initial = await rawRequest('read', { ids: [53, 43], maxChars: 350 });
+    const pending = [initial.payload.text];
+    const seen = new Set<string>();
+    let hasCompleteOutline = false;
+    let hasSecondTab = false;
+    for (let attempt = 0; pending.length && attempt < 10; attempt++) {
+      const text = pending.shift()!;
+      hasCompleteOutline ||= text.includes('22. Chapter 22 (84 words)');
+      hasSecondTab ||= text.includes('SECONDONLY');
+      for (const [, command] of text.matchAll(/\n\n(?:next|more|also): (cobrowser [^\n]+)/g)) {
+        if (command.includes(' --section ')) continue;
+        expect(seen.has(command)).toBe(false);
+        seen.add(command);
+        pending.push(await follow(command));
+      }
+    }
+    expect(pending).toHaveLength(0);
+    expect(hasCompleteOutline).toBe(true);
+    expect(hasSecondTab).toBe(true);
   });
 
   test('keeps an outline with one page whole across continuation cap changes', async () => {

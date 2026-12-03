@@ -60,7 +60,7 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-On 2026-12-03, `npm run check` passed at `262e94e` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 142 unit tests, 379 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+On 2026-12-03, `npm run check` passed at `d808056` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 144 unit tests, 384 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
 
 The Linux distribution run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2.
 

@@ -677,6 +677,82 @@ test('setup and clients use the short physical root for an overlong alias', asyn
   });
 });
 
+for (const legacy of [false, true]) {
+  const registry = legacy ? 'without a registry' : 'with a registry';
+  test(`doctor repair advice keeps the native host registered to another install ${registry}`, async () => {
+    await withInstall(async (install) => {
+      const foreignHome = path.join(install.root, 'foreign install');
+      const chrome = await install.run(['setup', '--browser', 'chrome']);
+      expect(chrome.code, chrome.stderr).toBe(0);
+      const brave = await install.run(['setup', '--browser', 'brave'], { home: foreignHome });
+      expect(brave.code, brave.stderr).toBe(0);
+      const user = path.join(install.root, 'user');
+      const manifest = (browser: SupportedBrowser) =>
+        path.join(browserHostDirectory(browser, user, process.platform, {}), 'cobrowser.json');
+      const foreignManifest = manifest('brave');
+      const before = await readFile(foreignManifest, 'utf8');
+      const preloadFile = await preload(
+        install.root,
+        `import syncFs from 'node:fs';
+const exists = syncFs.existsSync;
+syncFs.existsSync = (file) => typeof file === 'string' && file.startsWith('/Applications/') ? false : exists(file);`,
+      );
+      const damaged = [
+        path.join(install.home, 'runtime', currentVersion, 'client.js'),
+        path.join(install.home, 'extension/options.js'),
+        path.join(user, '.agents/skills/cobrowser/SKILL.md'),
+      ];
+      if (legacy) damaged.push(path.join(install.home, 'config.json'), manifest('chrome'));
+      await Promise.all(damaged.map((file) => rm(file)));
+
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(1);
+      const fixes = (JSON.parse(doctor.stdout).lines as string[]).filter((line) =>
+        line.startsWith('fix '),
+      );
+      const extensionFix = fixes.find((line) => line.endsWith('to restore the extension files'));
+      const suggestedArgs =
+        /^fix run cobrowser (setup(?: --browser [a-z0-9.,_-]+)?) to restore the extension files$/.exec(
+          extensionFix ?? '',
+        )?.[1];
+      expect(suggestedArgs).toBeDefined();
+      const repaired = await install.run(suggestedArgs!.split(' '), { preload: preloadFile });
+      expect(repaired.code, repaired.stderr).toBe(0);
+
+      expect(await readFile(foreignManifest, 'utf8')).toBe(before);
+      const setup = `cobrowser setup --browser ${legacy ? 'chrome' : 'chrome,original'}`;
+      expect(fixes).toEqual([
+        `fix run ${setup} to install runtime ${currentVersion}`,
+        ...(legacy
+          ? ['fix reinstall the chrome native host with cobrowser setup --browser chrome']
+          : []),
+        `fix run ${setup} to restore the extension files`,
+        `fix run ${setup} to install the agent skill`,
+      ]);
+      for (const home of [install.home, foreignHome]) {
+        const check = await install.run(['doctor', '--json'], { home });
+        expect(check.code, check.stdout).toBe(0);
+      }
+    });
+  });
+}
+
+test('doctor asks for a browser when the install owns no native hosts', async () => {
+  await withInstall(async (install) => {
+    const check = await install.run(['doctor', '--json'], {
+      home: path.join(install.root, 'unconfigured'),
+    });
+    expect(check.code).toBe(1);
+    expect(JSON.parse(check.stdout).lines).toEqual(
+      expect.arrayContaining([
+        `fix run cobrowser setup --browser <browser> to install runtime ${currentVersion}`,
+        'fix run cobrowser setup --browser <browser> to install a native host',
+        'fix run cobrowser setup --browser <browser> to restore the extension files',
+      ]),
+    );
+  });
+});
+
 async function filesUnder(directory: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -896,7 +972,7 @@ test('doctor rejects empty required installed runtime files', async () => {
       const result = await install.run(['doctor', '--json']);
       expect(result.code, name).toBe(1);
       expect(result.stdout).toContain(
-        `fix run cobrowser setup to install runtime ${currentVersion}`,
+        `fix run cobrowser setup --browser original to install runtime ${currentVersion}`,
       );
       expect(result.stdout).not.toContain(`ok runtime ${currentVersion} is installed`);
       await writeFile(file, original);
@@ -920,7 +996,9 @@ test('doctor rejects empty required installed extension files', async () => {
       await writeFile(file, '');
       const result = await install.run(['doctor', '--json']);
       expect(result.code, name).toBe(1);
-      expect(result.stdout).toContain('fix run cobrowser setup to restore the extension files');
+      expect(result.stdout).toContain(
+        'fix run cobrowser setup --browser original to restore the extension files',
+      );
       expect(result.stdout).not.toContain('ok extension build is present');
       await writeFile(file, original);
     }
@@ -968,7 +1046,9 @@ test('doctor checks the manifest in the copied runtime too', async () => {
     await writeFile(file, JSON.stringify(manifest));
     const result = await install.run(['doctor', '--json']);
     expect(result.code).toBe(1);
-    expect(result.stdout).toContain(`fix run cobrowser setup to install runtime ${currentVersion}`);
+    expect(result.stdout).toContain(
+      `fix run cobrowser setup --browser original to install runtime ${currentVersion}`,
+    );
     expect(result.stdout).toContain('ok extension build is present');
   });
 });

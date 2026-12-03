@@ -385,7 +385,7 @@ test('doctor rejects misleading names and stale or disabled registrations', asyn
   try {
     await f.setup();
     const repair = (agent: Agent) =>
-      `fix run cobrowser setup to repair the ${agent} MCP registration`;
+      `fix run cobrowser setup --browser opera to repair the ${agent} MCP registration`;
     await f.save('claude', { mcpServers: { 'unrelated-cobrowser-backup': f.entry() } });
     await f.save('codex', {
       mcp_servers: {
@@ -485,7 +485,7 @@ for (const agent of ['claude', 'codex'] as const) {
       });
       await f.save(agent, original);
       expect((await f.doctor()).lines).toContain(
-        `fix run cobrowser setup to repair the ${agent} MCP registration`,
+        `fix run cobrowser setup --browser opera to repair the ${agent} MCP registration`,
       );
       f.env.COBROWSER_TEST_MCP_DROP_LAST_ARG = agent;
       expect((await f.setup()).stdout).toContain(`Could not update the ${agent} MCP registration`);
@@ -872,7 +872,7 @@ test('inspects the user Codex registration outside a trusted project', async () 
     await writeFile(f.files.codex, stale);
     f.env.CODEX_HOME = path.relative(project, path.dirname(f.files.codex));
     expect((await f.doctor(project)).lines).toContain(
-      'fix run cobrowser setup to repair the codex MCP registration',
+      'fix run cobrowser setup --browser <browser> to repair the codex MCP registration',
     );
     expect((await f.setup(project)).stdout).toContain('codex MCP registration updated');
     expect((await f.doctor(project)).lines).toContain('ok codex MCP registration is current');
