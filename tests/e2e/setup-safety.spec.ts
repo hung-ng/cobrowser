@@ -16,6 +16,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { READ_LOG_LOCK_NAME } from '../../src/shared/constants.js';
 
 const exec = promisify(execFile);
 const project = path.resolve(import.meta.dirname, '../..');
@@ -576,7 +577,7 @@ async function filesUnder(directory: string): Promise<Record<string, string>> {
   return files;
 }
 
-for (const kind of ['lock directory', 'lock descendant', 'lock symlink']) {
+for (const kind of ['lock directory', 'lock descendant', 'lock symlink', 'lock case variant']) {
   test(`setup rejects a native-host destination in the ${kind}`, async () => {
     await withInstall(async (install) => {
       const lock = path.join(install.home, lockName);
@@ -585,6 +586,7 @@ for (const kind of ['lock directory', 'lock descendant', 'lock symlink']) {
         directory = path.join(install.root, 'lock-alias');
         await symlink(lock, directory, 'dir');
       }
+      if (kind === 'lock case variant') directory = path.join(install.home, lockName.toUpperCase());
       const before = await filesUnder(install.home);
       const result = await install.run([
         'setup',
@@ -601,6 +603,38 @@ for (const kind of ['lock directory', 'lock descendant', 'lock symlink']) {
     });
   });
 }
+
+test('setup rejects native-host destinations in the read log lock', async () => {
+  await withInstall(async (install) => {
+    const logs = path.join(install.root, 'logs');
+    const alias = path.join(install.home, 'logs');
+    const lock = path.join(logs, READ_LOG_LOCK_NAME);
+    await mkdir(logs);
+    await symlink(logs, alias, 'dir');
+    const before = await filesUnder(install.home);
+    const setup = (directory: string) =>
+      install.run(['setup', '--browser', 'alpha', '--native-hosts-dir', directory]);
+
+    for (const directory of [
+      lock,
+      path.join(alias, READ_LOG_LOCK_NAME, 'hosts'),
+      path.join(logs, READ_LOG_LOCK_NAME.toUpperCase()),
+    ]) {
+      const result = await setup(directory);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('native-host directory overlaps the read log lock');
+      expect(result.stderr).toContain('cobrowser setup --browser alpha with --native-hosts-dir');
+      expect(await filesUnder(install.home)).toEqual(before);
+      expect(await exists(lock)).toBe(false);
+    }
+
+    const otherDirectory = path.join(alias, 'native hosts');
+    const result = await setup(otherDirectory);
+    expect(result.code, result.stderr).toBe(0);
+    expect(await exists(path.join(otherDirectory, 'cobrowser.json'))).toBe(true);
+    expect(JSON.parse((await install.run(['doctor', '--json'])).stdout).ok).toBe(true);
+  });
+});
 
 const corruptions: [string, (manifest: any) => void][] = [
   [

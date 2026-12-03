@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -189,6 +189,32 @@ async function gateReady(gate: string) {
     )
     .toBe(true);
 }
+
+test('a starting helper reaps abandoned read log waiters', async () => {
+  await withLifecycle(async ({ home, start, ready }) => {
+    const logs = path.join(home, 'logs');
+    const deadPid = 2_147_483_647;
+    const ownWaiter = `.cb-read-log-waiter-${process.pid}-aaa001`;
+    const abandoned = `.cb-read-log-waiter-${deadPid}-aaa002`;
+    const empty = `.cb-read-log-waiter-${deadPid}-aaa003`;
+    const unrelated = `.cb-read-log-waiter-${deadPid}-aaa004`;
+    for (const waiter of [ownWaiter, abandoned, empty, unrelated])
+      await mkdir(path.join(logs, waiter), { recursive: true });
+    await writeFile(
+      path.join(logs, abandoned, `owner-${deadPid}-00000000-0000-0000-0000-000000000000`),
+      '',
+    );
+    await writeFile(path.join(logs, unrelated, 'unrelated'), 'keep');
+
+    start(firstRevision);
+    await ready(firstRevision);
+    const remaining = await readdir(logs);
+    expect(remaining).not.toContain(abandoned);
+    expect(remaining).not.toContain(empty);
+    expect(remaining).toContain(ownWaiter);
+    expect(remaining).toContain(unrelated);
+  });
+});
 
 test('a helper that loses a simultaneous bind leaves the winning socket reachable', async () => {
   await withLifecycle(async (lifecycle) => {

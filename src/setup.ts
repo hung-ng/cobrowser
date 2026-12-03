@@ -13,7 +13,13 @@ import {
 import { readResponseBody } from './client.js';
 import { InstallTransaction, physicalPath } from './install-transaction.js';
 import { SETUP_LOCK_NAME, withSetupLock } from './setup-lock.js';
-import { EXTENSION_ID, PROTOCOL_VERSION, PUBLIC_KEY, VERSION } from './shared/constants.js';
+import {
+  EXTENSION_ID,
+  PROTOCOL_VERSION,
+  PUBLIC_KEY,
+  READ_LOG_LOCK_NAME,
+  VERSION,
+} from './shared/constants.js';
 import { extensionBuildRevision } from './shared/extension-build.js';
 
 const SKILL_MARKER = '.cobrowser-managed';
@@ -458,6 +464,9 @@ async function resolveNativeHostDirectories(
   const directories = new Map<string, string>();
   const physicalRoot = await physicalPath(root);
   const lock = path.join(physicalRoot, SETUP_LOCK_NAME);
+  const logs = path.join(physicalRoot, 'logs');
+  const physicalLogs = await physicalPath(logs, 'directory').catch(() => logs);
+  const readLogLock = path.join(physicalLogs, READ_LOG_LOCK_NAME);
   const resolved: NativeHostRecord[] = [];
   for (const { browser, directory } of records) {
     let physical: string;
@@ -473,9 +482,14 @@ async function resolveNativeHostDirectories(
         `Could not prepare the ${browser} native-host directory at ${directory}; choose a writable directory and run setup again.`,
       );
     }
-    if (physical === lock || physical.startsWith(`${lock}${path.sep}`))
+    const foldedPath = physical.toLowerCase();
+    if (relativeWithin(lock.toLowerCase(), foldedPath) !== undefined)
       throw new Error(
         `The ${browser} native-host directory overlaps the setup lock; choose a directory outside ${lock} and run setup again.`,
+      );
+    if (relativeWithin(readLogLock.toLowerCase(), foldedPath) !== undefined)
+      throw new Error(
+        `The ${browser} native-host directory overlaps the read log lock at ${readLogLock}, so run cobrowser setup --browser ${browser} with --native-hosts-dir pointing to another directory.`,
       );
     const otherBrowser = directories.get(physical);
     if (otherBrowser)

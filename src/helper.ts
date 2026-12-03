@@ -22,6 +22,7 @@ import {
   MAX_SCREENSHOT_CHARS,
   normalizeErrorCode,
   PROTOCOL_VERSION,
+  READ_LOG_LOCK_NAME,
   VERSION,
 } from './shared/constants.js';
 import {
@@ -39,6 +40,11 @@ import {
 import { findInMarkdown } from './shared/search.js';
 import { parseDuration } from './shared/duration.js';
 import { shellCommandArg } from './shared/command.js';
+import {
+  acquireDirectoryLock,
+  DirectoryLockTimeout,
+  recoverDirectoryLockWaiters,
+} from './shared/directory-lock.js';
 import { redactEmbeddedUrls, redactUrl } from './shared/url.js';
 import { stripUnsafeControls } from './shared/text.js';
 
@@ -70,6 +76,8 @@ interface GuardAccess {
 
 const SIMPLE_BROWSER_NAME = /^[a-z0-9][a-z0-9._-]*$/i;
 const MAX_READ_LOG_BYTES = 5_000_000;
+const READ_LOG_LOCK_WAIT_MS = 2_000;
+const READ_LOG_WAITER_PREFIX = '.cb-read-log-waiter-';
 const CACHE_TTL_MS = 600_000;
 const MAX_CACHE_ENTRIES = 32;
 const MAX_CACHE_BYTES = 128 * 1024 * 1024;
@@ -789,6 +797,24 @@ function pageData(
 
 function error(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
+}
+
+async function withReadLogLock<T>(file: string, action: () => Promise<T>): Promise<T> {
+  const directory = path.dirname(file);
+  const release = await acquireDirectoryLock(
+    path.join(directory, READ_LOG_LOCK_NAME),
+    path.join(directory, `${READ_LOG_WAITER_PREFIX}${process.pid}-`),
+    READ_LOG_LOCK_WAIT_MS,
+  ).catch((cause: unknown) => {
+    if (cause instanceof DirectoryLockTimeout)
+      throw error('TIMEOUT', 'Try again when the read log is available.');
+    throw error('BAD_REQUEST', 'Check the read log directory permissions and try again.');
+  });
+  try {
+    return await action();
+  } finally {
+    await release();
+  }
 }
 
 function safeUrl(value: unknown, maxLength = 2_000): string {
@@ -1648,25 +1674,28 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const { available: textCap, overhead } = responseTextBudget(body);
           await extensionRequest('tabs', {});
           assertRequestActive();
-          let entries: Record<string, unknown>[] = [];
-          for (const file of [readsLog, `${readsLog}.1`]) {
-            if (entries.length >= limit) break;
-            try {
-              const lines = (await fsp.readFile(file, 'utf8')).split('\n');
-              for (let index = lines.length - 1; index >= 0 && entries.length < limit; index--) {
-                if (!lines[index]) continue;
-                try {
-                  const entry = JSON.parse(lines[index]);
-                  const normalized = safeLogEntry(entry);
-                  if (normalized) entries.push(normalized);
-                } catch {
-                  /* A partial or corrupt line should not hide older valid reads. */
+          const entries = await withReadLogLock(readsLog, async () => {
+            const entries: Record<string, unknown>[] = [];
+            for (const file of [readsLog, `${readsLog}.1`]) {
+              if (entries.length >= limit) break;
+              try {
+                const lines = (await fsp.readFile(file, 'utf8')).split('\n');
+                for (let index = lines.length - 1; index >= 0 && entries.length < limit; index--) {
+                  if (!lines[index]) continue;
+                  try {
+                    const entry = JSON.parse(lines[index]);
+                    const normalized = safeLogEntry(entry);
+                    if (normalized) entries.push(normalized);
+                  } catch {
+                    /* A partial or corrupt line should not hide older valid reads. */
+                  }
                 }
+              } catch {
+                /* A missing or unreadable log file should not hide another valid one. */
               }
-            } catch {
-              /* A missing or unreadable log file should not hide another valid one. */
             }
-          }
+            return entries;
+          });
           const text =
             entries
               .map(
@@ -1746,10 +1775,12 @@ function unlinkOwnedSocket(socketPath: string, owned: SocketIdentity | undefined
 async function run() {
   const home = homeDir();
   const browser = browserName();
+  const logs = path.join(home, 'logs');
   await fsp.mkdir(path.join(home, 'run'), { recursive: true, mode: 0o700 });
-  await fsp.mkdir(path.join(home, 'logs'), { recursive: true, mode: 0o700 });
+  await fsp.mkdir(logs, { recursive: true, mode: 0o700 });
   await fsp.chmod(path.join(home, 'run'), 0o700);
-  await fsp.chmod(path.join(home, 'logs'), 0o700);
+  await fsp.chmod(logs, 0o700);
+  await recoverDirectoryLockWaiters(path.join(logs, READ_LOG_WAITER_PREFIX)).catch(() => undefined);
   const logger = new Logger(logFile(home, browser));
   const socketPath = path.join(home, 'run', `${browser}.sock`);
   if (Buffer.byteLength(socketPath, 'utf8') >= 104)
@@ -1805,20 +1836,21 @@ async function run() {
   let server: http.Server | undefined;
   let ownedSocket: SocketIdentity | undefined;
   let stopping = false;
-  const readsLog = path.join(home, 'logs', 'reads.jsonl');
+  const readsLog = path.join(logs, 'reads.jsonl');
   let readLogQueue: Promise<void> = Promise.resolve();
   const appendLog = (entry: Record<string, unknown>) => {
     readLogQueue = readLogQueue
       .catch(() => undefined)
       .then(async () => {
         try {
-          const existing = await fsp.stat(readsLog).catch(() => undefined);
-          if (existing && existing.size > MAX_READ_LOG_BYTES) {
-            await fsp.rm(`${readsLog}.1`, { force: true });
-            await fsp.rename(readsLog, `${readsLog}.1`);
-          }
-          await fsp.appendFile(readsLog, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-          await fsp.chmod(readsLog, 0o600);
+          await withReadLogLock(readsLog, async () => {
+            const existing = await fsp.stat(readsLog).catch(() => undefined);
+            if (existing && existing.size > MAX_READ_LOG_BYTES) {
+              await fsp.rename(readsLog, `${readsLog}.1`);
+            }
+            await fsp.appendFile(readsLog, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+            await fsp.chmod(readsLog, 0o600);
+          });
         } catch {
           /* logging must not break a read */
         }

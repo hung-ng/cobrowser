@@ -52,7 +52,7 @@ Concurrent setup tests hold private processes at filesystem boundaries and check
 
 Options tests save from multiple editors and verify the resulting policy through the CLI and socket. They cover unseen additions and removals, queued edits, dirty drafts, delayed replies, storage failures, capacity limits and exact default resets. Refresh cases check events from both before and after the acknowledged write. Saves also work while the native helper is offline.
 
-Helper-process tests coordinate simultaneous starts and socket replacement through a private Node preload. They verify that failed binds, stale probes and old-process shutdown leave the surviving helper reachable through the socket and CLI. Privacy tests compare capture-time document epochs across same-URL reloads, changing policies and byte-bounded guard batches. Link tests preserve code while converting nested list links, and continuation tests follow every returned command at small caps.
+Helper-process tests coordinate simultaneous starts and socket replacement through a private Node preload. They verify that failed binds, stale probes and old-process shutdown leave the surviving helper reachable through the socket and CLI. A separate test runs two helpers against a full shared read log and verifies through the CLI that rotation keeps both new records and the previous history. Privacy tests compare capture-time document epochs across same-URL reloads, changing policies and byte-bounded guard batches. Link tests preserve code while converting nested list links, and continuation tests follow every returned command at small caps.
 
 Screenshot tests delay real Chrome API delivery while synthetic local pages switch in the requested window. Before the fix, the public socket and CLI returned one tab's pixels with the other tab's ID. The regression now rejects the capture before sending a native image or writing an output file. Controls cover stable targets, switches in another window, pause and same-URL reload.
 
@@ -60,8 +60,6 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-On 2026-12-02, `npm run check` passed at `bcc372e` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 138 unit tests, 352 integration tests and four distribution scenarios. Each skipped one test for the other platform. The Linux run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2. Both platforms read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
-
-At `4908926`, 40 CLI validation and continuation tests and all four distribution scenarios passed on both platforms. Formatting, type checking and 138 unit tests passed on macOS.
+On 2026-12-02, `npm run check` passed at `4adaf87` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 138 unit tests, 355 integration tests and four distribution scenarios. Each skipped one test for the other platform. The Linux run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2. Both platforms read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
 
 Playwright Chromium is the acceptance path selected for this work. It does not model Arc spaces or prove Arc-specific behavior. Direct Arc checks can add browser-specific evidence when that browser is available; they do not block this automated validation.
