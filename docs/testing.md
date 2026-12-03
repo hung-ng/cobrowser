@@ -34,6 +34,8 @@ Privacy regressions deny redirected documents during streaming and after caching
 
 Reload tests hold Chrome's acknowledgement after dispatching a real reload. Closing the tab returns `TAB_NOT_FOUND` through `read`, `query` and `selection` before Chrome replies. The tests also close a tab that finishes loading while the acknowledgement is still pending.
 
+A document read fixture spends more than 20 seconds across tab loading and export. The CLI and socket reads and the MCP search share one export and all complete. A separate fixture loads a PDF tab first, then stalls Cobrowser's fetch and checks its deadline. A virtual clock checks that `read` and `find` can reply after the ordinary 30-second client deadline. Selection tests verify that the source tab and URL still fit when the cap leaves room for one copy of the selected text.
+
 Redirect tests check intermediate hosts through CLI, socket and MCP reads. They preserve ordinary and partitioned cookies, read cached redirect chains without network requests, isolate concurrent reads from unmarked fetches, and verify the existing CORS fallback and local PDF path. Scoped event-delivery faults exercise missing markers, ambiguous identity and invalid event order while Chromium still performs real requests. Deadline, trace-size, hop and 16-operation limits discard content and release their slots. Every command compares tabs, focus and scroll positions before and after.
 
 The temporary profile enables Developer mode through the extensions page before tests start. Chromium accepts the initial command-line extension load without it, but disables the extension on reload. The reload test asks the helper to restart and verifies that the extension reconnects without changing browser state. It does not use an installed browser profile.
@@ -50,7 +52,7 @@ A later Playwright CLI pass upgraded an installed five-permission build to the b
 
 The setup tests cover saved custom directories, shared-directory conflicts, missing installed files, ESM runtime metadata, agent registration upgrades, and failed installs. Fault probes run copied builds and verify that failed updates restore working files or preserve recovery backups. Agent registration tests preserve environment settings, tool policies and disabled state across regular and inline TOML layouts. They also repair missing config targets through relative symlinks and reject links that point to directories where setup needs a file. Skill tests restore a missing Claude link and check that setup preserves user-owned skills.
 
-Concurrent setup tests hold private processes at filesystem boundaries and check that all registrations survive. They cover physical-root aliases, dead owners, replacement-lock cleanup and reserved lock paths. Manifest, empty-file and unreadable-file probes check rejection before replacement, doctor repair guidance and successful setup repairs. CLI tests check early error caps and literal flag-shaped search arguments through their actual continuations.
+Concurrent setup tests hold private processes at filesystem boundaries and check that all registrations survive. They cover physical-root aliases, dead owners, replacement-lock cleanup and reserved lock paths. Legacy registry tests move the Linux config root and check that setup preserves a different install's manifest while upgrading its own. Manifest, empty-file and unreadable-file probes check rejection before replacement, doctor repair guidance and successful setup repairs. CLI tests check early error caps and literal flag-shaped search arguments through their actual continuations.
 
 Options tests save from multiple editors and verify the resulting policy through the CLI and socket. They cover unseen additions and removals, queued edits, dirty drafts, delayed replies, storage failures, capacity limits and exact default resets. Refresh cases check events from both before and after the acknowledged write. Saves also work while the native helper is offline.
 
@@ -64,7 +66,7 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-On 2026-12-03, `npm run check` passed at `21b3901` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each full check passed 161 unit tests, 431 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+On 2026-12-03, `npm run check` passed at `027f0ba` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each full check passed 161 unit tests, 439 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
 
 The Linux distribution run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2.
 

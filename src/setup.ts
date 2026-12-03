@@ -518,6 +518,9 @@ async function resolveNativeHostDirectories(
   const logs = path.join(physicalRoot, 'logs');
   const physicalLogs = await physicalPath(logs, 'directory').catch(() => logs);
   const readLogLock = path.join(physicalLogs, READ_LOG_LOCK_NAME);
+  const run = path.join(physicalRoot, 'run');
+  const physicalRun = await physicalPath(run, 'directory').catch(() => run);
+  const sockets = new Set(records.map(({ browser }) => `${browser}.sock`));
   const resolved: NativeHostRecord[] = [];
   for (const { browser, directory } of records) {
     let physical: string;
@@ -541,6 +544,11 @@ async function resolveNativeHostDirectories(
     if (relativeWithin(readLogLock.toLowerCase(), foldedPath) !== undefined)
       throw new Error(
         `The ${browser} native-host directory overlaps the read log lock at ${readLogLock}, so run cobrowser setup --browser ${browser} with --native-hosts-dir pointing to another directory.`,
+      );
+    const runEntry = relativeWithin(physicalRun.toLowerCase(), foldedPath)?.split(path.sep, 1)[0];
+    if (runEntry && sockets.has(runEntry))
+      throw new Error(
+        `The ${browser} native-host directory overlaps the helper socket at ${path.join(physicalRun, runEntry)}, so run cobrowser setup --browser ${browser} with --native-hosts-dir pointing to another directory.`,
       );
     const otherBrowser = directories.get(physical);
     if (otherBrowser)
@@ -1171,14 +1179,24 @@ export async function doctor(): Promise<DoctorResult> {
     else {
       for (const socket of sockets) {
         const browser = socket.slice(0, -5);
+        const socketPath = path.join(run, socket);
+        let stat: fs.Stats;
         try {
-          const mode = fs.statSync(path.join(run, socket)).mode & 0o777;
-          if (mode !== 0o600) {
-            lines.push(`fix restrict ${browser} socket permissions to 600`);
-            ok = false;
-          }
+          stat = fs.lstatSync(socketPath);
         } catch {
           lines.push(`fix ${browser} helper socket could not be inspected`);
+          ok = false;
+          continue;
+        }
+        if (!stat.isSocket()) {
+          lines.push(
+            `fix move the entry at ${socketPath} aside so the ${browser} helper can create its socket`,
+          );
+          ok = false;
+          continue;
+        }
+        if ((stat.mode & 0o777) !== 0o600) {
+          lines.push(`fix restrict ${browser} socket permissions to 600`);
           ok = false;
         }
         const status = await helperStatus(root, browser);

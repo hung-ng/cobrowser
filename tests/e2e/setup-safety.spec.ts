@@ -956,6 +956,65 @@ test('setup rejects native-host destinations in the read log lock', async () => 
   });
 });
 
+test('setup rejects native-host destinations in planned helper socket paths', async () => {
+  await withInstall(async (install) => {
+    const run = path.join(install.root, 'helper run');
+    const alias = path.join(install.home, 'run');
+    await mkdir(run, { mode: 0o700 });
+    await symlink(run, alias, 'dir');
+    const before = await filesUnder(install.home);
+    const setup = (directory: string) =>
+      install.run(['setup', '--browser', 'alpha', '--native-hosts-dir', directory]);
+
+    for (const directory of [
+      path.join(run, 'alpha.sock'),
+      path.join(alias, 'alpha.sock', 'NativeMessagingHosts'),
+      path.join(alias, 'original.sock', 'NativeMessagingHosts'),
+    ]) {
+      const result = await setup(directory);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('native-host directory overlaps the helper socket');
+      expect(result.stderr).toContain('cobrowser setup --browser alpha with --native-hosts-dir');
+      expect(await filesUnder(install.home)).toEqual(before);
+      expect(await readdir(run)).toEqual([]);
+    }
+
+    const otherDirectory = path.join(alias, 'native hosts');
+    const result = await setup(otherDirectory);
+    expect(result.code, result.stderr).toBe(0);
+    expect(await exists(path.join(otherDirectory, 'cobrowser.json'))).toBe(true);
+    expect((await lstat(alias)).isSymbolicLink()).toBe(true);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+test('doctor reports non-socket entries at helper socket paths', async () => {
+  await withInstall(async (install) => {
+    const run = path.join(install.home, 'run');
+    const obstructed = path.join(run, 'original.sock');
+    const dangling = path.join(run, 'dangling.sock');
+    await mkdir(run, { mode: 0o700 });
+    await mkdir(obstructed, { mode: 0o700 });
+    await writeFile(path.join(obstructed, 'user-file'), 'Keep this file.');
+    await symlink(path.join(run, 'missing'), dangling);
+
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    const { lines } = JSON.parse(doctor.stdout);
+    for (const [file, browser] of [
+      [obstructed, 'original'],
+      [dangling, 'dangling'],
+    ])
+      expect(lines).toContain(
+        `fix move the entry at ${file} aside so the ${browser} helper can create its socket`,
+      );
+    expect(doctor.stdout).not.toContain('socket permissions');
+    expect(doctor.stdout).not.toContain('did not answer a status check');
+    expect(await readFile(path.join(obstructed, 'user-file'), 'utf8')).toBe('Keep this file.');
+    expect((await lstat(dangling)).isSymbolicLink()).toBe(true);
+  });
+});
+
 const corruptions: [string, (manifest: any) => void][] = [
   [
     'missing extension name',

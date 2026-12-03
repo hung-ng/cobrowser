@@ -751,6 +751,22 @@ describe('search and special documents', () => {
     expect(specialKind('https://example.test/viewer', 'application/pdf')).toBe('pdf');
   });
 
+  it('recognizes Google PDF export paths without changing ordinary editor URLs', () => {
+    for (const url of [
+      'https://docs.google.com/document/d/abc/export?format=pdf',
+      'https://docs.google.com/spreadsheets/u/1/d/abc/export?gid=42&format=pdf',
+      'https://docs.google.com/presentation/d/abc/export/pdf',
+    ])
+      expect(specialKind(url)).toBe('pdf');
+    expect(specialKind('https://docs.google.com/document/d/abc/edit?format=pdf')).toBe(
+      'google-doc',
+    );
+    expect(specialKind('https://docs.google.com/document/d/abc/export?format=md')).toBe(
+      'google-doc',
+    );
+    expect(isPdfUrl('https://example.test/document/d/abc/export?format=pdf')).toBe(false);
+  });
+
   it('extracts simple PDF text and turns CSV exports into a table', () => {
     const pdf = Buffer.from(
       'BT (Hello PDF) Tj (Oct\\101) Tj (Line\\\nBreak) Tj (Nested (PDF)) Tj <4> Tj [<FEFF00480069>] TJ ET',

@@ -815,6 +815,7 @@ interface SpecialFetchChecks {
   deadline: number;
   tabId: number;
   tabUrl: string;
+  excludedContentTypes?: string[];
   check: () => void;
   allowed: (url: string) => void;
   finish: (
@@ -851,6 +852,7 @@ async function fetchSpecial(
   const expectedPolicy = policyEpoch();
   await fetchWithinDeadline(assertNotPaused(expectedPause), deadline);
   const patterns = await fetchWithinDeadline(denyPatterns(), deadline);
+  const exportInfo = googleExportUrl(url);
   const check = () => {
     assertPolicyEpoch(expectedPolicy);
     assertDocumentEpoch(tabId, expectedDocument);
@@ -861,6 +863,7 @@ async function fetchSpecial(
     deadline,
     tabId,
     tabUrl: url,
+    excludedContentTypes: kind !== 'pdf' || exportInfo ? HTML_EXPORT_TYPES : undefined,
     check,
     allowed: (value) => assertTabAllowed({ url: value }, patterns),
     finish: (attempt, resultUrl, mode = 'body') =>
@@ -875,7 +878,6 @@ async function fetchSpecial(
       ),
   };
   check();
-  const exportInfo = googleExportUrl(url);
   const target = kind === 'pdf' ? url : exportInfo?.url;
   if (!target)
     throw Object.assign(new Error('This Google file URL is not an exportable document.'), {
@@ -951,7 +953,7 @@ async function fetchSpecial(
         ?.split(';', 1)[0]
         .trim()
         .toLowerCase();
-      if (kind !== 'pdf' && HTML_EXPORT_TYPES.includes(contentType ?? '')) {
+      if (checks.excludedContentTypes?.includes(contentType ?? '')) {
         unexpectedExport = true;
         await response.body?.cancel().catch(() => undefined);
         await checks.finish(attempt, response.url, 'diagnostic');
@@ -1099,7 +1101,7 @@ async function fetchSpecialInPage(
             key,
             url,
             kind,
-            excludedContentTypes: kind === 'pdf' ? undefined : HTML_EXPORT_TYPES,
+            excludedContentTypes: checks.excludedContentTypes,
             accept: file ? undefined : attempt.accept,
             deadline: checks.deadline,
           },

@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { pdfFixture, pdfTextPage } from '../fixtures/pdf.js';
 
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
@@ -30,6 +31,7 @@ const hosts = [
   'feed.test',
   'bank.test',
   'temporary.test',
+  'docs.google.com',
   'store.chromewebstore.google.com',
 ];
 let server: Server;
@@ -2600,6 +2602,86 @@ test.describe.serial('core loop', () => {
     expect(id).toBeTruthy();
     const read = await command('--browser', 'chromium', 'read', id!);
     expect(read.stdout).toContain('Hello PDF');
+  });
+
+  test('reads open Google PDF exports in their current format', async () => {
+    const urls = [
+      'https://docs.google.com/document/d/pdf-fixture/export?format=pdf',
+      'https://docs.google.com/spreadsheets/d/pdf-fixture/export?format=pdf&gid=42',
+      'https://docs.google.com/presentation/d/pdf-fixture/export/pdf',
+    ];
+    const signInUrl = 'https://docs.google.com/document/d/html-fixture/export?format=pdf';
+    const signIn = 'Sign-in interstitial for the PDF export';
+    const requests: string[] = [];
+    const text = 'Second page of the opened PDF export';
+    const pdf = pdfFixture([pdfTextPage('First page of the opened PDF export'), pdfTextPage(text)]);
+    await context.route('https://docs.google.com/**', async (route) => {
+      const target = route.request().url();
+      if (route.request().headers().accept?.includes('application/x-')) requests.push(target);
+      if (urls.includes(target)) {
+        await route.fulfill({
+          contentType: 'application/pdf',
+          headers: { 'content-disposition': 'inline' },
+          body: pdf,
+        });
+      } else if (target === signInUrl) {
+        await route.fulfill({ contentType: 'text/html', body: `<h1>${signIn}</h1>` });
+      } else {
+        await route.fulfill({ contentType: 'text/plain', body: 'Different Google export format.' });
+      }
+    });
+    const page = await context.newPage();
+    try {
+      for (const href of [...urls, signInUrl]) {
+        requests.length = 0;
+        await page.goto(href);
+        const id = await (
+          await worker()
+        ).evaluate(async (url) => {
+          const [tab] = await chrome.tabs.query({ url });
+          return tab?.id;
+        }, href);
+        expect(id).toBeDefined();
+        const before = await invariant();
+        const read = await helperRequest('read', { id, page: 2 });
+        if (href === signInUrl) {
+          expect.soft(read).toMatchObject({
+            ok: false,
+            error: { code: 'UNREADABLE', message: expect.stringContaining('returned a web page') },
+          });
+          expect(JSON.stringify(read)).not.toContain(signIn);
+        } else {
+          expect.soft(read).toMatchObject({
+            ok: true,
+            text: expect.stringContaining(text),
+            data: { url: href, pages: 2 },
+          });
+        }
+        if (href === urls[0]) {
+          const cliResult = await command(
+            '--browser',
+            'chromium',
+            'read',
+            String(id),
+            '--page',
+            '2',
+          );
+          expect(cliResult.stdout).toContain(text);
+          const [result] = await mcp({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'read_tab', arguments: { id, page: 2 } },
+          });
+          expect(result.result.content[0].text).toContain(text);
+        }
+        expect.soft(requests).toEqual([href]);
+        expectInvariantUnchanged(before, await invariant());
+      }
+    } finally {
+      await page.close();
+      await context.unroute('https://docs.google.com/**');
+    }
   });
 
   test('blocks a special-document redirect into a denied host', async () => {

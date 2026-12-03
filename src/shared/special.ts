@@ -58,7 +58,15 @@ export function googleExportUrl(rawUrl: string): GoogleExport | undefined {
 export function isPdfUrl(rawUrl: string, contentType?: string): boolean {
   if (contentType?.toLowerCase().split(';', 1)[0].trim() === 'application/pdf') return true;
   try {
-    return new URL(rawUrl).pathname.toLowerCase().endsWith('.pdf');
+    const url = new URL(rawUrl);
+    if (url.pathname.toLowerCase().endsWith('.pdf')) return true;
+    if (url.hostname !== 'docs.google.com' || !['http:', 'https:'].includes(url.protocol))
+      return false;
+    if (/^\/presentation\/(?:u\/\d+\/)?d\/[^/]+\/export\/pdf\/?$/.test(url.pathname)) return true;
+    return (
+      url.searchParams.get('format') === 'pdf' &&
+      /^\/(?:document|spreadsheets)\/(?:u\/\d+\/)?d\/[^/]+\/export\/?$/.test(url.pathname)
+    );
   } catch {
     return false;
   }
