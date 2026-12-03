@@ -166,29 +166,40 @@ function csvToMarkdown(csv: string): string {
   let row: string[] = [];
   let value = '';
   let quoted = false;
+  let wasQuoted = false;
+  const finishCell = () => {
+    row.push(wasQuoted ? value : value.trim());
+    value = '';
+    wasQuoted = false;
+  };
   for (let i = 0; i < csv.length; i++) {
     const char = csv[i];
     if (char === '"' && quoted && csv[i + 1] === '"') {
       value += '"';
       i++;
-    } else if (char === '"') quoted = !quoted;
-    else if (char === ',' && !quoted) {
-      row.push(value.trim());
-      value = '';
-    } else if ((char === '\n' || char === '\r') && !quoted) {
-      row.push(value.trim());
-      value = '';
+    } else if (char === '"') {
+      quoted = !quoted;
+      wasQuoted = true;
+    } else if (char === ',' && !quoted) finishCell();
+    else if ((char === '\n' || char === '\r') && !quoted) {
+      finishCell();
       if (row.some((cell) => cell)) rows.push(row);
       row = [];
       if (char === '\r' && csv[i + 1] === '\n') i++;
     } else value += char;
   }
-  row.push(value.trim());
+  finishCell();
   if (row.some((cell) => cell) || rows.length === 0) rows.push(row);
   if (!rows.length) return '';
   const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
   const cell = (value: string) =>
-    value.replace(/[\\`*_[\]~|<>&]/g, '\\$&').replace(/\r\n?|\n/g, '<br>');
+    value
+      .replace(/[\\`*_[\]~|<>&]/g, '\\$&')
+      // Markdown tables trim outer spaces and tabs before interpreting character references.
+      .replace(/^[ \t]+|(?<![ \t])[ \t]+$/g, (space) =>
+        space.replace(/[ \t]/g, (char) => `&#${char.charCodeAt(0)};`),
+      )
+      .replace(/\r\n?|\n/g, '<br>');
   const renderRow = (cells: string[]) => `| ${cells.map(cell).join(' | ')} |`;
   const [header, ...body] = rows;
   const paddedHeader = [...header, ...Array<string>(width - header.length).fill('')];

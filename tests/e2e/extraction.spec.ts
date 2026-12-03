@@ -277,6 +277,21 @@ test.describe('extraction correctness', () => {
         body: exporting ? exportedCode : '<html><body>Exported code document.</body></html>',
       });
     });
+    await context.route(
+      'https://docs.google.com/spreadsheets/d/spacing-review/**',
+      async (route) => {
+        const exporting = new URL(route.request().url()).pathname.endsWith('/export');
+        await route.fulfill({
+          contentType: exporting ? 'text/csv' : 'text/html',
+          body: exporting
+            ? 'Code,Notes,Owner,Status\r\n' +
+              '"\r\n    repeat task\r\n\r\n","  retain spaces  ",,\r\n' +
+              'Plain,,Keep column,\r\nWhitespace,"\t  ",,\r\nEmpty,"",,\r\n' +
+              'Last," a "'
+            : '<html><body>Sheet viewer fixture.</body></html>',
+        });
+      },
+    );
     await expect
       .poll(() => context.serviceWorkers().find((item) => item.url().includes('service-worker')))
       .toBeTruthy();
@@ -297,6 +312,12 @@ test.describe('extraction correctness', () => {
     ids.exported = await worker.evaluate(
       async (href) => (await chrome.tabs.query({ url: href }))[0].id!,
       exported.url(),
+    );
+    const sheet = await context.newPage();
+    await sheet.goto('https://docs.google.com/spreadsheets/d/spacing-review/edit?gid=37');
+    ids.sheet = await worker.evaluate(
+      async (href) => (await chrome.tabs.query({ url: href }))[0].id!,
+      sheet.url(),
     );
     await foreground.bringToFront();
     await foreground.evaluate(() => window.scrollTo(0, 125));
@@ -322,6 +343,21 @@ test.describe('extraction correctness', () => {
   });
 
   for (const seam of seams) {
+    test(`${seam} keeps literal whitespace at the edges of quoted sheet cells`, async () => {
+      const read = await call(seam, 'read', { id: ids.sheet });
+      expect(body(read.text).trimEnd()).toBe(
+        [
+          '| Code | Notes | Owner | Status |',
+          '| --- | --- | --- | --- |',
+          '| <br>    repeat task<br><br> | &#32;&#32;retain spaces&#32;&#32; |',
+          '| Plain |  | Keep column |',
+          '| Whitespace | &#9;&#32;&#32; |',
+          '| Empty |',
+          '| Last | &#32;a&#32; |',
+        ].join('\n'),
+      );
+    });
+
     test(`${seam} keeps block links out of plain reads and search`, async () => {
       const id = ids.linkedBlocks;
       const plain = await call(seam, 'read', { id });

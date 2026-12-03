@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { request } from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { encodeFrame, NativeFrameDecoder } from '../../src/shared/native.js';
@@ -43,6 +44,8 @@ test('rotating the shared read log keeps records available to the browser that s
   const helpers: { child: ChildProcess; closed: Promise<unknown> }[] = [];
   const requests: Promise<unknown>[] = [];
   const guards: { browser: string; urls: string[] }[] = [];
+  const deniedUrl = 'https://example.test/prior-chrome';
+  let chromeDeniesHistory = false;
   const release = (browser: string) => writeFile(path.join(home, `${browser}.release`), '');
   const exists = (file: string) =>
     access(path.join(home, file)).then(
@@ -85,6 +88,21 @@ test('rotating the shared read log keeps records available to the browser that s
         if (message.id === undefined) continue;
         if (message.method === 'guard' && message.params?.urls?.length)
           guards.push({ browser, urls: message.params.urls });
+        if (
+          browser === 'chrome' &&
+          chromeDeniesHistory &&
+          message.method === 'guard' &&
+          message.params?.urls?.includes(deniedUrl)
+        ) {
+          child.stdin.write(
+            encodeFrame({
+              id: message.id,
+              ok: false,
+              error: { code: 'DENIED', message: 'The denylist blocks this tab.' },
+            }),
+          );
+          continue;
+        }
         const result = replies[message.method ?? ''];
         child.stdin.write(encodeFrame({ id: message.id, ok: result !== undefined, result }));
       }
@@ -102,6 +120,42 @@ test('rotating the shared read log keeps records available to the browser that s
     requests.push(result);
     return result;
   };
+  const socketLog = (browser: string) =>
+    new Promise<unknown>((resolve, reject) => {
+      const req = request(
+        { socketPath: path.join(home, 'run', `${browser}.sock`), path: '/v1/log', method: 'POST' },
+        (response) => {
+          let output = '';
+          response.setEncoding('utf8');
+          response.on('data', (chunk) => (output += chunk));
+          response.once('error', reject);
+          response.once('end', () => {
+            try {
+              resolve(JSON.parse(output));
+            } catch (error) {
+              reject(error);
+            }
+          });
+        },
+      );
+      req.once('error', reject);
+      req.end(JSON.stringify({ limit: 2 }));
+    });
+  const mcpLog = async (browser: string) => {
+    const call = exec(process.execPath, [path.join(root, 'dist/cli.js'), 'mcp'], {
+      env,
+      timeout: 15_000,
+    });
+    call.child.stdin!.end(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'read_log', arguments: { browser, limit: 2 } },
+      })}\n`,
+    );
+    return JSON.parse((await call).stdout);
+  };
 
   try {
     await mkdir(path.join(home, 'logs'));
@@ -112,7 +166,7 @@ test('rotating the shared read log keeps records available to the browser that s
       command: 'selection',
       chars: 12,
     };
-    const line = `${JSON.stringify({ ...prior, browser: 'chrome', tabId: 99, url: 'https://example.test/prior-chrome' })}\n`;
+    const line = `${JSON.stringify({ ...prior, browser: 'chrome', tabId: 99, url: deniedUrl })}\n`;
     const otherLines = [
       { ...prior, browser: 'brave', tabId: 98, url: 'https://example.test/prior-brave' },
       { ...prior, tabId: 97, url: 'https://example.test/unattributed' },
@@ -142,23 +196,37 @@ test('rotating the shared read log keeps records available to the browser that s
         { browser: 'chrome', tabId: 99 },
       ],
     });
-    expect(await run('brave', 'log', '--limit', '2')).toMatchObject({
+    const braveLog = {
       ok: true,
       data: [
         { browser: 'brave', tabId: 11 },
         { browser: 'brave', tabId: 98 },
       ],
-    });
+    };
+    expect(await run('brave', 'log', '--limit', '2')).toMatchObject(braveLog);
     expect(guards).toEqual([
       {
         browser: 'chrome',
-        urls: ['https://example.test/chrome', 'https://example.test/prior-chrome'],
+        urls: ['https://example.test/chrome', deniedUrl],
       },
       {
         browser: 'brave',
         urls: ['https://example.test/brave', 'https://example.test/prior-brave'],
       },
     ]);
+
+    chromeDeniesHistory = true;
+    expect(await socketLog('chrome')).toMatchObject({ ok: false, error: { code: 'DENIED' } });
+    expect(await socketLog('brave')).toMatchObject(braveLog);
+    expect(await mcpLog('chrome')).toMatchObject({
+      result: { isError: true, content: [{ text: expect.stringContaining('DENIED') }] },
+    });
+    expect(await mcpLog('brave')).toMatchObject({
+      result: {
+        content: [{ text: expect.stringContaining('https://example.test/prior-brave') }],
+        structuredContent: { data: braveLog.data },
+      },
+    });
   } finally {
     await Promise.allSettled([release('chrome'), release('brave')]);
     for (const { child } of helpers) if (child.exitCode === null) child.kill('SIGKILL');
