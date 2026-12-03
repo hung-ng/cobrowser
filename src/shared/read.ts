@@ -70,6 +70,10 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     // GFM keeps tables without header rows as HTML.
     keepReplacement: preserveTable,
   });
+  const escapeText = turndown.escape.bind(turndown);
+  // Literal tags in text would otherwise be read as HTML table markup.
+  turndown.escape = (value) =>
+    escapeText(value).replace(/<(?=\/?(?:table|a)(?:[\s/>]|$))/gi, '\\<');
   function preserveTable(_content: string, node: HTMLElement): string {
     if (node.nodeName === 'A')
       for (const child of Array.from(node.childNodes))

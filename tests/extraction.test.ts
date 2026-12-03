@@ -108,6 +108,18 @@ describe('rendered search text', () => {
     expect(findInSheetTable(read, '---')).toEqual([]);
   });
 
+  it('matches Sheets text after URL redaction', () => {
+    const page = convertSpecialSnapshot({
+      url: 'https://docs.google.com/spreadsheets/d/demo/edit',
+      title: 'Spreadsheet notes',
+      html: '',
+      special: { kind: 'google-sheet', text: 'Host\n//first@/second@example.test' },
+    });
+    expect(findInSheetTable(page.markdown, '///example.test')).toEqual([
+      { line: '| ///example.test |', section: '0' },
+    ]);
+  });
+
   it('searches nested HTML cells once and keeps their source section', () => {
     const markdown = [
       '# Summary',

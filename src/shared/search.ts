@@ -256,7 +256,8 @@ function* sheetSearchLines(markdown: string, needle: string): Generator<SearchLi
     if (row++ === 1) continue;
     // Literal pipes are escaped, and ordinary rows can be checked before decoding cells.
     if (needsPipe && !line.includes('\\|')) continue;
-    if (!/[\\<&]/.test(line) && !line.toLowerCase().includes(needle)) continue;
+    // Escapes, display markers and URL redaction can change the match.
+    if (!/[\\<&@]/.test(line) && !line.toLowerCase().includes(needle)) continue;
     const cells = line.slice(2, -2).split(' | ');
     let renderedLine = '| ';
     let cellRanges: TextRange[] = [];

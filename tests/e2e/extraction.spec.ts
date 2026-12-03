@@ -80,6 +80,12 @@ const fixtures: Record<string, string> = {
     '<span style="display: none"><b style="visibility: visible">unrendered phrase</b></span></td>' +
     '</tr>\n</table>' +
     '<h2>After the table</h2><pre><code>&lt;table&gt;literal code&lt;/table&gt;</code></pre>',
+  literalTableMarkup:
+    '<h1>Table syntax</h1><p>&lt;table&gt;Example from the manual&lt;/table&gt;</p>' +
+    '<p>&lt;a href="/literal"&gt;&lt;table&gt;Wrapped syntax&lt;/table&gt;&lt;/a&gt;</p>' +
+    '<p><code>&lt;table&gt;Inline example&lt;/table&gt;</code></p>' +
+    '<pre><code>&lt;table&gt;Fenced example&lt;/table&gt;</code></pre>' +
+    '<h2>Sample values</h2><table><tr><td><a href="/actual-source">Actual table cell</a></td></tr></table>',
   linkedTable:
     '<h1>Linked table</h1><blockquote><a href="https://example.test/wrapped-source">\n' +
     '<table><tr><td>Wrapped source</td><td><img alt="Diagram" src="/wrapped.png"></td></tr></table>\n' +
@@ -663,6 +669,32 @@ test.describe('extraction correctness', () => {
       expect(linked.text).toContain('<a href="https://example.test/revenue-source">$40</a>');
       const found = await call(seam, 'find', { id, query: '$55' });
       expect(found.data.matches).toEqual([{ line: '$55', section: '1' }]);
+    });
+
+    test(`${seam} keeps literal table markup searchable alongside real tables`, async () => {
+      const id = ids.literalTableMarkup;
+      const plain = await call(seam, 'read', { id });
+      expect(plain.text).toContain(String.raw`\<table>Example from the manual\</table>`);
+      expect(plain.text).toContain(
+        String.raw`\<a href="/literal">\<table>Wrapped syntax\</table>\</a>`,
+      );
+      expect(plain.text).toContain('`<table>Inline example</table>`');
+      expect(plain.text).toContain('```\n<table>Fenced example</table>\n```');
+      expect(plain.text).toContain('<td><a>Actual table cell</a></td>');
+      const linked = await call(seam, 'read', { id, full: true, links: true });
+      expect(linked.text).toContain(String.raw`\<table>Example from the manual\</table>`);
+      expect(linked.text).toContain('<td><a href="/actual-source">Actual table cell</a></td>');
+
+      for (const [query, line, section] of [
+        ['Example from the manual', '<table>Example from the manual</table>', '1'],
+        ['Wrapped syntax', '<a href="/literal"><table>Wrapped syntax</table></a>', '1'],
+        ['Inline example', '<table>Inline example</table>', '1'],
+        ['Fenced example', '<table>Fenced example</table>', '1'],
+        ['Actual table cell', 'Actual table cell', '1.1'],
+      ]) {
+        const result = await call(seam, 'find', { id, query });
+        expect(result.data.matches).toEqual([{ line, section }]);
+      }
     });
 
     test(`${seam} searches rendered cells in a retained HTML table`, async () => {
