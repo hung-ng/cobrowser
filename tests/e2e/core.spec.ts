@@ -1628,6 +1628,80 @@ test.describe.serial('core loop', () => {
     await other.close();
   });
 
+  test('reports a closed tab when read, query, or selection cannot inject', async () => {
+    type InjectionGate = {
+      tabId?: number;
+      blocked: boolean;
+      release?: () => void;
+      restore: () => void;
+    };
+    type FixtureScope = typeof globalThis & { injectionGate: InjectionGate };
+    const serviceWorker = await worker();
+    await serviceWorker.evaluate(() => {
+      const scope = globalThis as FixtureScope;
+      const execute = chrome.scripting.executeScript;
+      const gate: InjectionGate = {
+        blocked: false,
+        restore: () => {
+          chrome.scripting.executeScript = execute;
+          Reflect.deleteProperty(scope, 'injectionGate');
+        },
+      };
+      scope.injectionGate = gate;
+      chrome.scripting.executeScript = (async (options) => {
+        if (options.target.tabId === gate.tabId) {
+          gate.blocked = true;
+          await new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+        }
+        return execute(options);
+      }) as typeof chrome.scripting.executeScript;
+    });
+    const unblock = () =>
+      serviceWorker.evaluate(() => {
+        const gate = (globalThis as FixtureScope).injectionGate;
+        gate.tabId = undefined;
+        gate.release?.();
+      });
+    try {
+      for (const name of ['read', 'query', 'selection']) {
+        const page = await context.newPage();
+        let pending: ReturnType<typeof helperRequest> | undefined;
+        try {
+          await page.goto(url('article.test', `/article?close-before-${name}`));
+          const id = await serviceWorker.evaluate(async (href) => {
+            const gate = (globalThis as FixtureScope).injectionGate;
+            gate.blocked = false;
+            gate.tabId = (await chrome.tabs.query({ url: href }))[0].id!;
+            return gate.tabId;
+          }, page.url());
+          pending = helperRequest(name, name === 'query' ? { id, selector: 'h1' } : { id });
+          void pending.catch(() => undefined);
+          await expect
+            .poll(() =>
+              serviceWorker.evaluate(() => (globalThis as FixtureScope).injectionGate.blocked),
+            )
+            .toBe(true);
+          await page.close();
+          const before = await invariant();
+          await unblock();
+          expect.soft(await pending).toMatchObject({
+            ok: false,
+            error: { code: 'TAB_NOT_FOUND' },
+          });
+          expectInvariantUnchanged(before, await invariant());
+        } finally {
+          await unblock();
+          await pending?.catch(() => undefined);
+          if (!page.isClosed()) await page.close();
+        }
+      }
+    } finally {
+      await serviceWorker.evaluate(() => (globalThis as FixtureScope).injectionGate.restore());
+    }
+  });
+
   test('waits for a stalled loading query before timing out', async () => {
     const stalled = await context.newPage();
     const stalledUrl = url('article.test', '/stall');

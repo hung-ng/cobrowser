@@ -43,6 +43,8 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
   const { document } = parseHTML(snapshot.html);
   for (const selector of ['script', 'style', 'noscript', 'svg', 'iframe'])
     document.querySelectorAll(selector).forEach((node) => node.remove());
+  for (const lineBreak of document.querySelectorAll(':is(h1, h2, h3, h4, h5, h6) br'))
+    lineBreak.replaceWith(' ');
   let content = document.body?.innerHTML ?? snapshot.html;
   if (!full) {
     try {

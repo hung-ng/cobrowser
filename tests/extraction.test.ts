@@ -256,6 +256,28 @@ describe('rendered search text', () => {
 });
 
 describe('selected section content', () => {
+  it('keeps multiline HTML headings together without changing paragraph breaks', () => {
+    const page = converted(
+      '<h1>Guide</h1><h2>Set up <em>remote</em><br> <span><br></span> browsers</h2>' +
+        '<p>Choose a profile.<br>Then continue.</p><h2>Later</h2><p>Finish here.</p>',
+    );
+    const sections = flattenSections(page.sections);
+    expect(sections.map(({ number, title }) => ({ number, title }))).toEqual([
+      { number: '1', title: 'Guide' },
+      { number: '1.1', title: 'Set up _remote_ browsers' },
+      { number: '1.2', title: 'Later' },
+    ]);
+    expect(sections[1].text).toBe(
+      '## Set up _remote_ browsers\n\nChoose a profile.  \nThen continue.',
+    );
+    expect(findInMarkdown(page.markdown, 'Set up remote browsers')).toEqual([
+      { line: 'Set up remote browsers', section: '1.1' },
+    ]);
+    expect(findInMarkdown(page.markdown, 'Then continue.')).toEqual([
+      { line: 'Then continue.', section: '1.1' },
+    ]);
+  });
+
   it('keeps indented paragraph continuations as prose', () => {
     const markdown =
       '# Root\nParagraph.\n    # still prose\n    [label](https://example.test)\n\n   ## Child\nAnswer.';

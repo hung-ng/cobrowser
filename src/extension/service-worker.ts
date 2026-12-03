@@ -1242,6 +1242,7 @@ async function snapshot(tabId: number) {
     return { ...result, reloaded, tabId, documentEpoch: expectedDocument };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await getTab(tabId);
     throw Object.assign(
       new Error(
         'The page could not be injected. Turn on file URL access if this is a file, then try again.',
@@ -1313,6 +1314,7 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
     };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await getTab(tabId);
     throw Object.assign(new Error('The CSS selector could not be run on this page.'), {
       code: 'BAD_REQUEST',
     });
@@ -1444,6 +1446,7 @@ async function selection(tabId?: number) {
     };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await getTab(id);
     throw Object.assign(new Error('The page selection could not be read.'), { code: 'UNREADABLE' });
   }
 }
