@@ -24,6 +24,30 @@ describe('extracted code whitespace', () => {
 });
 
 describe('rendered search text', () => {
+  it('keeps headed table cells together when they contain pipes or line breaks', () => {
+    const table = (option: string, details: string) =>
+      '<table><thead><tr><th>Option</th><th>Details</th></tr></thead>' +
+      `<tbody><tr><td>${option}</td><td>${details}</td></tr></tbody></table>`;
+    const page = converted(
+      '<h1>API</h1>' +
+        table('Stream', '<a href="/types"><code>String | Buffer</code></a>') +
+        table('Status', '<p>First line<br>Second line</p><p>Another paragraph</p>') +
+        table('Retries', 'Three attempts'),
+    );
+    const read = plainLinks(page.markdown);
+    expect(read.match(/<table>/g) ?? []).toHaveLength(2);
+    expect(read).toContain('<td>Stream</td><td><a><code>String | Buffer</code></a></td>');
+    expect(page.markdown).toContain('<a href="/types">');
+    expect(read).toContain(
+      '<td>Status</td><td><p>First line<br>Second line</p><p>Another paragraph</p>',
+    );
+    expect(read).toContain('| Option | Details |\n| --- | --- |\n| Retries | Three attempts |');
+    expect(findInMarkdown(read, 'String | Buffer')).toEqual([
+      { line: 'String | Buffer', section: '1' },
+    ]);
+    expect(findInMarkdown(read, 'Second line')).toEqual([{ line: 'Second line', section: '1' }]);
+  });
+
   it('keeps Sheets cell text literal in reads and search', () => {
     const cells = ['[adapter](legacy/package)', '`code` and *literal* _text_ ~~old~~', 'a\\|b'];
     const markup = '<em>Keep &lt;this&gt;</em>';

@@ -927,6 +927,25 @@ describe('search and special documents', () => {
     expect(result.pages.length).toBeGreaterThan(1);
     expect(result.pages.at(-1)).toContain('| Final | Note |');
   });
+
+  it('keeps sparse Sheets rows compact and preserves populated column positions', () => {
+    const width = 256;
+    const narrow = 'Narrow,,\n'.repeat(512);
+    const wide = `${','.repeat(width - 1)}Far right`;
+    const result = convertSpecialSnapshot({
+      url: 'https://docs.google.com/spreadsheets/d/fixture/edit',
+      title: 'Sparse sheet',
+      html: '',
+      special: { kind: 'google-sheet', text: `Name\n${narrow}${wide}\nLeft,,Center,,` },
+    });
+    expect(result.pages).toHaveLength(1);
+    const lines = result.markdown.split('\n');
+    expect(lines[0].split('|')).toHaveLength(width + 2);
+    expect(lines[1].split('|')).toHaveLength(width + 2);
+    expect(lines.slice(2, -2)).toEqual(Array(512).fill('| Narrow |'));
+    expect(lines.at(-2)?.split('|')[width]).toBe(' Far right ');
+    expect(lines.at(-1)).toBe('| Left |  | Center |');
+  });
 });
 
 describe('setup files', () => {

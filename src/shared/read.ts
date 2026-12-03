@@ -73,6 +73,16 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     return alt ? `[image: ${formatAlt(alt)}]` : '';
   }
   turndown.use(gfm);
+  turndown.addRule('retainedTable', {
+    filter: (node) =>
+      node.nodeName === 'TABLE' &&
+      (Boolean(node.querySelector(`br, ${LINK_BLOCKS}, img[alt*="|"]`)) ||
+        Boolean(node.textContent?.includes('|')) ||
+        Array.from(node.querySelectorAll('a[href]')).some((link) =>
+          /[|\r\n]/.test(`${link.getAttribute('href')}${link.getAttribute('title') ?? ''}`),
+        )),
+    replacement: preserveTable,
+  });
   turndown.addRule('linkedBlocks', {
     filter: (node) =>
       node.nodeName === 'A' && !!node.getAttribute('href') && !!node.querySelector(LINK_BLOCKS),
@@ -151,16 +161,18 @@ function csvToMarkdown(csv: string): string {
   if (row.some((cell) => cell) || rows.length === 0) rows.push(row);
   if (!rows.length) return '';
   const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
-  const normalized = rows.map((row) => [...row, ...Array(width - row.length).fill('')]);
   const cell = (value: string) =>
     value.replace(/[\\`*_[\]~|<>&]/g, '\\$&').replace(/\r\n?|\n/g, '<br>');
-  const header = `| ${normalized[0].map(cell).join(' | ')} |`;
-  const divider = `| ${normalized[0].map(() => '---').join(' | ')} |`;
-  return [
-    header,
-    divider,
-    ...normalized.slice(1).map((row) => `| ${row.map(cell).join(' | ')} |`),
-  ].join('\n');
+  const renderRow = (cells: string[]) => `| ${cells.map(cell).join(' | ')} |`;
+  const [header, ...body] = rows;
+  const paddedHeader = [...header, ...Array<string>(width - header.length).fill('')];
+  const divider = `|${' --- |'.repeat(width)}`;
+  const data = body.map((cells) => {
+    // GFM fills missing trailing cells to match the header.
+    while (cells.at(-1) === '') cells.pop();
+    return renderRow(cells);
+  });
+  return [renderRow(paddedHeader), divider, ...data].join('\n');
 }
 
 export function convertSpecialSnapshot(snapshot: PageSnapshot): ConvertedPage {
