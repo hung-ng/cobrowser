@@ -707,13 +707,27 @@ function formatRead(
 
   if (sectionNumber !== undefined) {
     const section = sections.find((item) => item.number === sectionNumber);
-    if (!section)
-      throw Object.assign(
-        new Error(
-          `Section ${sectionNumber} was not found. Run cobrowser read ${tab.id} to see the outline.`,
-        ),
-        { code: 'BAD_REQUEST' },
+    if (!section) {
+      const recovery = readCommand(
+        [tab.id],
+        {
+          full: params.full,
+          links: params.links,
+          maxChars: params.maxChars === undefined ? undefined : maxCharsFor(params.maxChars),
+        },
+        browser,
       );
+      const message = `Section ${sectionNumber} was not found. Run ${recovery} to see the outline.`;
+      const errorSize = JSON.stringify({
+        ok: false,
+        error: { code: 'BAD_REQUEST', message },
+      }).length;
+      // Leave room for the client's response envelope so the command stays whole.
+      throw error(
+        'BAD_REQUEST',
+        errorSize <= responseCap(params) ? message : 'Section not found. Read without a section.',
+      );
+    }
     return pagedText(
       readBody(section.text, params, page.plainText),
       budget,

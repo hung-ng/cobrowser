@@ -2630,56 +2630,69 @@ test.describe.serial('core loop', () => {
         await route.fulfill({ contentType: 'text/plain', body: 'Different Google export format.' });
       }
     });
-    const page = await context.newPage();
     try {
       for (const href of [...urls, signInUrl]) {
         requests.length = 0;
-        await page.goto(href);
-        const id = await (
-          await worker()
-        ).evaluate(async (url) => {
-          const [tab] = await chrome.tabs.query({ url });
-          return tab?.id;
-        }, href);
-        expect(id).toBeDefined();
-        const before = await invariant();
-        const read = await helperRequest('read', { id, page: 2 });
-        if (href === signInUrl) {
-          expect.soft(read).toMatchObject({
-            ok: false,
-            error: { code: 'UNREADABLE', message: expect.stringContaining('returned a web page') },
-          });
-          expect(JSON.stringify(read)).not.toContain(signIn);
-        } else {
-          expect.soft(read).toMatchObject({
-            ok: true,
-            text: expect.stringContaining(text),
-            data: { url: href, pages: 2 },
-          });
+        const page = await context.newPage();
+        try {
+          await page.goto(href);
+          const serviceWorker = await worker();
+          let id: number | undefined;
+          await expect
+            .poll(
+              async () => {
+                id = await serviceWorker.evaluate(async (url) => {
+                  const [tab] = await chrome.tabs.query({ url, status: 'complete' });
+                  return tab?.url === url && !tab.pendingUrl ? tab.id : undefined;
+                }, href);
+                return id;
+              },
+              { message: `Wait for the loaded tab at ${href}` },
+            )
+            .toBeDefined();
+          const before = await invariant();
+          const read = await helperRequest('read', { id, page: 2 });
+          if (href === signInUrl) {
+            expect.soft(read, JSON.stringify(read)).toMatchObject({
+              ok: false,
+              error: {
+                code: 'UNREADABLE',
+                message: expect.stringContaining('returned a web page'),
+              },
+            });
+            expect(JSON.stringify(read)).not.toContain(signIn);
+          } else {
+            expect.soft(read, JSON.stringify(read)).toMatchObject({
+              ok: true,
+              text: expect.stringContaining(text),
+              data: { url: href, pages: 2 },
+            });
+          }
+          if (href === urls[0]) {
+            const cliResult = await command(
+              '--browser',
+              'chromium',
+              'read',
+              String(id),
+              '--page',
+              '2',
+            );
+            expect(cliResult.stdout).toContain(text);
+            const [result] = await mcp({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name: 'read_tab', arguments: { id, page: 2 } },
+            });
+            expect(result.result.content[0].text).toContain(text);
+          }
+          expect.soft(requests).toEqual([href]);
+          expectInvariantUnchanged(before, await invariant());
+        } finally {
+          await page.close();
         }
-        if (href === urls[0]) {
-          const cliResult = await command(
-            '--browser',
-            'chromium',
-            'read',
-            String(id),
-            '--page',
-            '2',
-          );
-          expect(cliResult.stdout).toContain(text);
-          const [result] = await mcp({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'tools/call',
-            params: { name: 'read_tab', arguments: { id, page: 2 } },
-          });
-          expect(result.result.content[0].text).toContain(text);
-        }
-        expect.soft(requests).toEqual([href]);
-        expectInvariantUnchanged(before, await invariant());
       }
     } finally {
-      await page.close();
       await context.unroute('https://docs.google.com/**');
     }
   });

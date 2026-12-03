@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import path from 'node:path';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
@@ -842,6 +842,101 @@ test.describe('public continuations', () => {
     expect(pending).toHaveLength(0);
     expect(hasCompleteOutline).toBe(true);
     expect(hasSecondTab).toBe(true);
+  });
+
+  test('pins missing-section recovery and only shows a complete command', async () => {
+    let alternateRequests = 0;
+    const alternate = createServer((_request, reply) => {
+      alternateRequests++;
+      reply.end(JSON.stringify({ ok: true, text: 'Alternate browser' }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      alternate.once('error', reject);
+      alternate.listen(path.join(home, 'run/alternate.sock'), resolve);
+    });
+    const args = { id: 53, section: '99', page: 2, pageSize: 120, full: true, links: true };
+    const socketError = async (maxChars: number) => {
+      const response = await rawRequest('read', { ...args, maxChars });
+      expect(response.status).toBe(400);
+      expect(response.body.length).toBeLessThanOrEqual(maxChars);
+      expect(response.payload.error.code).toBe('BAD_REQUEST');
+      return response.payload.error.message as string;
+    };
+    const cliError = async (maxChars: number) => {
+      const result = await cli(
+        'read',
+        '53',
+        '--section',
+        '99',
+        '--page',
+        '2',
+        '--page-size',
+        '120',
+        '--full',
+        '--links',
+        '--max-chars',
+        String(maxChars),
+        '--json',
+      ).catch((error) => error);
+      expect(result.code).toBe(1);
+      expect(result.stdout.length).toBeLessThanOrEqual(maxChars);
+      const reply = JSON.parse(result.stdout);
+      expect(reply.error.code).toBe('BAD_REQUEST');
+      return reply.error.message as string;
+    };
+    const mcpError = async (maxChars: number) => {
+      const rpc = exec(process.execPath, [path.join(root, 'dist/cli.js'), 'mcp'], {
+        env: environment(),
+        timeout: 5_000,
+      });
+      rpc.child.stdin!.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'read_tab', arguments: { ...args, browser: 'probe', maxChars } },
+        }) + '\n',
+      );
+      const { stdout } = await rpc;
+      const reply = JSON.parse(stdout);
+      expect(reply.id).toBe(1);
+      expect(JSON.stringify(reply).length).toBeLessThanOrEqual(maxChars);
+      expect(reply.result?.isError || reply.error?.code === -32000).toBe(true);
+      return (reply.result?.content[0].text ?? reply.error.message) as string;
+    };
+
+    try {
+      const [socket, command, mcp] = await Promise.all([
+        socketError(2_000),
+        cliError(2_000),
+        mcpError(2_000),
+      ]);
+      const recovery = 'cobrowser --browser probe read 53 --full --links --max-chars 2000';
+      for (const message of [socket, command, mcp])
+        expect.soft(message).toContain(`Run ${recovery} to see the outline.`);
+      const generated = /Run (cobrowser .+?) to see the outline\./.exec(socket)?.[1];
+      expect(generated).toBeDefined();
+      const execResult = await exec(
+        process.execPath,
+        [path.join(root, 'dist/cli.js'), ...generated!.split(' ').slice(1)],
+        { env: { ...environment(), FORCE_COLOR: undefined, NO_COLOR: undefined } },
+      ).catch((error) => error);
+      expect.soft(execResult.stderr).toBe('');
+      expect.soft(execResult.stdout).toContain('22. Chapter 22');
+      expect(alternateRequests).toBe(0);
+
+      for (const message of await Promise.all([socketError(100), cliError(100), mcpError(100)]))
+        expect(message).not.toMatch(/\bRun\b|cobrowser|--browser/);
+
+      const socketBudget = JSON.stringify({
+        ok: false,
+        error: { code: 'BAD_REQUEST', message: socket },
+      }).length;
+      expect(await socketError(socketBudget)).toContain('--browser probe');
+      expect(await mcpError(socketBudget)).not.toMatch(/\bRun\b|cobrowser|--browser/);
+    } finally {
+      await new Promise<void>((resolve) => alternate.close(() => resolve()));
+    }
   });
 
   test('keeps an outline with one page whole across continuation cap changes', async () => {

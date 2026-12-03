@@ -257,6 +257,55 @@ test('preserves PDF text containing operator and object terminators', async ({ p
   expect(second.text).not.toContain('BETA report');
 });
 
+test('reads and finds PDF page punctuation as literal text', async ({ pdf }) => {
+  const link = 'Example syntax: [API notes](docs/api.md).';
+  const styles = 'Style markers *TODO* and _draft_ are literal.';
+  const code = 'Use `node --check` in C:\\work.';
+  const indented = '[Indented](sandbox/path) *literal*';
+  const id = pdf.add(
+    [
+      pdfTextPage(
+        `${link}\n${styles}\n${code}\n\n    ${indented}\n\n` +
+          'Read https://reader:synthetic-secret@example.test/private',
+      ),
+      pdfTextPage('Physical second page.'),
+    ],
+    [
+      { title: 'Guide', page: 0 },
+      { title: 'Next chapter', page: 1 },
+    ],
+  );
+
+  const escaped = [
+    String.raw`Example syntax: \[API notes\](docs/api.md).`,
+    String.raw`Style markers \*TODO\* and \_draft\_ are literal.`,
+    'Use \\`node --check\\` in C:\\\\work.',
+  ].join('\n');
+  const page = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(page.data.pages).toBe(2);
+  expect(page.text).toContain(`# Guide\n\n${escaped}\n\n    ${indented}`);
+  const section = await pdf.request('read', { id, section: '1', links: true });
+  expect(section.text).toContain(escaped);
+  expect(section.text).toContain('https://example.test/private');
+  expect(section.text).not.toContain('synthetic-secret');
+  expect(section.text).not.toContain('Physical second page.');
+  const second = await pdf.request('read', { id, page: 2 });
+  expect(second.text).toContain('# Next chapter\n\nPhysical second page.');
+
+  for (const [query, line] of [
+    ['[API notes](docs/api.md)', link],
+    ['*TODO*', styles],
+    ['`node --check`', code],
+    [indented, indented],
+  ]) {
+    const found = await pdf.request('find', { id, query });
+    expect(found.data.matches).toEqual([{ section: '1', line }]);
+  }
+  const mcp = await pdf.mcp('find_in_tab', { id, query: '[API notes](docs/api.md)' });
+  expect(mcp.result.isError).not.toBe(true);
+  expect(mcp.result.content[0].text).toContain(`[1] ${link}`);
+});
+
 test('preserves literal PDF marker lines with direct and indirect stream lengths', async ({
   pdf,
 }) => {

@@ -1,4 +1,5 @@
 import { inflateRawSync, inflateSync } from 'node:zlib';
+import { markdownLines } from './markdown.js';
 import { redactEmbeddedUrls } from './url.js';
 import { stripUnsafeControls } from './text.js';
 
@@ -895,12 +896,21 @@ function pdfPageText(
   return pdfTextOperators(documents.join('\n'), limits);
 }
 
-function pdfText(text: string): string {
-  return redactEmbeddedUrls(stripUnsafeControls(text))
+function pdfText(text: string, kind: 'body' | 'title'): string {
+  const normalized = redactEmbeddedUrls(stripUnsafeControls(text))
     .replace(/\r\n?/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
-    .trim()
-    .replace(/^( {0,3})(?=#{1,6}\s|`{3,}|~{3,})/gm, '$1\\');
+    .trim();
+  if (kind === 'title') return normalized.replace(/^( {0,3})(?=#{1,6}\s|`{3,}|~{3,})/gm, '$1\\');
+  const escaped = normalized
+    .replace(/[\\`*_[\]~|<>&]/g, '\\$&')
+    .replace(/^( {0,3})(?=#{1,6}(?:[ \t]|$)|[-+](?:[ \t]|$)|(?:-+|=+)[ \t]*$)/gm, '$1\\')
+    .replace(/^( {0,3}\d{1,9})(?=[.)](?:[ \t]|$))/gm, '$1\\');
+  if (!/^(?: {4}| {0,3}\t)/m.test(escaped)) return escaped;
+  // Markdown uses the text in indented code blocks verbatim.
+  return Array.from(markdownLines(escaped), ({ raw, kind }) =>
+    kind === 'code' ? raw.replace(/\\(.)/g, '$1') : raw,
+  ).join('');
 }
 
 function pdfOutlinePosition(entry: PdfOutlineEntry, chunks: PdfTextChunk[]): number | undefined {
@@ -944,6 +954,7 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
         pdfTextOperators(documents.join('\n'), limits)
           .map((chunk) => chunk.text)
           .join('\n'),
+        'body',
       ),
       pages: [],
       note: [...limits.notes].join('\n') || undefined,
@@ -968,7 +979,7 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
     }
     const page = headings.get(entry.pageIndex) || new Map<number, string[]>();
     const values = page.get(position) || [];
-    values.push(`${'#'.repeat(Math.min(3, entry.level + 1))} ${pdfText(entry.title)}`);
+    values.push(`${'#'.repeat(Math.min(3, entry.level + 1))} ${pdfText(entry.title, 'title')}`);
     page.set(position, values);
     headings.set(entry.pageIndex, page);
   }
@@ -980,12 +991,13 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
   let textlessPages = 0;
   const pages = pageChunks.map((chunks, index) => {
     const pageHeadings = headings.get(index);
+    const body = chunks.map((chunk) => pdfText(chunk.text, 'body'));
     const parts: string[] = usePageSections ? [`# Page ${index + 1}`] : [];
-    for (let position = 0; position <= chunks.length; position++) {
+    for (let position = 0; position <= body.length; position++) {
       parts.push(...(pageHeadings?.get(position) || []));
-      if (position < chunks.length) parts.push(pdfText(chunks[position].text));
+      if (position < body.length) parts.push(body[position]);
     }
-    if (!chunks.some((chunk) => pdfText(chunk.text))) {
+    if (!body.some(Boolean)) {
       textlessPages++;
       parts.push(
         'PDF text could not be extracted from this page. Use a screenshot of the visible tab.',
