@@ -865,8 +865,8 @@ async function installSkill(messages: string[]) {
   const bundledSource = path.join(sourceDist(), 'skills', 'cobrowser');
   const source = fs.existsSync(packagedSource) ? packagedSource : bundledSource;
   if (!fs.existsSync(source)) return;
-  const canonicalRoot = path.join(userHome(), '.agents', 'skills');
-  const canonical = path.join(canonicalRoot, 'cobrowser');
+  const { canonical, claude, codex } = skillDirectories();
+  const canonicalRoot = path.dirname(canonical);
   try {
     await fsp.mkdir(canonicalRoot, { recursive: true });
     let existing: fs.Stats | undefined;
@@ -875,16 +875,7 @@ async function installSkill(messages: string[]) {
     } catch {
       existing = undefined;
     }
-    let managed = false;
-    if (existing?.isDirectory() && !existing.isSymbolicLink()) {
-      try {
-        managed =
-          (await fsp.readFile(path.join(canonical, SKILL_MARKER), 'utf8')) === SKILL_MARKER_CONTENT;
-      } catch {
-        managed = false;
-      }
-    }
-    if (existing && !managed) {
+    if (existing && !(await isManagedSkill(canonical, existing))) {
       messages.push(`left the existing skill at ${canonical}`);
     } else {
       const staging = path.join(canonicalRoot, `.cobrowser-staging-${VERSION}-${process.pid}`);
@@ -908,11 +899,8 @@ async function installSkill(messages: string[]) {
   } catch {
     return;
   }
-  for (const agentRoot of [
-    path.join(userHome(), '.claude', 'skills'),
-    path.join(userHome(), '.codex', 'skills'),
-  ]) {
-    const target = path.join(agentRoot, 'cobrowser');
+  for (const target of [claude, codex]) {
+    const agentRoot = path.dirname(target);
     try {
       await fsp.mkdir(agentRoot, { recursive: true });
       let existing: fs.Stats | undefined;
@@ -922,7 +910,10 @@ async function installSkill(messages: string[]) {
         existing = undefined;
       }
       if (existing) {
-        if (existing.isSymbolicLink() && (await fsp.realpath(target)) === canonical)
+        if (
+          existing.isSymbolicLink() &&
+          (await fsp.realpath(target).catch(() => undefined)) === canonical
+        )
           messages.push(`cobrowser skill already linked in ${agentRoot}`);
         else messages.push(`left the existing skill at ${target}`);
         continue;
@@ -933,6 +924,41 @@ async function installSkill(messages: string[]) {
       /* A missing agent home should not prevent browser setup. */
     }
   }
+}
+
+function skillDirectories() {
+  const home = userHome();
+  return {
+    canonical: path.join(home, '.agents/skills/cobrowser'),
+    claude: path.join(home, '.claude/skills/cobrowser'),
+    codex: path.join(home, '.codex/skills/cobrowser'),
+  };
+}
+
+async function isManagedSkill(directory: string, existing: fs.Stats): Promise<boolean> {
+  return (
+    existing.isDirectory() &&
+    (await fsp.readFile(path.join(directory, SKILL_MARKER), 'utf8').catch(() => undefined)) ===
+      SKILL_MARKER_CONTENT
+  );
+}
+
+async function skillRepair(
+  directory: string,
+  kind: 'canonical' | 'claude',
+  setupCommand: string,
+): Promise<string> {
+  const action = kind === 'canonical' ? 'install the agent skill' : 'link the Claude agent skill';
+  const repair = `run ${setupCommand} to ${action}`;
+  try {
+    const existing = await fsp.lstat(directory);
+    if (kind !== 'canonical' || !(await isManagedSkill(directory, existing)))
+      return `fix move the existing skill at ${directory} aside, then ${repair}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      return `fix check access to the skill at ${directory}`;
+  }
+  return `fix ${repair}`;
 }
 
 async function registerMcp(command: AgentCommand, runtime: string, messages: string[]) {
@@ -1092,11 +1118,16 @@ export async function doctor(): Promise<DoctorResult> {
     lines.push(`fix run ${setupCommand} to restore the extension files`);
     ok = false;
   }
-  const skill = path.join(userHome(), '.agents', 'skills', 'cobrowser', 'SKILL.md');
-  if (isCobrowserSkill(skill)) lines.push('ok cobrowser agent skill is installed');
-  else {
-    lines.push(`fix run ${setupCommand} to install the agent skill`);
+  const { canonical, claude } = skillDirectories();
+  if (!isCobrowserSkill(path.join(canonical, 'SKILL.md'))) {
+    lines.push(await skillRepair(canonical, 'canonical', setupCommand));
     ok = false;
+  } else {
+    lines.push('ok cobrowser agent skill is installed');
+    if (!isCobrowserSkill(path.join(claude, 'SKILL.md'))) {
+      lines.push(await skillRepair(claude, 'claude', setupCommand));
+      ok = false;
+    }
   }
   if (!(await inspectAgentRegistration('claude', runtime, setupCommand, lines))) ok = false;
   if (!(await inspectAgentRegistration('codex', runtime, setupCommand, lines))) ok = false;

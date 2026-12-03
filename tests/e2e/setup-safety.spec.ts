@@ -1094,6 +1094,54 @@ for (const ownership of ['managed', 'user-owned']) {
   });
 }
 
+test('doctor reports a missing Claude skill link and setup restores it', async () => {
+  await withInstall(async (install) => {
+    const link = path.join(install.root, 'user/.claude/skills/cobrowser');
+    await rm(link);
+
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(JSON.parse(doctor.stdout).lines).toContain(
+      'fix run cobrowser setup --browser original to link the Claude agent skill',
+    );
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+for (const [agentRoot, repair] of [
+  ['.agents', 'install the agent skill'],
+  ['.claude', 'link the Claude agent skill'],
+]) {
+  test(`doctor reports a user-owned skill blocking setup in ${agentRoot}`, async () => {
+    await withInstall(async (install) => {
+      const skill = path.join(install.root, 'user', agentRoot, 'skills/cobrowser');
+      await rm(skill, { recursive: true });
+      await mkdir(skill);
+      const metadata = path.join(skill, 'SKILL.md');
+      const otherSkill = '---\nname: other-skill\n---\nUser skill.\n';
+      await writeFile(metadata, otherSkill);
+
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code).toBe(1);
+      expect(JSON.parse(doctor.stdout).lines).toContain(
+        `fix move the existing skill at ${skill} aside, then run cobrowser setup --browser original to ${repair}`,
+      );
+
+      const setup = await install.run(['setup', '--browser', 'original']);
+      expect(setup.code, setup.stderr).toBe(0);
+      expect(setup.stdout).toContain(`left the existing skill at ${skill}`);
+      expect(await readFile(metadata, 'utf8')).toBe(otherSkill);
+
+      await writeFile(metadata, otherSkill.replace('other-skill', 'cobrowser'));
+      expect((await install.run(['doctor', '--json'])).code).toBe(0);
+    });
+  });
+}
+
 test('staged manifest validation rejects corruption before core replacement', async () => {
   await withInstall(async (install) => {
     const before = await filesUnder(install.home);

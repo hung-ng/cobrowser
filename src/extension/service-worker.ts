@@ -1430,7 +1430,7 @@ async function selection(tabId?: number) {
   }
 }
 
-async function screenshot(windowId?: number) {
+async function screenshotWindowId(windowId?: number): Promise<number> {
   const window = await (
     windowId === undefined
       ? chrome.windows.getLastFocused({ windowTypes: ['normal'] })
@@ -1441,26 +1441,30 @@ async function screenshot(windowId?: number) {
       new Error('The browser window was not found, so choose an open window and try again.'),
       { code: 'TAB_NOT_FOUND' },
     );
-  const expectedActivation = activationVersions.get(window.id) ?? 0;
-  const active = await chrome.tabs.query({ windowId: window.id, active: true });
-  const tab = active[0];
-  if (!tab?.id)
-    throw Object.assign(new Error('The browser window has no visible tab.'), {
-      code: 'TAB_NOT_FOUND',
-    });
-  const patterns = await denyPatterns();
-  if (tab.incognito)
-    throw Object.assign(new Error('Incognito tabs cannot be captured. Choose a normal tab.'), {
-      code: 'DENIED',
-    });
-  if (matchesDenylist(tab.url || '', patterns))
-    throw Object.assign(
-      new Error('The visible tab is hidden by the denylist. Choose a different window.'),
-      { code: 'DENIED' },
-    );
-  const expectedDocument = documentEpoch(tab.id);
+  return window.id;
+}
+
+async function screenshot(windowId?: number) {
+  const targetWindowId = await screenshotWindowId(windowId);
+  const expectedActivation = activationVersions.get(targetWindowId) ?? 0;
   try {
-    const dataUrl = await chrome.tabs.captureVisibleTab(window.id, { format: 'png' });
+    const [tab] = await chrome.tabs.query({ windowId: targetWindowId, active: true });
+    if (!tab?.id)
+      throw Object.assign(new Error('The browser window has no visible tab.'), {
+        code: 'TAB_NOT_FOUND',
+      });
+    const patterns = await denyPatterns();
+    if (tab.incognito)
+      throw Object.assign(new Error('Incognito tabs cannot be captured. Choose a normal tab.'), {
+        code: 'DENIED',
+      });
+    if (matchesDenylist(tab.url || '', patterns))
+      throw Object.assign(
+        new Error('The visible tab is hidden by the denylist. Choose a different window.'),
+        { code: 'DENIED' },
+      );
+    const expectedDocument = documentEpoch(tab.id);
+    const dataUrl = await chrome.tabs.captureVisibleTab(targetWindowId, { format: 'png' });
     if (dataUrl.length > 60 * 1024 * 1024)
       throw Object.assign(
         new Error(
@@ -1468,13 +1472,14 @@ async function screenshot(windowId?: number) {
         ),
         { code: 'BAD_REQUEST' },
       );
-    const after = (await chrome.tabs.query({ windowId: window.id, active: true }))[0];
+    const [after] = await chrome.tabs.query({ windowId: targetWindowId, active: true });
+    if (!after?.id) await screenshotWindowId(targetWindowId);
     const currentPatterns = await denyPatterns();
     if (
       !after?.id ||
       after.id !== tab.id ||
       after.url !== tab.url ||
-      (activationVersions.get(window.id) ?? 0) !== expectedActivation
+      (activationVersions.get(targetWindowId) ?? 0) !== expectedActivation
     )
       throw Object.assign(
         new Error('The visible tab changed while capturing. Try the screenshot again.'),
@@ -1482,7 +1487,7 @@ async function screenshot(windowId?: number) {
       );
     assertTabAllowed(after, currentPatterns);
     return {
-      windowId: window.id,
+      windowId: targetWindowId,
       tabId: after.id,
       documentEpoch: expectedDocument,
       title: after.title || '',
@@ -1491,6 +1496,7 @@ async function screenshot(windowId?: number) {
     };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await screenshotWindowId(targetWindowId);
     throw Object.assign(
       new Error('The visible tab could not be captured. Check browser screen capture permissions.'),
       { code: 'UNREADABLE' },

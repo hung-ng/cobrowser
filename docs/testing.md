@@ -30,7 +30,9 @@ Extraction tests preserve code blank lines and section headings, search visible 
 
 Markdown regressions cover list-contained fences, quoted tilde fences, quoted indented code and literal backticks next to inline code. CLI, MCP and socket reads preserve that code while converting prose links. Outlines, section reads and search keep the same section numbers after the code blocks.
 
-Privacy regressions deny redirected documents during streaming and after caching, discard reads after a brief pause, and match encoded denylist paths. PDF fixtures cover literal operator names, credential redaction, physical pages, textless pages and bookmark destinations. Continuation tests reconstruct long queries through the CLI, socket and MCP without losing characters or cutting commands. They also follow millisecond tab filters and code searches containing literal tabs. MCP tests hold reads open while checking ping, independent tools, cancellation, concurrency limits and reused-connection deadlines.
+Privacy regressions deny redirected documents during streaming and after caching, discard reads after a brief pause, and match encoded denylist paths. PDF fixtures cover literal operator names, credential redaction, physical pages, textless pages, bookmark destinations and bookmark title encodings. Continuation tests reconstruct long queries through the CLI, socket and MCP without losing characters or cutting commands. When all numbered query text fits but the structured values need more room, the tests follow a larger-cap JSON retry at the same offset. They also follow millisecond tab filters and code searches containing literal tabs. MCP tests hold reads open while checking ping, independent tools, cancellation, concurrency limits and reused-connection deadlines.
+
+Reload tests hold Chrome's acknowledgement after dispatching a real reload. Closing the tab returns `TAB_NOT_FOUND` through `read`, `query` and `selection` before Chrome replies. The tests also close a tab that finishes loading while the acknowledgement is still pending.
 
 Redirect tests check intermediate hosts through CLI, socket and MCP reads. They preserve ordinary and partitioned cookies, read cached redirect chains without network requests, isolate concurrent reads from unmarked fetches, and verify the existing CORS fallback and local PDF path. Scoped event-delivery faults exercise missing markers, ambiguous identity and invalid event order while Chromium still performs real requests. Deadline, trace-size, hop and 16-operation limits discard content and release their slots. Every command compares tabs, focus and scroll positions before and after.
 
@@ -62,7 +64,7 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-On 2026-12-03, `npm run check` passed at `7abc85f` on macOS and at `79020ce` on Debian 13 arm64 in an isolated OrbStack VM. Each full check passed 161 unit tests, 416 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`. Debian also passed both focused read-log cases at `7abc85f`, which adds support for complete URLs in older logs.
+On 2026-12-03, `npm run check` passed at `3675ea4` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each full check passed 161 unit tests, 421 integration tests and four distribution scenarios, with one platform-specific skip. Both read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
 
 The Linux distribution run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2.
 
