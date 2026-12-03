@@ -616,6 +616,68 @@ for (const separateAlias of [false, true]) {
   });
 }
 
+for (const previousOverride of [false, true]) {
+  const legacyRoot = previousOverride ? 'a former XDG override' : 'the original Linux default';
+  test(`legacy setup preserves a foreign browser registered in ${legacyRoot}`, async () => {
+    await withInstall(async (install) => {
+      const user = path.join(install.root, 'user');
+      const oldConfig = path.join(install.root, 'old-config');
+      const setXdg = (directory: string) =>
+        preload(
+          install.root,
+          `Object.defineProperty(process, 'platform', { value: 'linux' });
+process.env.XDG_CONFIG_HOME = ${JSON.stringify(directory)};`,
+        );
+      const oldEnvironment = { preload: await setXdg(previousOverride ? oldConfig : '') };
+      const newEnvironment = { preload: await setXdg(path.join(install.root, 'new-config')) };
+      const foreign = await install.run(['setup', '--browser', 'chrome'], {
+        ...oldEnvironment,
+        home: path.join(install.root, 'foreign-install'),
+      });
+      expect(foreign.code, foreign.stderr).toBe(0);
+      const oldDefault = previousOverride ? oldConfig : path.join(user, '.config');
+      const chrome = path.join(oldDefault, 'google-chrome/NativeMessagingHosts/cobrowser.json');
+      const oldChrome = await readFile(chrome, 'utf8');
+
+      if (previousOverride) {
+        const chromium = await install.run(['setup', '--browser', 'chromium'], oldEnvironment);
+        expect(chromium.code, chromium.stderr).toBe(0);
+      }
+      const edge = await install.run(setupArgs(install.root, 'edge'), oldEnvironment);
+      expect(edge.code, edge.stderr).toBe(0);
+      const edgeManifest = path.join(install.root, 'edge hosts/cobrowser.json');
+      await rm(edgeManifest);
+      const registry = path.join(install.home, 'config.json');
+      const { version, nativeHosts } = JSON.parse(await readFile(registry, 'utf8'));
+      await writeFile(registry, JSON.stringify({ version, nativeHosts }));
+
+      const diagnosis = await install.run(['doctor', '--json'], newEnvironment);
+      const upgraded = await install.run(['setup', '--browser', 'original'], {
+        ...newEnvironment,
+        source: nextSource,
+      });
+      expect(upgraded.code, upgraded.stderr).toBe(0);
+      expect(await readFile(chrome, 'utf8')).toBe(oldChrome);
+      expect(await exists(path.join(install.home, 'hosts/chrome'))).toBe(false);
+      const owned = previousOverride ? ['chromium', 'edge', 'original'] : ['edge', 'original'];
+      expect(JSON.parse(await readFile(registry, 'utf8')).configuredBrowsers).toEqual(owned);
+      for (const browser of owned)
+        expect(await readFile(path.join(install.home, 'hosts', browser), 'utf8')).toContain(
+          `/runtime/${nextVersion}/helper.js`,
+        );
+      expect(await exists(edgeManifest)).toBe(true);
+      expect(diagnosis.code).toBe(1);
+      expect(diagnosis.stdout).not.toContain('cobrowser setup --browser chrome');
+      expect(diagnosis.stdout).toContain('fix reinstall the edge native host');
+      const doctor = await install.run(['doctor', '--json'], {
+        ...newEnvironment,
+        source: nextSource,
+      });
+      expect(doctor.code, doctor.stdout).toBe(0);
+    });
+  });
+}
+
 test('setup keeps a short alias when the physical socket path is too long', async () => {
   await withInstall(async (install) => {
     const alias = path.join(install.root, 'short');

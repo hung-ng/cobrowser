@@ -528,7 +528,7 @@ export async function runMcp(browser?: string): Promise<void> {
       const requestBrowser = (command: string, body: Record<string, unknown>) =>
         client.request(command, body, { signal });
       const commandArgs: Record<string, unknown> = { ...args, responseOverhead };
-      if (name === 'list_tabs' || name === 'query_tab')
+      if (name === 'list_tabs' || name === 'query_tab' || name === 'get_selection')
         commandArgs.structuredResponseOverhead =
           toolStructuredResponse(request.id, '', null).length -
           JSON.stringify({ ok: true, text: '', data: null }).length;

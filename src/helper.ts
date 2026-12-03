@@ -1670,6 +1670,13 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const id = body.id === undefined ? undefined : numericParam(body.id, 'tab id');
           const maxChars = maxCharsFor(body.maxChars);
           const { available: textCap, overhead } = responseTextBudget(body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const structuredCap = Math.min(responseCap(body), maxChars - structuredOverhead);
           const result = await extensionRequest(
             'selection',
             id === undefined ? {} : { id },
@@ -1681,21 +1688,20 @@ function createHelperServer(options: HelperServerOptions): http.Server {
               typeof result.text === 'string' ? result.text : '(no text is selected)',
             ),
           );
-          const safeResult = {
+          const source = {
             tabId:
               typeof result.tabId === 'number' && Number.isSafeInteger(result.tabId)
                 ? result.tabId
                 : undefined,
             url: safeUrl(result.url),
-            text,
           };
           await ensureActive(
             [result.url],
-            safeResult.tabId === undefined
+            source.tabId === undefined
               ? []
               : [
                   {
-                    id: safeResult.tabId,
+                    id: source.tabId,
                     url: result.url,
                     documentEpoch: requireDocumentEpoch(result.documentEpoch),
                   },
@@ -1706,38 +1712,36 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             browser,
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'selection',
-            tabId: safeResult.tabId,
+            tabId: source.tabId,
             url: result.url,
             chars: text.length,
           });
           await ensureActive(
             [result.url],
-            safeResult.tabId === undefined
+            source.tabId === undefined
               ? []
               : [
                   {
-                    id: safeResult.tabId,
+                    id: source.tabId,
                     url: result.url,
                     documentEpoch: requireDocumentEpoch(result.documentEpoch),
                   },
                 ],
           );
+          const payload = {
+            ok: true,
+            text: capText(
+              text,
+              textCap,
+              selectionCommand(source.tabId, maxChars, browser),
+              'next',
+              overhead,
+            ).text,
+          };
+          const full = { ...payload, data: { ...source, text } };
           return send(
             200,
-            capResponse(
-              {
-                ok: true,
-                text: capText(
-                  text,
-                  textCap,
-                  selectionCommand(safeResult.tabId, maxChars, browser),
-                  'next',
-                  overhead,
-                ).text,
-                data: safeResult,
-              },
-              responseCap(body),
-            ),
+            JSON.stringify(full).length <= structuredCap ? full : { ...payload, data: source },
           );
         }
         if (command === 'screenshot') {

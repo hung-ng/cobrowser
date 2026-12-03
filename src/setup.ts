@@ -172,26 +172,33 @@ function explicitNativeHostBrowsers(value: unknown): Set<string> | undefined {
   );
 }
 
-function ownsLegacyNativeHost(root: string, { browser, directory }: NativeHostRecord): boolean {
+function legacyNativeHostRoot({ browser, directory }: NativeHostRecord): string | undefined {
   try {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(directory, 'cobrowser.json'), 'utf8'),
     ) as { path?: unknown } | null;
     const launcher = manifest?.path;
-    return (
-      typeof launcher === 'string' &&
-      path.isAbsolute(launcher) &&
-      isNativeHostManifest(manifest, launcher) &&
-      fs.realpathSync(launcher) === path.join(fs.realpathSync(root), 'hosts', browser)
-    );
+    if (
+      typeof launcher !== 'string' ||
+      !path.isAbsolute(launcher) ||
+      !isNativeHostManifest(manifest, launcher)
+    )
+      return undefined;
+    const physicalLauncher = fs.realpathSync(launcher);
+    const owner = path.dirname(path.dirname(physicalLauncher));
+    if (physicalLauncher === path.join(owner, 'hosts', browser) && fs.statSync(launcher).isFile())
+      return owner;
   } catch {
-    return false;
+    return undefined;
   }
+  return undefined;
 }
 
 function configuredNativeHostBrowsers(root: string): Set<string> {
+  let physicalRoot = root;
   try {
-    const parsed = JSON.parse(fs.readFileSync(setupConfigPath(root), 'utf8')) as {
+    physicalRoot = fs.realpathSync(root);
+    const parsed = JSON.parse(fs.readFileSync(setupConfigPath(physicalRoot), 'utf8')) as {
       configuredBrowsers?: unknown;
     };
     const explicit = explicitNativeHostBrowsers(parsed.configuredBrowsers);
@@ -200,14 +207,23 @@ function configuredNativeHostBrowsers(root: string): Set<string> {
     /* Older installs may have no registry. */
   }
   const configured = new Set<string>();
-  for (const record of nativeHostRecords(root)) {
+  for (const record of nativeHostRecords(physicalRoot)) {
     const { browser, directory } = record;
     const builtIn = SUPPORTED_BROWSERS.find((name) => name === browser);
-    // Legacy registries also listed defaults for browsers setup had never configured.
+    if (!builtIn) {
+      configured.add(browser);
+      continue;
+    }
+    const owner = legacyNativeHostRoot(record);
+    if (owner !== undefined) {
+      if (owner === physicalRoot) configured.add(browser);
+      continue;
+    }
+    // Legacy registries listed default paths even for browsers setup had never registered.
+    const savedPath = path.resolve(directory);
     if (
-      !builtIn ||
-      path.resolve(directory) !== browserHostDirectory(builtIn) ||
-      ownsLegacyNativeHost(root, record)
+      savedPath !== browserHostDirectory(builtIn) &&
+      savedPath !== browserHostDirectory(builtIn, userHome(), process.platform, {})
     )
       configured.add(browser);
   }

@@ -7,6 +7,7 @@ import type { Socket } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { encodeFrame, NativeFrameDecoder } from '../../src/shared/native.js';
 
 const exec = promisify(execFile);
 const cli = path.resolve(import.meta.dirname, '../../dist/cli.js');
@@ -306,6 +307,50 @@ test('client response deadlines also apply to a reused HTTP connection', async (
   }
 });
 
+test('read and find have time beyond the ordinary client response deadline', async () => {
+  const home = await mkdtemp('/tmp/cb-client-deadline-');
+  try {
+    await mkdir(path.join(home, 'run'));
+    const script = `
+      import { once } from 'node:events';
+      import { createServer } from 'node:http';
+      import path from 'node:path';
+      import { mock } from 'node:test';
+      import { CobrowserClient } from ${JSON.stringify(clientUrl)};
+
+      const server = createServer((request, response) => {
+        request.resume();
+        request.once('end', () => {
+          mock.timers.tick(31_000);
+          response.end(JSON.stringify({ ok: true, text: 'Document.' }));
+        });
+      });
+      server.listen(path.join(process.env.COBROWSER_HOME, 'run/fixture.sock'));
+      await once(server, 'listening');
+      try {
+        mock.timers.enable({ apis: ['setTimeout'] });
+        const client = new CobrowserClient({ browser: 'fixture' });
+        const results = [];
+        for (const command of ['read', 'find', 'tabs']) {
+          results.push(await client.request(command).then((result) => result.text, (error) => error.code));
+        }
+        console.log(JSON.stringify(results));
+      } finally {
+        mock.timers.reset();
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    `;
+    const { stdout } = await exec(process.execPath, ['--input-type=module', '--eval', script], {
+      env: { ...process.env, COBROWSER_HOME: home },
+      timeout: 5_000,
+    });
+    expect(JSON.parse(stdout)).toEqual(['Document.', 'Document.', 'TIMEOUT']);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('completed client requests do not retain error listeners on a reused connection', async () => {
   const f = await fixture();
   const warnings: Error[] = [];
@@ -529,6 +574,96 @@ test('MCP preserves the real browser error code under a tight cap', async () => 
         { type: 'text', text: expect.stringContaining(`${code}: The extension disconnected.`) },
       ],
     });
+  } finally {
+    helper.stdin.end();
+    await closed;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('keeps the selection source when only the duplicate text exceeds the cap', async () => {
+  const home = await mkdtemp('/tmp/cb-selection-source-');
+  const env = { ...process.env, COBROWSER_HOME: home, FORCE_COLOR: undefined, NO_COLOR: undefined };
+  const browserArgs = ['--browser', 'fixture'];
+  const helper = spawn(
+    process.execPath,
+    [path.join(path.dirname(cli), 'helper.js'), ...browserArgs],
+    { env },
+  );
+  const closed = once(helper, 'close');
+  helper.stderr.resume();
+  helper.stdin.on('error', () => undefined);
+
+  const text = 'Selected report "summary". '.repeat(500) + 'END_OF_SELECTION';
+  const source = { tabId: 73, url: 'https://example.test/selected-report' };
+  const full = { ...source, text };
+  const decoder = new NativeFrameDecoder();
+  helper.stdout.on('data', (chunk) => {
+    for (const message of decoder.push(chunk) as Rpc[]) {
+      if (message.id === undefined) continue;
+      const result =
+        message.method === 'guard'
+          ? { pauseEpoch: 'fixture', access: { policyEpoch: 'fixture', tabs: [] } }
+          : message.method === 'selection'
+            ? { ...full, documentEpoch: 'fixture-document' }
+            : undefined;
+      helper.stdin.write(encodeFrame({ id: message.id, ok: result !== undefined, result }));
+    }
+  });
+
+  try {
+    const { version } = JSON.parse(
+      await readFile(new URL('../../package.json', import.meta.url), 'utf8'),
+    );
+    helper.stdin.write(encodeFrame({ event: 'hello', data: { version, protocol: 1 } }));
+    await expect
+      .poll(async () => {
+        const { stdout } = await exec(process.execPath, [cli, 'browsers', '--json'], { env });
+        return JSON.parse(stdout);
+      })
+      .toEqual([{ browser: 'fixture', running: true, connected: true }]);
+
+    const { CobrowserClient } = await import(clientUrl);
+    const client = new CobrowserClient({ home, browser: 'fixture' });
+    const socket = await client.request('selection');
+    const { stdout } = await exec(process.execPath, [cli, ...browserArgs, 'selection', '--json'], {
+      env,
+    });
+    expect(stdout.length).toBeLessThanOrEqual(20_000);
+    const fromCli = JSON.parse(stdout);
+    for (const result of [socket, fromCli]) {
+      expect(result.text).toBe(text);
+      expect.soft(result.data).toEqual(source);
+      expect(JSON.stringify(result).length).toBeLessThanOrEqual(20_000);
+    }
+    expect((await client.request('selection', { maxChars: 40_000 })).data).toEqual(full);
+    const paged = await client.request('selection', { maxChars: 400 });
+    expect(paged.text).toMatch(
+      /\n\nnext: cobrowser --browser fixture selection 73 --max-chars 800$/,
+    );
+
+    const mcpSelection = async (id: string | number, maxChars?: number) => {
+      const rpc = exec(process.execPath, [cli, ...browserArgs, 'mcp'], { env, timeout: 5_000 });
+      rpc.child.stdin!.end(JSON.stringify(tool(id, 'get_selection', { maxChars })) + '\n');
+      const { stdout } = await rpc;
+      const reply = JSON.parse(stdout);
+      expect(reply.id).toBe(id);
+      expect(JSON.stringify(reply).length).toBeLessThanOrEqual(maxChars ?? 20_000);
+      expect(reply.result.content).toEqual([{ type: 'text', text }]);
+      return reply;
+    };
+    expect.soft((await mcpSelection(1)).result.structuredContent?.data).toEqual(source);
+    const id = '"\\'.repeat(30);
+    const legacy = {
+      jsonrpc: '2.0',
+      id,
+      result: { content: [{ type: 'text', text }], structuredContent: { data: full } },
+    };
+    const exactMcpCap = JSON.stringify(legacy).length;
+    expect
+      .soft((await mcpSelection(id, exactMcpCap - 1)).result.structuredContent?.data)
+      .toEqual(source);
+    expect(await mcpSelection(id, exactMcpCap)).toEqual(legacy);
   } finally {
     helper.stdin.end();
     await closed;
