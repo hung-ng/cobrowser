@@ -303,6 +303,22 @@ test('reads distinct XYZ bookmark bodies on one physical page', async ({ pdf }) 
   expect(JSON.stringify(found.data)).toContain('"section":"2"');
 });
 
+test('reads PDF sections beyond the first 65 sibling bookmarks', async ({ pdf }) => {
+  const id = pdf.add(
+    Array.from({ length: 70 }, (_, index) => pdfTextPage(`Body for page ${index + 1}`)),
+    Array.from({ length: 70 }, (_, index) => ({ title: `Bookmark ${index + 1}`, page: index })),
+  );
+
+  const penultimate = await pdf.request('read', { id, section: '69' });
+  expect(penultimate.ok).toBe(true);
+  expect(penultimate.text).toContain('# Bookmark 69\n\nBody for page 69');
+  expect(penultimate.text).not.toContain('Body for page 70');
+
+  const last = await pdf.request('read', { id, section: '70' });
+  expect(last.ok).toBe(true);
+  expect(last.text).toContain('# Bookmark 70\n\nBody for page 70');
+});
+
 test('keeps textless physical pages addressable with an extraction note', async ({ pdf }) => {
   const id = pdf.add([{ streams: [] }, { streams: [] }]);
   const overview = JSON.parse(await pdf.cli('read', String(id), '--json'));

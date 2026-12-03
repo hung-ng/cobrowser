@@ -123,6 +123,34 @@ test('doctor detects a missing installed extension even when the source build ex
   });
 });
 
+test('doctor checks the native hosts for its own install root', async () => {
+  await withInstall(async ({ root, home, env, run }) => {
+    env.CHROME_CONFIG_HOME = path.join(root, 'chrome-config');
+    const braveHome = path.join(root, 'brave-home');
+    expect((await run('setup', '--browser', 'chrome')).code).toBe(0);
+    env.COBROWSER_HOME = braveHome;
+    expect((await run('setup', '--browser', 'brave')).code).toBe(0);
+
+    for (const [browser, installRoot] of [
+      ['chrome', home],
+      ['brave', braveHome],
+    ]) {
+      env.COBROWSER_HOME = installRoot;
+      const result = await run('doctor', '--json');
+      expect(result.code, result.stdout).toBe(0);
+      expect(result.stdout).toContain(`ok ${browser} native host is installed`);
+    }
+
+    env.COBROWSER_HOME = home;
+    await rm(path.join(home, 'config.json'));
+    await rm(path.join(home, 'hosts/chrome'));
+    const broken = await run('doctor', '--json');
+    expect(broken.code).toBe(1);
+    expect(broken.stdout).toContain('recreate the chrome launcher');
+    expect(broken.stdout).not.toContain('cobrowser setup --browser brave');
+  });
+});
+
 test('setup remembers custom browser directories and can repair them without another option', async () => {
   await withInstall(async ({ root, home, run }) => {
     for (const browser of ['chrome', 'opera']) {

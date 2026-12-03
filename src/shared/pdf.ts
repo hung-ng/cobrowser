@@ -563,8 +563,7 @@ function pdfOutlineEntries(
   const seen = new Set<number>();
   const visit = (start: number, level: number) => {
     let current: number | undefined = start;
-    let count = 0;
-    while (current !== undefined && count++ <= MAX_PDF_ARRAY_DEPTH && !seen.has(current)) {
+    while (current !== undefined && !seen.has(current)) {
       seen.add(current);
       const object = objects.get(current);
       if (!object) break;

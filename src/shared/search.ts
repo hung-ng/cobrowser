@@ -104,9 +104,14 @@ function cssKeyword(value: string | undefined): string {
 
 function renderedTableCells(html: string): string[] {
   const { document } = parseHTML(html);
+  const omitted = new WeakSet<Element>();
   const invisible = new Set<Element>();
   for (const element of document.querySelectorAll<HTMLElement>('*')) {
-    if (!element.isConnected) continue;
+    const parent = element.parentElement;
+    if (parent && omitted.has(parent)) {
+      omitted.add(element);
+      continue;
+    }
     const style = element.hasAttribute('style') ? element.style : undefined;
     const visibility = style && cssKeyword(style.visibility);
     if (
@@ -114,10 +119,11 @@ function renderedTableCells(html: string): string[] {
       (style && cssKeyword(style.display) === 'none') ||
       visibility === 'collapse'
     ) {
+      omitted.add(element);
       element.remove();
       continue;
     }
-    const inheritsHidden = element.parentElement && invisible.has(element.parentElement);
+    const inheritsHidden = parent && invisible.has(parent);
     const overridesHidden = visibility === 'visible' || visibility === 'initial';
     if (visibility === 'hidden' || (inheritsHidden && !overridesHidden)) {
       invisible.add(element);

@@ -906,8 +906,9 @@ export async function doctor(): Promise<DoctorResult> {
   for (const { browser, directory } of nativeHostRecords(root)) {
     const manifest = path.join(directory, 'cobrowser.json');
     const launcher = path.join(root, 'hosts', browser);
+    let belongsToRoot = configuredBrowsers.has(browser) || fs.existsSync(launcher);
     if (!fs.existsSync(manifest)) {
-      if (!fs.existsSync(launcher) && !configuredBrowsers.has(browser)) continue;
+      if (!belongsToRoot) continue;
       nativeHostFound = true;
       lines.push(
         `fix reinstall the ${browser} native host with cobrowser setup --browser ${browser}`,
@@ -915,23 +916,26 @@ export async function doctor(): Promise<DoctorResult> {
       ok = false;
       continue;
     }
-    nativeHostFound = true;
     let valid = false;
     try {
-      const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8')) as unknown;
-      const launcherStat = fs.statSync(launcher);
-      const launcherSource = fs.readFileSync(launcher, 'utf8');
-      const nodePath = launcherNodePath(launcherSource, runtime, browser);
-      if (nodePath) fs.accessSync(nodePath, fs.constants.X_OK);
-      valid =
-        isNativeHostManifest(parsed, launcher) &&
-        launcherStat.isFile() &&
-        (launcherStat.mode & 0o111) !== 0 &&
-        nodePath !== undefined &&
-        fs.statSync(nodePath).isFile();
+      const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8')) as { path?: unknown } | null;
+      belongsToRoot ||= parsed?.path === launcher;
+      if (isNativeHostManifest(parsed, launcher)) {
+        const launcherStat = fs.statSync(launcher);
+        const launcherSource = fs.readFileSync(launcher, 'utf8');
+        const nodePath = launcherNodePath(launcherSource, runtime, browser);
+        if (nodePath) fs.accessSync(nodePath, fs.constants.X_OK);
+        valid =
+          launcherStat.isFile() &&
+          (launcherStat.mode & 0o111) !== 0 &&
+          nodePath !== undefined &&
+          fs.statSync(nodePath).isFile();
+      }
     } catch {
       valid = false;
     }
+    if (!belongsToRoot) continue;
+    nativeHostFound = true;
     if (valid) lines.push(`ok ${browser} native host is installed`);
     else {
       lines.push(`fix recreate the ${browser} launcher with cobrowser setup --browser ${browser}`);
