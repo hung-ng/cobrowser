@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { convertSnapshot, plainLinks } from '../src/shared/read.js';
+import { convertSnapshot, convertSpecialSnapshot, plainLinks } from '../src/shared/read.js';
 import { findInMarkdown } from '../src/shared/search.js';
 import { buildSectionTree, flattenSections } from '../src/shared/sections.js';
 
@@ -24,6 +24,33 @@ describe('extracted code whitespace', () => {
 });
 
 describe('rendered search text', () => {
+  it('keeps Sheets cell text literal in reads and search', () => {
+    const cells = ['[adapter](legacy/package)', '`code` and *literal* _text_ ~~old~~', 'a\\|b'];
+    const markup = '<em>Keep &lt;this&gt;</em>';
+    const multiline = '"First line\r\nSecond line\rLiteral <br>"';
+    const page = convertSpecialSnapshot({
+      url: 'https://docs.google.com/spreadsheets/d/demo/edit',
+      title: 'Spreadsheet notes',
+      html: '',
+      special: { kind: 'google-sheet', text: ['Note', ...cells, markup, multiline].join('\n') },
+    });
+    const read = plainLinks(page.markdown);
+    expect(read).toBe(
+      [
+        '| Note |',
+        '| --- |',
+        '| \\[adapter\\](legacy/package) |',
+        '| \\`code\\` and \\*literal\\* \\_text\\_ \\~\\~old\\~\\~ |',
+        '| a\\\\\\|b |',
+        '| \\<em\\>Keep \\&lt;this\\&gt;\\</em\\> |',
+        '| First line<br>Second line<br>Literal \\<br\\> |',
+      ].join('\n'),
+    );
+    for (const cell of [...cells, markup])
+      expect(findInMarkdown(read, cell)).toEqual([{ line: `| ${cell} |`, section: '0' }]);
+    expect(findInMarkdown(read, 'Literal <br>')).toHaveLength(1);
+  });
+
   it('searches nested HTML cells once and keeps their source section', () => {
     const markdown = [
       '# Summary',

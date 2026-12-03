@@ -10,7 +10,7 @@ import {
   updateAgentRegistration,
   type AgentCommand,
 } from './agent-registration.js';
-import { readResponseBody } from './client.js';
+import { readResponseBody, shortPhysicalSocketHome, socketAddressFits } from './client.js';
 import { InstallTransaction, physicalPath } from './install-transaction.js';
 import { SETUP_LOCK_NAME, withSetupLock } from './setup-lock.js';
 import {
@@ -125,7 +125,7 @@ function home(): string {
 
 function socketPathsFit(root: string, browsers: Iterable<string>): boolean {
   for (const browser of browsers)
-    if (Buffer.byteLength(path.join(root, 'run', `${browser}.sock`), 'utf8') >= 104) return false;
+    if (!socketAddressFits(path.join(root, 'run', `${browser}.sock`))) return false;
   return true;
 }
 
@@ -134,11 +134,7 @@ function stableInstallRoot(
   physicalRoot: string,
   browsers: Iterable<string>,
 ): string {
-  // Keep macOS's standard short paths for temporary homes.
-  const stableRoot =
-    process.platform === 'darwin'
-      ? physicalRoot.replace(/^\/private(?=\/(?:tmp|var)(?:\/|$))/, '')
-      : physicalRoot;
+  const stableRoot = shortPhysicalSocketHome(physicalRoot);
   return socketPathsFit(stableRoot, browsers) ? stableRoot : requestedRoot;
 }
 
@@ -561,11 +557,11 @@ async function installSetup(
       ),
     ),
   ];
-  if (!socketPathsFit(requestedRoot, browsers))
+  const root = stableInstallRoot(requestedRoot, physicalRoot, browsers);
+  if (!socketPathsFit(root, browsers))
     throw new Error(
       'The cobrowser home path is too long for a Unix socket. Set COBROWSER_HOME to a shorter path and try again.',
     );
-  const root = stableInstallRoot(requestedRoot, physicalRoot, browsers);
   const runtimeRoot = path.join(root, 'runtime');
   const runtime = path.join(runtimeRoot, VERSION);
   const extension = path.join(root, 'extension');

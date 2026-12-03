@@ -152,7 +152,8 @@ function csvToMarkdown(csv: string): string {
   if (!rows.length) return '';
   const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
   const normalized = rows.map((row) => [...row, ...Array(width - row.length).fill('')]);
-  const cell = (value: string) => value.replaceAll('|', '\\|').replace(/\r?\n/g, '<br>');
+  const cell = (value: string) =>
+    value.replace(/[\\`*_[\]~|<>&]/g, '\\$&').replace(/\r\n?|\n/g, '<br>');
   const header = `| ${normalized[0].map(cell).join(' | ')} |`;
   const divider = `| ${normalized[0].map(() => '---').join(' | ')} |`;
   return [

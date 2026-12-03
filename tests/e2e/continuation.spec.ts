@@ -605,6 +605,38 @@ test.describe('public continuations', () => {
     expect((await rawRequest('read', { ...params, section: '2' })).payload.data.pages).toBe(1);
   });
 
+  test('returns the last fixed page when only the page itself fits', async () => {
+    const params = { id: 43, full: true, page: 2, pageSize: 9 };
+    const uncapped = (await rawRequest('read', params)).payload;
+    expect(uncapped.data.pages).toBe(2);
+    expect(uncapped.text).toMatch(/\n\nY$/);
+
+    const expected = { ok: true, text: uncapped.text };
+    const maxChars = JSON.stringify(expected).length;
+    const socket = await rawRequest('read', { ...params, maxChars });
+    expect(socket.body.length).toBeLessThanOrEqual(maxChars);
+    expect(socket.payload).toEqual(expected);
+
+    const { stdout } = await cli(
+      'read',
+      '43',
+      '--full',
+      '--page',
+      '2',
+      '--page-size',
+      '9',
+      '--max-chars',
+      String(maxChars),
+      '--json',
+    );
+    expect(stdout.length).toBeLessThanOrEqual(maxChars);
+    expect(JSON.parse(stdout)).toEqual(expected);
+
+    const result = { content: [{ type: 'text', text: uncapped.text }] };
+    const mcpCap = JSON.stringify({ jsonrpc: '2.0', id: 1, result }).length;
+    expect(await mcpRead({ ...params, maxChars: mcpCap })).toEqual(result);
+  });
+
   test('counts the pages reached by whole-body and link-preserving continuations', async () => {
     for (const id of [42, 44]) {
       for (const links of [false, true]) {

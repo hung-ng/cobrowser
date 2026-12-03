@@ -192,6 +192,29 @@ export function parseClientResponse(value: unknown): ClientResponse {
 export function cobrowserHome(): string {
   return path.resolve(process.env.COBROWSER_HOME || path.join(os.homedir(), '.cobrowser'));
 }
+
+export function socketAddressFits(address: string): boolean {
+  return Buffer.byteLength(address, 'utf8') < 104;
+}
+
+export function shortPhysicalSocketHome(physicalHome: string): string {
+  return process.platform === 'darwin'
+    ? physicalHome.replace(/^\/private(?=\/(?:tmp|var)(?:\/|$))/, '')
+    : physicalHome;
+}
+
+function browserSocketPath(home: string, browser: string): string | undefined {
+  const file = path.join('run', `${browser}.sock`);
+  const requested = path.join(home, file);
+  if (socketAddressFits(requested)) return requested;
+  try {
+    const physical = path.join(shortPhysicalSocketHome(fs.realpathSync(home)), file);
+    return socketAddressFits(physical) ? physical : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function socketIsLive(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.createConnection(socketPath);
@@ -221,9 +244,10 @@ export async function liveBrowsers(home = cobrowserHome()): Promise<string[]> {
     return [];
   }
   const live = await Promise.all(
-    names.map(async (name) =>
-      (await socketIsLive(path.join(home, 'run', `${name}.sock`))) ? name : undefined,
-    ),
+    names.map(async (name) => {
+      const address = browserSocketPath(home, name);
+      return address && (await socketIsLive(address)) ? name : undefined;
+    }),
   );
   return live.filter((name): name is string => name !== undefined);
 }
@@ -256,7 +280,8 @@ export async function browserStatuses(
   const names = [...new Set([...configured, ...live])].sort();
   const statuses = await Promise.all(
     names.map(async (browser) => {
-      if (!live.includes(browser)) return { browser, running: false };
+      const socketPath = live.includes(browser) ? browserSocketPath(home, browser) : undefined;
+      if (!socketPath) return { browser, running: false };
       return new Promise<{ browser: string; running: boolean; connected?: boolean }>((resolve) => {
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -268,7 +293,7 @@ export async function browserStatuses(
         };
         const request = http.request(
           {
-            socketPath: path.join(home, 'run', `${browser}.sock`),
+            socketPath,
             path: '/v1/status',
             method: 'POST',
           },
@@ -328,8 +353,8 @@ export class CobrowserClient {
         );
       throw new AmbiguousBrowserError(browsers);
     }
-    const socketPath = path.join(this.home, 'run', `${browsers[0]}.sock`);
-    if (Buffer.byteLength(socketPath, 'utf8') >= 104)
+    const socketPath = browserSocketPath(this.home, browsers[0]);
+    if (!socketPath)
       throw Object.assign(
         new Error(
           'The cobrowser home path is too long for a Unix socket. Set COBROWSER_HOME to a shorter path and try again.',

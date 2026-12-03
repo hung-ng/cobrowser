@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   chmod,
   cp,
@@ -14,6 +15,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { READ_LOG_LOCK_NAME } from '../../src/shared/constants.js';
@@ -624,6 +626,54 @@ test('setup keeps a short alias when the physical socket path is too long', asyn
     expect(manifest.path).toBe(path.join(alias, 'hosts/short'));
     const doctor = await install.run(['doctor', '--json'], { home: alias });
     expect(doctor.code, doctor.stdout).toBe(0);
+  });
+});
+
+test('setup and clients use the short physical root for an overlong alias', async () => {
+  await withInstall(async (install) => {
+    const directory = path.join(install.root, 'long'.repeat(32));
+    const alias = path.join(directory, 'alias');
+    await mkdir(directory);
+    await symlink(install.home, alias, 'dir');
+    const viaAlias = { home: alias };
+    const result = await install.run(['setup', '--browser', 'original'], viaAlias);
+    expect(result.code, result.stderr).toBe(0);
+    const manifest = JSON.parse(await readFile(path.join(install.hosts, 'cobrowser.json'), 'utf8'));
+    expect(manifest.path).toBe(path.join(install.home, 'hosts/original'));
+
+    const socketPath = path.join(install.home, 'run/original.sock');
+    await mkdir(path.dirname(socketPath));
+    const server = createServer((request, response) => {
+      request.resume();
+      request.on('end', () => {
+        const payload =
+          request.url === '/v1/status'
+            ? { ok: true, data: { version: currentVersion, protocol: 1, connected: true } }
+            : { ok: true, text: 'Private fixture tabs.' };
+        response.end(JSON.stringify(payload));
+      });
+    });
+    try {
+      server.listen(socketPath);
+      await once(server, 'listening');
+      await chmod(socketPath, 0o600);
+
+      const doctor = await install.run(['doctor', '--json'], viaAlias);
+      expect(doctor.code, doctor.stdout).toBe(0);
+      const browsers = await install.run(['browsers', '--json'], viaAlias);
+      expect(JSON.parse(browsers.stdout)).toEqual([
+        { browser: 'original', running: true, connected: true },
+      ]);
+      for (const args of [[], ['--browser', 'original']]) {
+        const tabs = await install.run(['tabs', '--json', ...args], viaAlias);
+        expect(tabs.code, tabs.stderr).toBe(0);
+        expect(JSON.parse(tabs.stdout)).toEqual({ ok: true, text: 'Private fixture tabs.' });
+      }
+    } finally {
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
+    }
   });
 });
 

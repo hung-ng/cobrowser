@@ -504,6 +504,7 @@ function pagedText(
     };
   }
   if (
+    !fixedPages &&
     jsonTextSize(
       prefix + noteText + `\n\nnext: ${pageCommand(tabId, section, 2, params, browser)}`,
     ) >= cap
