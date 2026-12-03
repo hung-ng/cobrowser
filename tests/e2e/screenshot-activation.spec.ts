@@ -25,6 +25,8 @@ interface CaptureFixture {
   armed: boolean;
   entered: boolean;
   captured: boolean;
+  holdFinalCheck: boolean;
+  checked: boolean;
   dataUrl: string;
   captureTab?: { id?: number; url?: string };
   checks: Array<{ id?: number; url?: string }>;
@@ -32,6 +34,7 @@ interface CaptureFixture {
   forbidden: string[];
   start?: () => void;
   finish?: () => void;
+  finishCheck?: () => void;
   activate: (id: number) => Promise<void>;
   createWindow: (url: string) => Promise<chrome.windows.Window | undefined>;
   createTab: (windowId: number, url: string) => Promise<chrome.tabs.Tab>;
@@ -133,31 +136,34 @@ async function pixel(dataUrl: string) {
   }, dataUrl);
 }
 
-async function arm() {
+async function arm(holdFinalCheck = false) {
   await (
     await worker()
-  ).evaluate(() => {
+  ).evaluate((hold) => {
     Object.assign(screenshotFixture, {
       armed: true,
       entered: false,
       captured: false,
+      holdFinalCheck: hold,
+      checked: false,
       dataUrl: '',
       captureTab: undefined,
       checks: [],
       activations: [],
       start: undefined,
       finish: undefined,
+      finishCheck: undefined,
     });
-  });
+  }, holdFinalCheck);
 }
 
-async function waitFor(stage: 'entered' | 'captured') {
+async function waitFor(stage: 'entered' | 'captured' | 'checked') {
   await expect
     .poll(async () => (await worker()).evaluate((key) => screenshotFixture[key], stage))
     .toBe(true);
 }
 
-async function release(stage: 'start' | 'finish') {
+async function release(stage: 'start' | 'finish' | 'finishCheck') {
   await (await worker()).evaluate((key) => screenshotFixture[key]?.(), stage);
 }
 
@@ -267,6 +273,8 @@ test.describe.serial('screenshot tab association', () => {
         armed: false,
         entered: false,
         captured: false,
+        holdFinalCheck: false,
+        checked: false,
         dataUrl: '',
         checks: [],
         activations: [],
@@ -311,6 +319,11 @@ test.describe.serial('screenshot tab association', () => {
             fixture.entered = true;
             await new Promise<void>((resolve) => {
               fixture.start = resolve;
+            });
+          } else if (fixture.holdFinalCheck) {
+            fixture.checked = true;
+            await new Promise<void>((resolve) => {
+              fixture.finishCheck = resolve;
             });
           }
         }
@@ -360,6 +373,7 @@ test.describe.serial('screenshot tab association', () => {
   test.afterEach(async () => {
     await release('start');
     await release('finish');
+    await release('finishCheck');
     await (
       await worker()
     ).evaluate(() => {
@@ -528,8 +542,10 @@ test.describe.serial('screenshot tab association', () => {
     });
   }
 
-  for (const stage of ['before', 'after'] as const) {
-    test(`reports a window closed ${stage} taking screenshot pixels`, async () => {
+  for (const stage of ['before', 'after', 'after-check'] as const) {
+    const moment =
+      stage === 'after-check' ? 'after the final tab lookup' : `${stage} taking screenshot pixels`;
+    test(`reports a window closed ${moment}`, async () => {
       const control = await worker();
       const targetUrl = `http://127.0.0.1:${port}/close-${stage}`;
       const target = await control.evaluate(
@@ -539,7 +555,7 @@ test.describe.serial('screenshot tab association', () => {
       const targetWindowId = target!.id!;
       const output = path.join(home, `closed-${stage}.png`);
       await expect.poll(() => context.pages().some((page) => page.url() === targetUrl)).toBe(true);
-      await arm();
+      await arm(stage === 'after-check');
       const pending =
         stage === 'before'
           ? cli('screenshot', '--window', String(targetWindowId), '--out', output).then(
@@ -549,16 +565,20 @@ test.describe.serial('screenshot tab association', () => {
           : socket(targetWindowId);
       try {
         await waitFor('entered');
-        if (stage === 'after') {
+        if (stage !== 'before') {
           await release('start');
           await waitFor('captured');
+        }
+        if (stage === 'after-check') {
+          await release('finish');
+          await waitFor('checked');
         }
         await control.evaluate((id) => chrome.windows.remove(id), targetWindowId);
         await expect
           .poll(() => context.pages().some((page) => page.url() === targetUrl))
           .toBe(false);
         const afterClose = await view();
-        await release(stage === 'before' ? 'start' : 'finish');
+        await release(stage === 'before' ? 'start' : stage === 'after' ? 'finish' : 'finishCheck');
         const result = await pending;
         expect.soft(result.ok).toBe(false);
         if (stage === 'before')
@@ -575,6 +595,7 @@ test.describe.serial('screenshot tab association', () => {
       } finally {
         await release('start');
         await release('finish');
+        await release('finishCheck');
         await pending.catch(() => undefined);
         await control.evaluate(
           (id) => chrome.windows.remove(id).catch(() => undefined),

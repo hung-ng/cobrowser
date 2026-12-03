@@ -93,6 +93,13 @@ const fixtures: Record<string, string> = {
     '<a href="/linked-card" title="Card title"><h2>Linked card</h2>' +
     '<p>Read details</p><p>Open report</p></a><p>Outside the card.</p>' +
     '<a href="/linked-code"><pre><code>literal [x](y)\n    keep spacing</code></pre></a>',
+  linkDelimiters:
+    '<h1>Link examples</h1><p><a href="/file-reference" title="Folder C:\\">File reference</a></p>' +
+    '<p><a href="/browser&#9;guide">Browser guide</a></p>' +
+    '<p><a href="/team&#160;reference">Team reference</a></p>' +
+    '<p><a href="/training&#8195;guide">Training guide</a></p>' +
+    '<p><a href="/linked-diagram"><img alt="Roadmap diagram" src="/diagram.png"></a></p>' +
+    '<p><code>[literal](/code-source)</code></p>',
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
   backticks:
     '<h1>Inline delimiters</h1><p>Use <code>x\\</code> here.</p><p>Keep <code>x\\*</code> literal.</p><p>Prose `<em>styled</em>` stays plain.</p><p>Escaped ` then <code>y\\</code> and <em>styled</em>.</p>' +
@@ -467,6 +474,40 @@ test.describe('extraction correctness', () => {
       const linked = await call(seam, 'read', { id, section: '1', links: true });
       expect(linked.text).toContain('/linked-card "Card title"');
       expect(linked.text).toContain('```\n\n[](/linked-code)');
+    });
+
+    test(`${seam} keeps HTML link delimiters out of plain reads and search`, async () => {
+      const id = ids.linkDelimiters;
+      const plain = await call(seam, 'read', { id });
+      expect(body(plain.text)).toBe(
+        [
+          '# Link examples',
+          'File reference',
+          'Browser guide',
+          'Team reference',
+          'Training guide',
+          '[image: Roadmap diagram]',
+          '`[literal](/code-source)`',
+        ].join('\n\n'),
+      );
+      for (const [label, target] of [
+        ['File reference', '/file-reference'],
+        ['Browser guide', '/browser'],
+        ['Team reference', '/team'],
+        ['Training guide', '/training'],
+      ]) {
+        const found = await call(seam, 'find', { id, query: label });
+        expect(found.data.matches).toEqual([{ line: label, section: '1' }]);
+        const destination = await call(seam, 'find', { id, query: target });
+        expect(destination.data.matches).toEqual([]);
+      }
+      const linked = await call(seam, 'read', { id, links: true });
+      expect(linked.text).toContain(String.raw`[File reference](/file-reference "Folder C:\\")`);
+      expect(linked.text).toContain('[Browser guide](/browserguide)');
+      expect(linked.text).toContain('[Team reference](</team\u00a0reference>)');
+      expect(linked.text).toContain('[Training guide](</training\u2003guide>)');
+      expect(linked.text).toContain('[[image: Roadmap diagram]](/linked-diagram)');
+      expect(linked.text).toContain('`[literal](/code-source)`');
     });
 
     test(`${seam} preserves inline code next to an escaped prose tick`, async () => {

@@ -191,12 +191,19 @@ function matchBounds(line: string, index: number, length: number): [number, numb
 
 function excerpt(line: string, start: number, end: number): string {
   if (line.length <= 200) return line;
-  let from = Math.max(0, start - Math.min(80, Math.max(0, 198 - (end - start))));
+  const matchLength = end - start;
+  let from = Math.max(0, start - Math.min(80, Math.max(0, 198 - matchLength)));
   let to = from + (from ? 199 : 200);
   if (to < line.length) to--;
   else {
     to = line.length;
     from = Math.max(0, to - 199);
+  }
+  if (to < end && matchLength <= 200) {
+    // The match bounds already follow Unicode scalar boundaries.
+    const match = line.slice(start, end);
+    if (matchLength === 200) return match;
+    return start ? `…${match}` : `${match}…`;
   }
   const first = line.charCodeAt(from);
   if (first >= 0xdc00 && first <= 0xdfff) from++;

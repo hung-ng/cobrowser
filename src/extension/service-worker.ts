@@ -1444,8 +1444,7 @@ async function screenshotWindowId(windowId?: number): Promise<number> {
   return window.id;
 }
 
-async function screenshot(windowId?: number) {
-  const targetWindowId = await screenshotWindowId(windowId);
+async function screenshot(targetWindowId: number) {
   const expectedActivation = activationVersions.get(targetWindowId) ?? 0;
   try {
     const [tab] = await chrome.tabs.query({ windowId: targetWindowId, active: true });
@@ -1473,7 +1472,6 @@ async function screenshot(windowId?: number) {
         { code: 'BAD_REQUEST' },
       );
     const [after] = await chrome.tabs.query({ windowId: targetWindowId, active: true });
-    if (!after?.id) await screenshotWindowId(targetWindowId);
     const currentPatterns = await denyPatterns();
     if (
       !after?.id ||
@@ -1507,6 +1505,7 @@ async function screenshot(windowId?: number) {
 async function handleRequest(message: RequestMessage, port: chrome.runtime.Port) {
   if (!isNativeRequest(message)) return;
   const expectedPauseEpoch = message.params?.pauseEpoch ?? pauseEpoch();
+  let captureWindowId: number | undefined;
   inFlight++;
   setBusy(true);
   try {
@@ -1540,11 +1539,12 @@ async function handleRequest(message: RequestMessage, port: chrome.runtime.Port)
       result = await selection(
         message.params?.id === undefined ? undefined : Number(message.params.id),
       );
-    else if (message.method === 'screenshot')
-      result = await screenshot(
+    else if (message.method === 'screenshot') {
+      captureWindowId = await screenshotWindowId(
         message.params?.windowId === undefined ? undefined : Number(message.params.windowId),
       );
-    else if (message.method === 'guard') {
+      result = await screenshot(captureWindowId);
+    } else if (message.method === 'guard') {
       const access = await assertGuardAllowed(message.params);
       result = { pauseEpoch: expectedPauseEpoch, access };
     } else
@@ -1560,6 +1560,11 @@ async function handleRequest(message: RequestMessage, port: chrome.runtime.Port)
     if (message.method === 'guard') assertGuardAccess(result.access);
     send({ id: message.id, ok: true, result }, port);
   } catch (error: any) {
+    if (captureWindowId !== undefined && error?.code === 'TIMEOUT') {
+      await screenshotWindowId(captureWindowId).catch((missing) => {
+        error = missing;
+      });
+    }
     errorResponse(
       message.id,
       error?.code || 'BAD_REQUEST',

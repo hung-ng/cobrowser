@@ -116,13 +116,21 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
         )),
     replacement: preserveTable,
   });
-  turndown.addRule('linkedBlocks', {
-    filter: (node) =>
-      node.nodeName === 'A' && !!node.getAttribute('href') && !!node.querySelector(LINK_BLOCKS),
+  turndown.addRule('link', {
+    filter: (node) => node.nodeName === 'A' && Boolean(node.getAttribute('href')),
     replacement: (content, node) => {
-      const anchor = node.cloneNode(false) as HTMLElement;
-      const link = turndown.turndown(anchor.outerHTML);
-      return `\n\n${content.trim()}\n\n${link}\n\n`;
+      // Browsers remove tabs and line breaks when parsing a link's URL.
+      const href = (node.getAttribute('href') ?? '')
+        .replace(/[\t\r\n]/g, '')
+        .replace(/[\\<>()]/g, '\\$&');
+      const destination = /\s/.test(href) ? `<${href}>` : href;
+      const title = (node.getAttribute('title') ?? '')
+        .replace(/\n\s*/g, '\n')
+        .replace(/[\\"]/g, '\\$&');
+      const target = title ? `${destination} "${title}"` : destination;
+      return node.querySelector(LINK_BLOCKS)
+        ? `\n\n${content.trim()}\n\n[](${target})\n\n`
+        : `[${content}](${target})`;
     },
   });
   turndown.addRule('linkedTable', {

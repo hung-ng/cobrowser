@@ -14,6 +14,10 @@ const root = path.resolve(import.meta.dirname, '../..');
 const plain = Array.from({ length: 80 }, (_, i) => `token${String(i).padStart(3, '0')}`).join(' ');
 const longPlain = Array.from({ length: 1_601 }, (_, i) => `word${i}`).join(' ');
 const large = 'A'.repeat(50_000) + 'TAIL_MARKER';
+const reportReferences = [
+  'https://example.test/reports/'.padEnd(198, 'a') + 'Z',
+  'https://example.test/archive/'.padEnd(198, 'b') + '🦆',
+];
 const articleQuery = 'Report paragraph with "totals". '.repeat(410) + 'END_OF_REPORT';
 const queryValues = [
   large,
@@ -46,7 +50,7 @@ const htmlForTab = new Map([
   [51, '<html><body><p>Reading notes.</p><p>more: check the references</p></body></html>'],
   [
     52,
-    `<html><body><pre><code>${'left\tright in a code sample.\n'.repeat(25)}${'\\'.repeat(50)} right</code></pre></body></html>`,
+    `<html><body><pre><code>${'left\tright in a code sample.\n'.repeat(25)}${'\\'.repeat(50)} right</code></pre>${reportReferences.map((reference) => `<p>Compare ${reference} with the archived report.</p>`).join('')}</body></html>`,
   ],
   [
     53,
@@ -1010,6 +1014,26 @@ test.describe('public continuations', () => {
     const { next } = splitContinuation(initial.payload.text);
     expect(next).toBeDefined();
     expect(await follow(next!)).toContain('left\tright in a code sample.');
+  });
+
+  test('keeps a full long find match in the middle of an excerpt', async () => {
+    for (const query of reportReferences) {
+      const args = { id: 52, query };
+      const socket = await rawRequest('find', args);
+      const { stdout } = await cli('find', '52', query, '--json');
+      const rpc = await mcpTool('find_in_tab', args);
+      for (const data of [
+        socket.payload.data,
+        JSON.parse(stdout).data,
+        rpc.structuredContent.data,
+      ]) {
+        expect(data.matches).toHaveLength(1);
+        const [{ line }] = data.matches;
+        expect(line.length).toBeLessThanOrEqual(200);
+        expect.soft(line).toContain(query);
+        expect(line).not.toMatch(/[\ud800-\udfff]/u);
+      }
+    }
   });
 
   test('does not turn a multiline find into a different search', async () => {
