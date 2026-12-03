@@ -235,7 +235,7 @@ const tools = [
   },
   {
     name: 'read_log',
-    description: 'Show recent cobrowser reads.',
+    description: 'Show recent cobrowser reads from the selected browser.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

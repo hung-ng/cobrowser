@@ -1,14 +1,18 @@
 import { test, expect } from '@playwright/test';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
+const exec = promisify(execFile);
 const cli = path.resolve(import.meta.dirname, '../../dist/cli.js');
 const clientUrl = pathToFileURL(path.resolve(import.meta.dirname, '../../dist/client.js')).href;
+const screenshotPng =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=';
 type Rpc = Record<string, any>;
 interface Received {
   browser: string;
@@ -463,12 +467,12 @@ test('MCP fits a protocol error when the cap has no room for a tool error', asyn
 });
 
 test('MCP keeps the screenshot when only its metadata exceeds the cap', async () => {
-  const png =
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=';
   const metadata = { tabId: 17, url: 'https://example.test/screenshot' };
-  const f = await fixture({ screenshot: { ...metadata, dataUrl: `data:image/png;base64,${png}` } });
+  const f = await fixture({
+    screenshot: { ...metadata, dataUrl: `data:image/png;base64,${screenshotPng}` },
+  });
   try {
-    const result = { content: [{ type: 'image', data: png, mimeType: 'image/png' }] };
+    const result = { content: [{ type: 'image', data: screenshotPng, mimeType: 'image/png' }] };
     const imageOnly = { jsonrpc: '2.0', id: 2, result };
     const imageLength = JSON.stringify(imageOnly).length;
     f.send(tool(1, 'screenshot', { maxChars: 500 }));
@@ -485,6 +489,35 @@ test('MCP keeps the screenshot when only its metadata exceeds the cap', async ()
       { type: 'text', text: expect.stringContaining('screenshot was omitted') },
     ]);
     expect(JSON.stringify(omitted).length).toBeLessThan(imageLength);
+  } finally {
+    await f.close();
+  }
+});
+
+test('CLI keeps the full screenshot path when it fits in compact JSON', async () => {
+  const f = await fixture({ screenshot: { dataUrl: `data:image/png;base64,${screenshotPng}` } });
+  try {
+    const file = path.join(f.home, 'captured-screen.png');
+    const expected = { ok: true, text: file };
+    const cap = JSON.stringify(expected).length;
+    const { stdout } = await exec(
+      process.execPath,
+      [
+        cli,
+        '--browser',
+        'fixture',
+        'screenshot',
+        '--out',
+        file,
+        '--json',
+        '--max-chars',
+        String(cap),
+      ],
+      { env: { ...process.env, COBROWSER_HOME: f.home } },
+    );
+    expect(stdout.length).toBeLessThanOrEqual(cap);
+    expect(JSON.parse(stdout)).toEqual(expected);
+    expect(await readFile(file)).toEqual(Buffer.from(screenshotPng, 'base64'));
   } finally {
     await f.close();
   }

@@ -877,12 +877,12 @@ function requireGuardAccess(value: unknown): GuardAccess {
   return access;
 }
 
-function safeLogEntry(value: unknown): Record<string, unknown> | undefined {
+function safeLogEntry(value: unknown, browser: string): Record<string, unknown> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const source = value as Record<string, unknown>;
-  const entry: Record<string, unknown> = {};
+  if (source.browser !== browser) return undefined;
+  const entry: Record<string, unknown> = { browser: oneLine(browser, 80) };
   if (typeof source.time === 'string') entry.time = oneLine(source.time, 80);
-  if (typeof source.browser === 'string') entry.browser = oneLine(source.browser, 80);
   if (typeof source.agent === 'string') entry.agent = oneLine(source.agent, 120);
   if (typeof source.command === 'string') entry.command = oneLine(source.command, 80);
   if (typeof source.tabId === 'number' && Number.isSafeInteger(source.tabId) && source.tabId >= 0)
@@ -893,7 +893,7 @@ function safeLogEntry(value: unknown): Record<string, unknown> | undefined {
   }
   if (typeof source.chars === 'number' && Number.isSafeInteger(source.chars) && source.chars >= 0)
     entry.chars = source.chars;
-  return Object.keys(entry).length ? entry : undefined;
+  return entry;
 }
 
 interface HelperServerOptions {
@@ -1684,7 +1684,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   if (!lines[index]) continue;
                   try {
                     const entry = JSON.parse(lines[index]);
-                    const normalized = safeLogEntry(entry);
+                    const normalized = safeLogEntry(entry, browser);
                     if (normalized) entries.push(normalized);
                   } catch {
                     /* A partial or corrupt line should not hide older valid reads. */
@@ -1700,7 +1700,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             entries
               .map(
                 (entry) =>
-                  `${oneLine(entry.time)} ${oneLine(entry.browser || browser, 80)} ${oneLine(entry.agent || 'unknown', 120)} ${oneLine(entry.command)} tab ${oneLine(entry.tabId ?? '-', 32)}${entry.url ? ` ${oneLine(entry.url)}` : ''}`,
+                  `${oneLine(entry.time)} ${entry.browser} ${oneLine(entry.agent || 'unknown', 120)} ${oneLine(entry.command)} tab ${oneLine(entry.tabId ?? '-', 32)}${entry.url ? ` ${oneLine(entry.url)}` : ''}`,
               )
               .join('\n') || 'No reads yet.';
           await ensureActive(

@@ -17,6 +17,7 @@ import {
 } from './document-fetch-tracker.js';
 import { documentPageFetch, type DocumentPageResult } from './document-page-fetch.js';
 import { registerOptionsSettings } from './options-settings.js';
+import { extractPage } from './page-extraction.js';
 
 registerOptionsSettings();
 
@@ -1187,26 +1188,12 @@ async function snapshot(tabId: number) {
   try {
     const executions = await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => {
-        const html = document.documentElement?.outerHTML || '';
-        const tooLarge =
-          html.length > 32 * 1024 * 1024 ||
-          new TextEncoder().encode(JSON.stringify({ html })).byteLength > 48 * 1024 * 1024;
-        return {
-          url: location.href,
-          title: document.title,
-          html: tooLarge ? '' : html,
-          tooLarge,
-          contentType: document.contentType,
-          scrollHeight: document.documentElement?.scrollHeight || 0,
-          clientHeight: document.documentElement?.clientHeight || 0,
-          feed: Boolean(document.querySelector('[role="feed"]')),
-          canvas: Boolean(document.querySelector('canvas')),
-        };
-      },
+      func: extractPage,
+      args: [{ kind: 'read' }],
     });
     const result = executions[0]?.result;
-    if (!result) throw new Error('The page returned no content. Check the page and try again.');
+    if (!result || result.html === undefined)
+      throw new Error('The page returned no content. Check the page and try again.');
     if (result.tooLarge)
       throw Object.assign(
         new Error('The page is too large to read. Use a narrower query or a screenshot instead.'),
@@ -1270,65 +1257,10 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
   try {
     const executions = await chrome.scripting.executeScript({
       target: { tabId },
-      func: (value: {
-        selector: string;
-        html: boolean;
-        limit: number;
-        maxValueChars: number;
-        offset: number;
-      }) => {
-        const nodes = document.querySelectorAll(value.selector);
-        const count = Math.min(nodes.length, value.limit);
-        const values: string[] = [];
-        let position = 0;
-        let output = '';
-        let hasMore = false;
-        for (let index = 0; index < count; index++) {
-          const node = nodes[index];
-          const raw = value.html
-            ? node.outerHTML
-            : typeof (node as HTMLElement).innerText === 'string'
-              ? (node as HTMLElement).innerText
-              : node.textContent || '';
-          // Redact the whole element before a chunk can split a URL or its credentials.
-          const text = raw
-            .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-            .replace(/(https?:\/\/|(?<!:)\/\/)[^/\s?#<>]*@/gi, '$1')
-            .replace(/https?:\/\/[^\s<>"']+/gi, (candidate) => {
-              try {
-                const parsed = new URL(candidate);
-                if (!parsed.username && !parsed.password) return candidate;
-                parsed.username = '';
-                parsed.password = '';
-                return parsed.toString();
-              } catch {
-                return candidate;
-              }
-            });
-          const numbered = `${index ? '\n\n' : ''}${index + 1}. ${text}`;
-          const end = position + numbered.length;
-          if (value.offset < end) {
-            const start = Math.max(0, value.offset - position);
-            let take = Math.min(numbered.length - start, value.maxValueChars - output.length);
-            const last = numbered.charCodeAt(start + take - 1);
-            if (last >= 0xd800 && last <= 0xdbff && start + take < numbered.length) take--;
-            output += numbered.slice(start, start + take);
-            hasMore = start + take < numbered.length || index + 1 < count;
-            if (hasMore && output.length >= value.maxValueChars - 1) break;
-          }
-          if (value.offset === 0 && end <= value.maxValueChars) values.push(text);
-          position = end;
-        }
-        return {
-          url: location.href,
-          text: output,
-          hasMore,
-          values: value.offset === 0 && !hasMore ? values : undefined,
-          outOfRange: !output && value.offset > position,
-        };
-      },
+      func: extractPage,
       args: [
         {
+          kind: 'query',
           selector,
           html,
           limit: Math.max(1, Math.min(100, limit)),
@@ -1337,10 +1269,8 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
         },
       ],
     });
-    const result = executions[0]?.result as
-      | { url?: string; values?: string[]; text?: string; hasMore?: boolean; outOfRange?: boolean }
-      | undefined;
-    if (!result)
+    const result = executions[0]?.result;
+    if (!result || result.text === undefined)
       throw Object.assign(new Error('The page returned no query results.'), { code: 'UNREADABLE' });
     assertTabAllowed(result || {}, await denyPatterns());
     await verifyReadTab(tabId, result.url || tab.url);

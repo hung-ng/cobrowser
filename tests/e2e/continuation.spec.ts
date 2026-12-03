@@ -334,6 +334,7 @@ test.describe('public continuations', () => {
       URL,
       TextEncoder,
       Uint8Array,
+      NodeFilter: { SHOW_ELEMENT: 1 },
       crypto: webcrypto,
       setTimeout: (callback: () => void, delay: number) => {
         const timer = setTimeout(callback, delay);
@@ -396,6 +397,8 @@ test.describe('public continuations', () => {
                 htmlForTab.get(target.tabId) ||
                 `<html><body><article><p>${plain}</p></article></body></html>`,
             },
+            // These synthetic snapshots contain no password inputs.
+            createNodeIterator: () => ({ nextNode: () => null }),
             querySelector: () => null,
             querySelectorAll: (selector: string) => {
               const values =

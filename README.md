@@ -60,11 +60,15 @@ Copy the full continuation command. Its `--browser` option keeps the follow-up o
 
 Query continuations use `--offset` to resume within the numbered output. Each query reads the live page again, so content changes can shift that offset.
 
+`log` shows recent reads from the selected browser.
+
 Use `--` before literal arguments that look like flags. Put options such as `--json` and `--max-chars` before that separator.
 
 For an option value that starts with `--`, use the equals form, such as `cobrowser tabs --match=--help`.
 
 Private sites from the default denylist stay inside the browser. Edit the list in the extension options page. The popup also has a pause switch. A paused browser rejects every request until it is resumed.
+
+HTML snapshots and `query --html` omit password fields' `value` attributes.
 
 Read-only `webRequest` tracking checks every redirect in PDF and Google export fetches. Each fetch sends a fresh identifier in `Accept` that servers can see. Sites using `Vary: Accept` may fetch again instead of reusing their cache. Denied content stays inside the extension, though the browser may already have contacted a denied redirect host.
 

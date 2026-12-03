@@ -51,7 +51,9 @@ function jsonOutput(result: any, maxChars: number): string {
   if (result?.data !== undefined) {
     const withoutData = { ...result };
     delete withoutData.data;
-    const compact = JSON.stringify(withoutData, null, 2);
+    const pretty = JSON.stringify(withoutData, null, 2);
+    if (pretty.length <= maxChars) return pretty;
+    const compact = JSON.stringify(withoutData);
     if (compact.length <= maxChars) return compact;
     result = withoutData;
   }

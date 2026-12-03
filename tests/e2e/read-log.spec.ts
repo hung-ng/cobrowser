@@ -36,12 +36,13 @@ fsp.rename = async (source, target) => {
 };
 `;
 
-test('rotating the shared read log keeps recent records from both browsers', async () => {
+test('rotating the shared read log keeps records available to the browser that saved them', async () => {
   const home = await mkdtemp('/tmp/cb-read-log-');
   const preload = path.join(home, 'pause-rotation.mjs');
   const env = { ...process.env, COBROWSER_HOME: home };
   const helpers: { child: ChildProcess; closed: Promise<unknown> }[] = [];
   const requests: Promise<unknown>[] = [];
+  const guards: { browser: string; urls: string[] }[] = [];
   const release = (browser: string) => writeFile(path.join(home, `${browser}.release`), '');
   const exists = (file: string) =>
     access(path.join(home, file)).then(
@@ -78,9 +79,12 @@ test('rotating the shared read log keeps recent records from both browsers', asy
         id?: number;
         method?: string;
         event?: string;
+        params?: { urls?: string[] };
       }[]) {
         if (message.event === 'hello_ack') connected = true;
         if (message.id === undefined) continue;
+        if (message.method === 'guard' && message.params?.urls?.length)
+          guards.push({ browser, urls: message.params.urls });
         const result = replies[message.method ?? ''];
         child.stdin.write(encodeFrame({ id: message.id, ok: result !== undefined, result }));
       }
@@ -102,19 +106,21 @@ test('rotating the shared read log keeps recent records from both browsers', asy
   try {
     await mkdir(path.join(home, 'logs'));
     await writeFile(preload, pauseRotation);
-    const prior = JSON.stringify({
+    const prior = {
       time: '2026-01-01T00:00:00.000Z',
-      browser: 'chrome',
       agent: 'fixture',
       command: 'selection',
-      tabId: 99,
-      url: 'https://example.test/prior',
       chars: 12,
-    });
-    const line = `${prior}\n`;
+    };
+    const line = `${JSON.stringify({ ...prior, browser: 'chrome', tabId: 99, url: 'https://example.test/prior-chrome' })}\n`;
+    const otherLines = [
+      { ...prior, browser: 'brave', tabId: 98, url: 'https://example.test/prior-brave' },
+      { ...prior, tabId: 97, url: 'https://example.test/unattributed' },
+      { ...prior, browser: 'chrome\n', tabId: 96, url: 'https://example.test/malformed-browser' },
+    ].map((entry) => `${JSON.stringify(entry)}\n`);
     await writeFile(
       path.join(home, 'logs/reads.jsonl'),
-      line.repeat(Math.ceil(5_000_001 / Buffer.byteLength(line))),
+      line.repeat(Math.ceil(5_000_001 / Buffer.byteLength(line))) + otherLines.join(''),
     );
     await Promise.all([start('chrome', 10), start('brave', 11)]);
 
@@ -128,14 +134,31 @@ test('rotating the shared read log keeps recent records from both browsers', asy
     await release('brave');
     expect(await brave).toMatchObject({ ok: true });
 
-    expect(await run('chrome', 'log', '--limit', '3')).toMatchObject({
+    guards.length = 0;
+    expect(await run('chrome', 'log', '--limit', '2')).toMatchObject({
       ok: true,
       data: [
-        { browser: 'brave', tabId: 11 },
         { browser: 'chrome', tabId: 10 },
         { browser: 'chrome', tabId: 99 },
       ],
     });
+    expect(await run('brave', 'log', '--limit', '2')).toMatchObject({
+      ok: true,
+      data: [
+        { browser: 'brave', tabId: 11 },
+        { browser: 'brave', tabId: 98 },
+      ],
+    });
+    expect(guards).toEqual([
+      {
+        browser: 'chrome',
+        urls: ['https://example.test/chrome', 'https://example.test/prior-chrome'],
+      },
+      {
+        browser: 'brave',
+        urls: ['https://example.test/brave', 'https://example.test/prior-brave'],
+      },
+    ]);
   } finally {
     await Promise.allSettled([release('chrome'), release('brave')]);
     for (const { child } of helpers) if (child.exitCode === null) child.kill('SIGKILL');
