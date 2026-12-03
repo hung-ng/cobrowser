@@ -487,7 +487,9 @@ export async function runMcp(browser?: string): Promise<void> {
       const maxChars = requestedMaxChars(args);
       const envelopeLength = toolTextResponse(request.id, '').length;
       if (envelopeLength > maxChars) {
-        await send(`${failure(request.id, 'Raise maxChars and retry.', -32602)}\n`);
+        await send(
+          `${boundedFailure(request.id, 'Raise maxChars and retry.', -32602, maxChars)}\n`,
+        );
         return;
       }
       // Reserve the RPC envelope before the helper chooses page boundaries.

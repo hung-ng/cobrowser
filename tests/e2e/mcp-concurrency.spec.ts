@@ -288,17 +288,29 @@ test('MCP bounds active tools while keeping ping and cancellation available', as
   }
 });
 
-test('MCP rejects a cap that cannot fit the original request id before contacting the helper', async () => {
+test('MCP preserves the original request id when the tool response cannot fit the cap', async () => {
   const f = await fixture();
   try {
+    const maxChars = 100;
+    const boundedId = 'request-'.padEnd(30, 'x');
+    f.send(tool(boundedId, 'list_tabs', { maxChars }));
+    const bounded = await f.next((message) => message.id === boundedId);
+    expect(bounded).toEqual({
+      jsonrpc: '2.0',
+      id: boundedId,
+      error: { code: -32602, message: expect.stringContaining('Raise') },
+    });
+    expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(maxChars);
+
     const id = '"'.repeat(40);
-    f.send(tool(id, 'list_tabs', { maxChars: 100 }));
-    const reply = await f.next(() => true);
+    f.send(tool(id, 'list_tabs', { maxChars }));
+    const reply = await f.next((message) => message.id === id);
     expect(reply).toEqual({
       jsonrpc: '2.0',
       id,
       error: { code: -32602, message: 'Raise maxChars and retry.' },
     });
+    expect(JSON.stringify(reply).length).toBeGreaterThan(maxChars);
     expect(f.requests).toHaveLength(0);
     f.send(tool(id, 'list_tabs', { maxChars: 200 }));
     const retried = await f.next((message) => message.result);

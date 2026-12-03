@@ -9,6 +9,7 @@ const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
 const code = 'const message = `alpha\n\n\nomega`;\n\n\nconst literal = "[name](type) a_b *keep*";';
 const ordinary = '<p>Ordinary context words.</p>'.repeat(30);
+const edgeMatch = `${'q'.repeat(197)}🐈`;
 const outlineSource = `https://example.test/outline-source/${'reference-'.repeat(30)}`;
 const exportedCode = [
   '# Root',
@@ -86,7 +87,7 @@ const fixtures: Record<string, string> = {
       `<h1>Quoted code</h1>${html}${ordinary}`,
     ]),
   ),
-  unicode: `<h1>Turkish notes</h1><p>${'İstanbul '.repeat(150)}NEEDLETARGET ${'tail '.repeat(50)}</p><p>${'🐈'.repeat(91)}SCALARMATCH${'🐈'.repeat(100)}</p><p>${'İstanbul '.repeat(150)}ΟΣ ${'tail '.repeat(50)}</p>${ordinary}`,
+  unicode: `<h1>Turkish notes</h1><p>${'İstanbul '.repeat(150)}NEEDLETARGET ${'tail '.repeat(50)}</p><p>${'🐈'.repeat(91)}SCALARMATCH${'🐈'.repeat(100)}</p><p>${'İstanbul '.repeat(150)}ΟΣ ${'tail '.repeat(50)}</p><p>${edgeMatch} and more text</p><p>Several words before ${edgeMatch}</p>${ordinary}`,
   sections:
     '<h1>Costs</h1><p>Plans.</p><h2>Monthly price</h2><p>$10</p><h2>Yearly price</h2><p>$100</p><h3>Cancellation is free</h3><p>Terms.</p><h1>Unselected sibling</h1><p>Other plan.</p>',
   outline: `<h1>Outline root</h1><p>Root intro.</p><h2><del>~</del> Outline child <a href="${outlineSource}">source</a></h2><p>${'content '.repeat(1550)}</p><h1>Outline sibling</h1><p>Sibling only.</p>`,
@@ -470,6 +471,14 @@ test.describe('extraction correctness', () => {
         expect(line.length).toBeLessThanOrEqual(200);
         expect(line).not.toMatch(/[\ud800-\udfff]/u);
       }
+    });
+
+    test(`${seam} keeps a 199-character match at either line edge entirely in view`, async () => {
+      const result = await call(seam, 'find', { id: ids.unicode, query: edgeMatch });
+      expect(result.data.matches).toEqual([
+        { line: `${edgeMatch}…`, section: '1' },
+        { line: `…${edgeMatch}`, section: '1' },
+      ]);
     });
 
     test(`${seam} finds inline code with trailing backslashes and escaped prose ticks`, async () => {

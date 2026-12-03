@@ -192,8 +192,12 @@ function matchBounds(line: string, index: number, length: number): [number, numb
 function excerpt(line: string, start: number, end: number): string {
   if (line.length <= 200) return line;
   let from = Math.max(0, start - Math.min(80, Math.max(0, 198 - (end - start))));
-  let to = Math.min(line.length, from + 198);
-  if (to === line.length) from = Math.max(0, to - 199);
+  let to = from + (from ? 199 : 200);
+  if (to < line.length) to--;
+  else {
+    to = line.length;
+    from = Math.max(0, to - 199);
+  }
   const first = line.charCodeAt(from);
   if (first >= 0xdc00 && first <= 0xdfff) from++;
   const last = line.charCodeAt(to - 1);
