@@ -1167,6 +1167,40 @@ test.describe.serial('core loop', () => {
     );
   });
 
+  test('accepts fractional since filters across the CLI, socket, and MCP', async () => {
+    const page = await context.newPage();
+    try {
+      const href = url('article.test', '/fractional-since');
+      await page.goto(href);
+      const before = await invariant();
+      const filters = { match: 'fractional-since', since: '1.001h' };
+      const socket = await helperRequest('tabs', filters);
+      expect(socket).toMatchObject({ ok: true, data: { tabs: [{ url: href }] } });
+      const [rpc] = await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_tabs', arguments: filters },
+      });
+      const result = await command(
+        '--browser',
+        'chromium',
+        'tabs',
+        '--match',
+        filters.match,
+        '--since',
+        filters.since,
+        '--json',
+      );
+      expect(JSON.parse(result.stdout)).toEqual(socket);
+      expect(rpc.result?.isError).not.toBe(true);
+      expect(rpc.result?.content).toEqual([{ type: 'text', text: socket.text }]);
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+    }
+  });
+
   test('reads outlines, sections and pages', async () => {
     const page = await context.newPage();
     await page.goto(url('long.test', '/long'));

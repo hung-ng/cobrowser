@@ -46,6 +46,12 @@ const quoteFixtures = {
 };
 const fixtures: Record<string, string> = {
   code: `<h1>Code sample</h1><pre><code>${code}</code></pre>${ordinary}`,
+  images:
+    '<h1>Image examples</h1><p><img alt="Release diagram" src="/release(2026).png"></p>' +
+    '<p><img alt="Planning [2026] chart" src="/planning.png"><img alt="" src="/empty.png"></p>' +
+    '<p>Inline <code>![Inline sample](inline.png)</code>.</p>' +
+    '<pre><code>![Fenced sample](fenced.png)</code></pre>' +
+    ordinary,
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
   backticks:
     '<h1>Inline delimiters</h1><p>Use <code>x\\</code> here.</p><p>Keep <code>x\\*</code> literal.</p><p>Prose `<em>styled</em>` stays plain.</p><p>Escaped ` then <code>y\\</code> and <em>styled</em>.</p>' +
@@ -317,6 +323,26 @@ test.describe('extraction correctness', () => {
         expect(result.ok).toBe(true);
         expect(body(result.text)).toContain(`\n${code}\n`);
       }
+    });
+
+    test(`${seam} describes HTML images and preserves image syntax in code`, async () => {
+      for (const options of [{}, { full: true, links: true }]) {
+        const result = await call(seam, 'read', { id: ids.images, ...options });
+        const content = body(result.text);
+        expect(content).toContain('[image: Release diagram]\n');
+        expect(content).toContain('[image: Planning \\[2026\\] chart]\n');
+        expect(content).toContain('![Inline sample](inline.png)');
+        expect(content).toContain('![Fenced sample](fenced.png)');
+        expect(content).not.toMatch(/release\\?\(2026|planning\.png|empty\.png/);
+        expect(content.match(/\[image:/g)).toHaveLength(2);
+      }
+      const alt = await call(seam, 'find', { id: ids.images, query: 'Planning [2026] chart' });
+      expect(alt.data.matches).toEqual([{ line: '[image: Planning [2026] chart]', section: '1' }]);
+      const fenced = await call(seam, 'find', {
+        id: ids.images,
+        query: '![Fenced sample](fenced.png)',
+      });
+      expect(fenced.data.matches).toEqual([{ line: '![Fenced sample](fenced.png)', section: '1' }]);
     });
 
     test(`${seam} searches rendered prose and literal code`, async () => {

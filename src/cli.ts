@@ -10,7 +10,7 @@ import {
   VERSION,
 } from './shared/constants.js';
 import { capContinuationText, capText } from './shared/paging.js';
-import { parseDuration as parseDurationValue } from './shared/duration.js';
+import { parseDuration } from './shared/duration.js';
 import { redactEmbeddedUrls } from './shared/url.js';
 import { runMcp } from './mcp.js';
 import { isSectionNumber } from './shared/sections.js';
@@ -280,8 +280,8 @@ async function main() {
     body.match = takeFlag(args, '--match');
     const since = takeFlag(args, '--since');
     if (since) {
+      validateDuration(since);
       body.since = since;
-      body.sinceMs = parseDuration(since);
     }
     const window = takeFlag(args, '--window');
     if (window) {
@@ -463,9 +463,9 @@ async function main() {
     { code: 'BAD_REQUEST' },
   );
 }
-function parseDuration(value: string): number {
+function validateDuration(value: string): void {
   try {
-    return parseDurationValue(value);
+    parseDuration(value);
   } catch (error) {
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
       code: 'BAD_REQUEST',

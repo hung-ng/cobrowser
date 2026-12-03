@@ -62,11 +62,14 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     codeBlockStyle: 'fenced',
   });
   turndown.use(gfm);
-  let markdown = stripUnsafeControls(turndown.turndown(content).trim());
-  markdown = markdown.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt: string) =>
-    alt ? `[image: ${alt}]` : '',
-  );
-  markdown = redactEmbeddedUrls(stripUnsafeControls(markdown));
+  turndown.addRule('imageDescription', {
+    filter: 'img',
+    replacement: (_content, node) => {
+      const alt = node.getAttribute('alt')?.replace(/\s+/g, ' ').trim();
+      return alt ? `[image: ${turndown.escape(alt)}]` : '';
+    },
+  });
+  const markdown = redactEmbeddedUrls(stripUnsafeControls(turndown.turndown(content).trim()));
   const words = markdown ? markdown.split(/\s+/).length : 0;
   const sections = buildSectionTree(markdown);
   let host = '';

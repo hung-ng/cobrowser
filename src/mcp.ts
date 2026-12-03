@@ -514,17 +514,16 @@ export async function runMcp(browser?: string): Promise<void> {
       const commandArgs = { ...args, responseOverhead };
       let result;
       if (name === 'list_tabs') {
-        const body = { ...commandArgs };
-        if (typeof body.since === 'string') {
+        if (typeof commandArgs.since === 'string') {
           try {
-            body.sinceMs = parseDuration(body.since);
+            parseDuration(commandArgs.since);
           } catch {
             throw Object.assign(new Error('MCP tool argument since has an invalid duration.'), {
               rpcCode: -32602,
             });
           }
         }
-        result = await requestBrowser('tabs', body);
+        result = await requestBrowser('tabs', commandArgs);
       } else if (name === 'read_tab')
         result = await requestBrowser('read', {
           ...commandArgs,

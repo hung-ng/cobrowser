@@ -12,6 +12,7 @@ import { encodeFrame, NativeFrameDecoder } from '../../src/shared/native.js';
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
 const plain = Array.from({ length: 80 }, (_, i) => `token${String(i).padStart(3, '0')}`).join(' ');
+const longPlain = Array.from({ length: 1_601 }, (_, i) => `word${i}`).join(' ');
 const large = 'A'.repeat(50_000) + 'TAIL_MARKER';
 const queryValues = [
   large,
@@ -39,6 +40,7 @@ const htmlForTab = new Map([
   ],
   [46, nestedListHtml],
   [47, `<html><body><p>${plain} --help --json --max-chars</p></body></html>`],
+  [49, `<html><body><p>${longPlain}</p></body></html>`],
 ]);
 let home = '';
 let helper: ChildProcessWithoutNullStreams;
@@ -129,6 +131,17 @@ const tabs = new Map([
       active: false,
       url: 'https://example.test/another-flag',
       title: '--help',
+      status: 'complete',
+    },
+  ],
+  [
+    49,
+    {
+      id: 49,
+      windowId: 1,
+      active: false,
+      url: 'https://example.test/headingless',
+      title: 'Headingless',
       status: 'complete',
     },
   ],
@@ -519,6 +532,26 @@ test.describe('public continuations', () => {
         expect(past.payload.error.code).toBe('BAD_REQUEST');
       }
     }
+  });
+
+  test('keeps the MCP headingless outline page count when reading its pages in the CLI', async () => {
+    const rpc = await mcpRead({ id: 49, maxChars: 1_885 });
+    const { content, next } = splitContinuation(rpc.content[0].text);
+    const pages = rpc.structuredContent.data.pages;
+    expect(pages).toBeGreaterThan(1);
+    expect(content).toContain(`${pages} pages`);
+    let command = next;
+    const bodies: string[] = [];
+    while (command && bodies.length < pages) {
+      const text = await follow(command);
+      const result = splitContinuation(text);
+      bodies.push(result.content.slice(result.content.indexOf('\n\n') + 2));
+      command = result.next;
+    }
+    expect(command).toBeUndefined();
+    expect(bodies.length).toBe(pages);
+    expect(bodies.join('')).toBe(longPlain);
+    expect(next).toMatch(/--page 1 --page-size \d+/);
   });
 
   test('reconstructs a capped short read by running every continuation', async () => {

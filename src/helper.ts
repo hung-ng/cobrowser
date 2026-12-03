@@ -458,6 +458,7 @@ function logCommand(limit: number, maxChars: number, browser?: string): string {
 interface RenderedRead {
   text: string;
   pages?: number;
+  pageSize?: number;
 }
 
 function pagedText(
@@ -547,7 +548,11 @@ function pagedText(
       ),
       pages: fixedPages?.length,
     };
-  return { text: next ? withNext(base, next, cap) : capText(base, cap).text, pages: pages.length };
+  return {
+    text: next ? withNext(base, next, cap) : capText(base, cap).text,
+    pages: pages.length,
+    pageSize: pageParams.pageSize,
+  };
 }
 
 function withNext(text: string, command: string, cap: number): string {
@@ -719,8 +724,9 @@ function formatRead(
     );
   }
 
+  const text = readBody(page.markdown, params);
   const rendered = pagedText(
-    readBody(page.markdown, params),
+    text,
     cap,
     prefix,
     note,
@@ -738,10 +744,16 @@ function formatRead(
   const outline = sectionOutline(page.sections);
   const hasHeadings = page.sections.some((section) => section.level > 0);
   if (!hasHeadings) {
+    const pageSize =
+      rendered.pageSize ??
+      params.pageSize ??
+      (rendered.pages === 1 && !page.pagesAreDocumentPages
+        ? Math.max(1, jsonTextSize(text))
+        : undefined);
     return {
       text: withNext(
         `${prefix}${rendered.pages === undefined ? 'Read a page with a larger character cap.' : `${rendered.pages} pages`}${note ? `\n\n${note}` : ''}`,
-        pageCommand(tab.id, undefined, 1, params, browser),
+        pageCommand(tab.id, undefined, 1, { ...params, pageSize }, browser),
         cap,
       ),
       pages: rendered.pages,
