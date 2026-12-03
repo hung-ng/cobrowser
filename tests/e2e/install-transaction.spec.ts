@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { chromium, test, expect, type Worker } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
@@ -15,6 +15,8 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { CobrowserClient } from '../../src/client.js';
+import { extensionBuildRevision } from '../../src/shared/extension-build.js';
 
 const exec = promisify(execFile);
 const project = path.resolve(import.meta.dirname, '../..');
@@ -51,15 +53,18 @@ test.afterAll(async () => {
   if (sources) await rm(sources, { recursive: true, force: true });
 });
 
+interface CommandResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
 interface Install {
   root: string;
   home: string;
   operaHosts: string;
-  run: (
-    source: string,
-    args: string[],
-    preload?: string,
-  ) => Promise<{ code: number; stdout: string; stderr: string }>;
+  run: (source: string, args: string[], preload?: string) => Promise<CommandResult>;
+  runInstalled: (version: string, args: string[]) => Promise<CommandResult>;
 }
 
 async function withInstall(check: (install: Install) => Promise<void>) {
@@ -77,11 +82,11 @@ async function withInstall(check: (install: Install) => Promise<void>) {
     FORCE_COLOR: undefined,
     NO_COLOR: undefined,
   };
-  const run: Install['run'] = async (source, args, preload) => {
+  const runCli = async (file: string, args: string[], preload?: string): Promise<CommandResult> => {
     try {
       const result = await exec(
         process.execPath,
-        [...(preload ? ['--import', preload] : []), path.join(source, 'dist/cli.js'), ...args],
+        [...(preload ? ['--import', preload] : []), file, ...args],
         { env, cwd: root, timeout: 15_000 },
       );
       return { ...result, code: 0 };
@@ -90,6 +95,10 @@ async function withInstall(check: (install: Install) => Promise<void>) {
       return { code: error.code, stdout: error.stdout || '', stderr: error.stderr || '' };
     }
   };
+  const run: Install['run'] = (source, args, preload) =>
+    runCli(path.join(source, 'dist/cli.js'), args, preload);
+  const runInstalled: Install['runInstalled'] = (version, args) =>
+    runCli(path.join(home, 'runtime', version, 'cli.js'), args);
   try {
     const installed = await run(previousSource, [
       'setup',
@@ -100,7 +109,7 @@ async function withInstall(check: (install: Install) => Promise<void>) {
     ]);
     expect(installed.code, installed.stderr).toBe(0);
     expect(JSON.parse((await run(previousSource, ['doctor', '--json'])).stdout).ok).toBe(true);
-    await check({ root, home, operaHosts, run });
+    await check({ root, home, operaHosts, run, runInstalled });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -368,5 +377,131 @@ test('a successful upgrade updates every configured browser and keeps ESM metada
     expect(JSON.parse((await run(currentSource, ['doctor', '--json'])).stdout).ok).toBe(true);
     expect(await lstat(path.join(home, 'runtime', previousVersion))).toBeDefined();
     expect(Object.keys(await filesUnder(home)).some((file) => file.includes('.cb-'))).toBe(false);
+  });
+});
+
+test('setup upgrades a running installed extension and keeps its saved rules', async () => {
+  await withInstall(async ({ root, home, run, runInstalled }) => {
+    const profile = path.join(root, 'chromium-profile');
+    const install = await run(previousSource, [
+      'setup',
+      '--browser',
+      'chromium',
+      '--native-hosts-dir',
+      path.join(profile, 'NativeMessagingHosts'),
+    ]);
+    expect(install.code, install.stderr).toBe(0);
+    const extension = path.join(home, 'extension');
+    const context = await chromium.launchPersistentContext(profile, {
+      channel: 'chromium',
+      headless: process.env.HEADED !== '1',
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+    });
+    try {
+      const extensions = await context.newPage();
+      await extensions.goto('chrome://extensions');
+      const developerMode = extensions.locator('#devMode');
+      if (!(await developerMode.evaluate((toggle: any) => toggle.checked)))
+        await developerMode.click();
+      await extensions.close();
+
+      const client = new CobrowserClient({
+        home,
+        browser: 'chromium',
+        timeoutMs: 500,
+        responseTimeoutMs: 500,
+      });
+      const priorRevision = extensionBuildRevision(path.join(previousSource, 'dist/extension'));
+      const nextRevision = extensionBuildRevision(path.join(currentSource, 'dist/extension'));
+      expect(priorRevision).toBeTruthy();
+      expect(nextRevision).toBeTruthy();
+      expect(nextRevision).not.toBe(priorRevision);
+      async function expectConnected(version: string, revision: string | undefined) {
+        await expect
+          .poll(() => client.request('status').catch(() => undefined), { timeout: 10_000 })
+          .toMatchObject({
+            ok: true,
+            data: { connected: true, version, extensionRevision: revision },
+          });
+      }
+      await expectConnected(previousVersion, priorRevision);
+      const beforeWorker = context
+        .serviceWorkers()
+        .find((worker) => worker.url().endsWith('/service-worker.js'))!;
+      expect(beforeWorker).toBeDefined();
+
+      await context.route('http://upgrade.test/**', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: '<title>Upgrade fixture</title><body style="min-height:2000px"><p>Installed background content.</p></body>',
+        }),
+      );
+      const background = context.pages()[0] ?? (await context.newPage());
+      const foreground = await context.newPage();
+      await background.goto('http://upgrade.test/article');
+      await foreground.goto('http://upgrade.test/private');
+      await background.evaluate(() => window.scrollTo(0, 125));
+      await foreground.evaluate(() => window.scrollTo(0, 250));
+      await foreground.bringToFront();
+      const denylist = ['upgrade.test/private'];
+      await beforeWorker.evaluate((denylist) => chrome.storage.local.set({ denylist }), denylist);
+
+      const state = async (worker: Worker) => {
+        const browser = await worker.evaluate(async () => ({
+          tabs: (await chrome.tabs.query({}))
+            .map(({ id, windowId, active, highlighted, url }) => ({
+              id,
+              windowId,
+              active,
+              highlighted,
+              url,
+            }))
+            .sort((left, right) => left.id! - right.id!),
+          focused: (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id,
+        }));
+        const scroll = await Promise.all(
+          [background, foreground].map((page) => page.evaluate(() => scrollY)),
+        );
+        return { ...browser, scroll };
+      };
+      const before = await state(beforeWorker);
+      expect(before.scroll).toEqual([125, 250]);
+      const privateTab = before.tabs.find((tab) => tab.url === foreground.url());
+      const articleTab = before.tabs.find((tab) => tab.url === background.url());
+      expect(privateTab).toMatchObject({ active: true });
+      expect(articleTab).toMatchObject({ active: false });
+      const read = (version: string, id: number) =>
+        runInstalled(version, ['--browser', 'chromium', 'read', String(id), '--json']);
+      const deniedBefore = await read(previousVersion, privateTab!.id!);
+      expect(JSON.parse(deniedBefore.stdout)).toMatchObject({
+        ok: false,
+        error: { code: 'DENIED' },
+      });
+      expect(await state(beforeWorker)).toEqual(before);
+
+      const upgrade = await run(currentSource, ['setup', '--browser', 'chromium']);
+      expect(upgrade.code, upgrade.stderr).toBe(0);
+      expect(upgrade.stdout).toContain('chromium helper restart requested');
+      await expectConnected(currentVersion, nextRevision);
+      const afterWorker = context
+        .serviceWorkers()
+        .find((worker) => worker !== beforeWorker && worker.url().endsWith('/service-worker.js'))!;
+      expect(afterWorker).toBeDefined();
+      expect(await state(afterWorker)).toEqual(before);
+      expect(await afterWorker.evaluate(() => chrome.storage.local.get('denylist'))).toEqual({
+        denylist,
+      });
+      const denied = await read(currentVersion, privateTab!.id!);
+      expect(JSON.parse(denied.stdout)).toMatchObject({ ok: false, error: { code: 'DENIED' } });
+      const allowed = await read(currentVersion, articleTab!.id!);
+      expect(allowed.code, allowed.stderr).toBe(0);
+      expect(JSON.parse(allowed.stdout).text).toContain('Installed background content.');
+      expect(await state(afterWorker)).toEqual(before);
+    } finally {
+      await context.close();
+    }
+    await expect
+      .poll(() => lstat(path.join(home, 'run/chromium.sock')).catch(() => undefined))
+      .toBeUndefined();
   });
 });

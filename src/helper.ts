@@ -40,6 +40,7 @@ import { findInMarkdown } from './shared/search.js';
 import { parseDuration } from './shared/duration.js';
 import { shellCommandArg } from './shared/command.js';
 import { redactEmbeddedUrls, redactUrl } from './shared/url.js';
+import { stripUnsafeControls } from './shared/text.js';
 
 interface NativeMessage {
   id?: number;
@@ -768,11 +769,11 @@ function pageData(
   const sectionTitleLimit = params.links ? responseCap(params) : 200;
   return {
     url: safeUrl(page.url),
-    title: oneLine(pdfSafeText(page.title), 200),
+    title: oneLine(stripUnsafeControls(page.title), 200),
     words: page.words,
     sections: flattenSections(page.sections).map(({ number, title, level, words }) => ({
       number,
-      title: oneLine(pdfSafeText(readSectionTitle(title, params)), sectionTitleLimit),
+      title: oneLine(stripUnsafeControls(readSectionTitle(title, params)), sectionTitleLimit),
       level,
       words,
     })),
@@ -785,16 +786,12 @@ function error(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
 }
 
-function pdfSafeText(value: string): string {
-  return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
-}
-
 function safeUrl(value: unknown, maxLength = 2_000): string {
-  return redactUrl(pdfSafeText(String(value ?? '')), maxLength);
+  return redactUrl(stripUnsafeControls(String(value ?? '')), maxLength);
 }
 
 function comparableGuardUrl(value: unknown): string {
-  const text = pdfSafeText(String(value ?? ''));
+  const text = stripUnsafeControls(String(value ?? ''));
   try {
     const parsed = new URL(text);
     parsed.username = '';
@@ -1325,7 +1322,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const text = matches.length
             ? matches
                 .map(
-                  (match, index) => `${index + 1}. [${match.section}] ${pdfSafeText(match.line)}`,
+                  (match, index) =>
+                    `${index + 1}. [${match.section}] ${stripUnsafeControls(match.line)}`,
                 )
                 .join('\n')
             : `No matches for ${JSON.stringify(query)}.`;
@@ -1391,7 +1389,9 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           );
           assertRequestActive();
           const values = Array.isArray(result?.values)
-            ? result.values.map((value: unknown) => redactEmbeddedUrls(pdfSafeText(String(value))))
+            ? result.values.map((value: unknown) =>
+                redactEmbeddedUrls(stripUnsafeControls(String(value))),
+              )
             : undefined;
           const output =
             typeof result?.text === 'string'
@@ -1496,7 +1496,9 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           );
           assertRequestActive();
           const text = redactEmbeddedUrls(
-            pdfSafeText(typeof result.text === 'string' ? result.text : '(no text is selected)'),
+            stripUnsafeControls(
+              typeof result.text === 'string' ? result.text : '(no text is selected)',
+            ),
           );
           const safeResult = {
             tabId:

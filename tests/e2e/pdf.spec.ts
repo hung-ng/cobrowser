@@ -286,7 +286,7 @@ test('reads distinct XYZ bookmark bodies on one physical page', async ({ pdf }) 
     [{ streams: ['BT /F1 12 Tf 72 720 Td (First ) Tj (body) Tj 0 -300 Td (Second body) Tj ET'] }],
     [
       { title: 'First title', page: 0, top: 720 },
-      { title: 'Second title', page: 0, top: 420, action: true },
+      { title: 'Second title', page: 0, top: 420, action: true, indirectDestination: true },
     ],
   );
   const first = await pdf.request('read', { id, section: '1' });

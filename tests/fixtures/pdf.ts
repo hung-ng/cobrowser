@@ -5,6 +5,7 @@ export interface PdfOutlineFixture {
   page: number;
   top?: number;
   action?: boolean;
+  indirectDestination?: boolean;
 }
 
 export interface PdfPageFixture {
@@ -55,14 +56,20 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
   }
   if (outline.length) {
     const firstId = nextId;
+    nextId += outline.length;
     objects.set(
       3,
       `<< /Type /Outlines /First ${firstId} 0 R /Last ${firstId + outline.length - 1} 0 R /Count ${outline.length} >>`,
     );
     for (const [index, entry] of outline.entries()) {
-      const destination = `[${pageIds[entry.page]} 0 R ${entry.top === undefined ? '/Fit' : `/XYZ 72 ${entry.top} null`}]`;
+      let destination = `[${pageIds[entry.page]} 0 R ${entry.top === undefined ? '/Fit' : `/XYZ 72 ${entry.top} null`}]`;
+      if (entry.indirectDestination) {
+        const destinationId = nextId++;
+        objects.set(destinationId, destination);
+        destination = `${destinationId} 0 R`;
+      }
       objects.set(
-        nextId++,
+        firstId + index,
         `<< /Title ${pdfLiteralText(entry.title)} /Parent 3 0 R ${entry.action ? `/A << /S /GoTo /D ${destination} >>` : `/Dest ${destination}`}${index + 1 < outline.length ? ` /Next ${firstId + index + 1} 0 R` : ''} >>`,
       );
     }
