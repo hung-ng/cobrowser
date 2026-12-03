@@ -45,6 +45,7 @@ export function browserHostDirectory(
   browser: SupportedBrowser,
   homeDirectory = userHome(),
   platform: NodeJS.Platform = process.platform,
+  environment = process.env,
 ): string {
   if (platform === 'darwin') {
     if (browser === 'arc')
@@ -69,7 +70,17 @@ export function browserHostDirectory(
     edge: 'microsoft-edge',
     vivaldi: 'vivaldi',
   }[browser as Exclude<SupportedBrowser, 'arc'>];
-  return path.join(homeDirectory, `.config/${configDir}/NativeMessagingHosts`);
+  const override =
+    platform === 'linux' && (browser === 'chrome' || browser === 'chromium')
+      ? [environment.CHROME_CONFIG_HOME, environment.XDG_CONFIG_HOME].find(
+          (directory) => directory && path.isAbsolute(directory),
+        )
+      : undefined;
+  return path.join(
+    override ?? path.join(homeDirectory, '.config'),
+    configDir,
+    'NativeMessagingHosts',
+  );
 }
 
 export function detectBrowsers(): SupportedBrowser[] {
@@ -145,17 +156,26 @@ export function isCobrowserSkill(file: string): boolean {
   }
 }
 
+function explicitNativeHostBrowsers(value: unknown): Set<string> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return new Set(
+    value
+      .filter(
+        (browser): browser is string => typeof browser === 'string' && isSimpleBrowserName(browser),
+      )
+      .map((browser) => browser.toLowerCase()),
+  );
+}
+
 function configuredNativeHostBrowsers(root: string): Set<string> {
   try {
     const parsed = JSON.parse(fs.readFileSync(setupConfigPath(root), 'utf8')) as {
       nativeHosts?: unknown;
       configuredBrowsers?: unknown;
     };
+    const explicit = explicitNativeHostBrowsers(parsed.configuredBrowsers);
+    if (explicit) return explicit;
     const configured = new Set<string>();
-    if (Array.isArray(parsed.configuredBrowsers))
-      for (const browser of parsed.configuredBrowsers)
-        if (typeof browser === 'string' && isSimpleBrowserName(browser))
-          configured.add(browser.toLowerCase());
     if (!Array.isArray(parsed.nativeHosts)) return configured;
     for (const browser of parsed.nativeHosts.flatMap((value) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
@@ -214,7 +234,9 @@ function nativeHostRecords(root: string): NativeHostRecord[] {
   try {
     const parsed = JSON.parse(fs.readFileSync(setupConfigPath(root), 'utf8')) as {
       nativeHosts?: unknown;
+      configuredBrowsers?: unknown;
     };
+    const configured = explicitNativeHostBrowsers(parsed.configuredBrowsers);
     if (Array.isArray(parsed.nativeHosts))
       for (const value of parsed.nativeHosts) {
         if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
@@ -223,6 +245,7 @@ function nativeHostRecords(root: string): NativeHostRecord[] {
         if (
           typeof browser === 'string' &&
           isSimpleBrowserName(browser) &&
+          (!configured || configured.has(browser.toLowerCase())) &&
           typeof directory === 'string' &&
           path.isAbsolute(directory)
         )

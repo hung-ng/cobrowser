@@ -24,6 +24,8 @@ cobrowser setup --browser opera --native-hosts-dir "$HOME/Library/Application Su
 
 Setup remembers that directory. Later repairs can use `cobrowser setup --browser opera`. A failed upgrade restores the prior installation. If restoration fails, setup keeps recovery copies and prints their paths.
 
+On Linux, setup uses the first absolute path set in `CHROME_CONFIG_HOME` or `XDG_CONFIG_HOME` as the default configuration root for Chrome and Chromium. A saved native host directory takes precedence.
+
 Setup resolves a symlink in `COBROWSER_HOME` before registering the helper and MCP server. Keep the symlink if the resolved path is too long for a Unix socket.
 
 When setup confirms the running extension matches its files, it restarts only the helper and keeps settings tabs open.
@@ -49,7 +51,7 @@ cobrowser --version
 
 Long pages return an outline first. Use the command in the response to read one section or page. Browser content has a character cap. Follow the continuation command for more content, or raise the cap when the command itself cannot fit.
 
-Copy the full continuation command, including `--page-size` when present. It keeps page boundaries stable if you change the character cap or switch between the CLI and MCP.
+Copy the full continuation command. Its `--browser` option keeps the follow-up on the same browser, and `--page-size` keeps page boundaries stable if you change the character cap or switch between the CLI and MCP.
 
 Query continuations use `--offset` to resume within the numbered output. Each query reads the live page again, so content changes can shift that offset.
 

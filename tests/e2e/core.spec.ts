@@ -639,7 +639,7 @@ test.describe.serial('core loop', () => {
           );
           expect(rows.length).toBeGreaterThan(0);
           seen.push(...rows);
-          const next = /more: cobrowser tabs .*--offset (\d+)/.exec(text);
+          const next = /more: cobrowser --browser chromium tabs .*--offset (\d+)/.exec(text);
           if (!next) break;
           expect(Number(next[1])).toBe(offset + rows.length);
           offset = Number(next[1]);
@@ -1160,7 +1160,7 @@ test.describe.serial('core loop', () => {
         ).stdout,
       );
       expect(first.data.tabs).toMatchObject([{ url: newerUrl }]);
-      const continuation = /\n\nmore: cobrowser tabs (.+)$/.exec(first.text)?.[1];
+      const continuation = /\n\nmore: cobrowser (.+)$/.exec(first.text)?.[1];
       expect(continuation).toBeDefined();
       otherWindowId = await (
         await worker()
@@ -1174,10 +1174,7 @@ test.describe.serial('core loop', () => {
       expect(otherWindowId).toBeDefined();
       expect(otherWindowId).not.toBe(originalWindowId);
       await expect.poll(async () => (await invariant()).focusedWindowId).toBe(otherWindowId);
-      const second = JSON.parse(
-        (await command('--browser', 'chromium', 'tabs', ...continuation!.split(' '), '--json'))
-          .stdout,
-      );
+      const second = JSON.parse((await command(...continuation!.split(' '), '--json')).stdout);
       expect(second.data.tabs).toMatchObject([{ url: olderUrl, windowId: originalWindowId }]);
     } finally {
       if (otherWindowId !== undefined)
@@ -1204,7 +1201,7 @@ test.describe.serial('core loop', () => {
       '1',
     );
     expect(filteredPage.stdout).toContain(
-      'more: cobrowser tabs --match article --limit 1 --offset 1',
+      'more: cobrowser --browser chromium tabs --match article --limit 1 --offset 1',
     );
     const recent = await command('--browser', 'chromium', 'tabs', '--since', '30m');
     expect(recent.stdout).toContain('feed.test');
@@ -1213,9 +1210,11 @@ test.describe.serial('core loop', () => {
     const active = await command('--browser', 'chromium', 'tabs', '--window', 'front', '--active');
     expect(active.stdout).toContain('feed.test');
     const limited = await command('--browser', 'chromium', 'tabs', '--limit', '1');
-    expect(limited.stdout).toContain('more: cobrowser tabs --limit 1 --offset 1');
+    expect(limited.stdout).toContain(
+      'more: cobrowser --browser chromium tabs --limit 1 --offset 1',
+    );
     const offset = await command('--browser', 'chromium', 'tabs', '--limit', '1', '--offset', '1');
-    expect(offset.stdout).not.toContain('more: cobrowser tabs --offset 0');
+    expect(offset.stdout).not.toContain('more: cobrowser --browser chromium tabs --offset 0');
     const ordered = await command('--browser', 'chromium', 'tabs', '--limit', '2');
     expect(ordered.stdout.indexOf('feed.test')).toBeLessThan(
       ordered.stdout.indexOf('article.test'),
@@ -1315,7 +1314,7 @@ test.describe.serial('core loop', () => {
     expect(id).toBeTruthy();
     expect(secondId).toBeTruthy();
     const outline = await command('--browser', 'chromium', 'read', id!);
-    expect(outline.stdout).toContain('next: cobrowser read');
+    expect(outline.stdout).toContain('next: cobrowser --browser chromium read');
     const section = await command('--browser', 'chromium', 'read', id!, '--section', '0');
     expect(section.stdout).toContain('Long article paragraph');
     const sectionPage = await command(
@@ -1334,7 +1333,7 @@ test.describe.serial('core loop', () => {
     expect(sectionPage.stdout.length).toBeLessThanOrEqual(900);
     expect(sectionPage.stdout).toMatch(
       new RegExp(
-        `next: cobrowser read ${id} --section 0 --page 3 --page-size \\d+ --max-chars 900`,
+        `next: cobrowser --browser chromium read ${id} --section 0 --page 3 --page-size \\d+ --max-chars 900`,
       ),
     );
     const combined = await command(
@@ -1350,7 +1349,7 @@ test.describe.serial('core loop', () => {
     );
     expect(combined.stdout).toMatch(
       new RegExp(
-        `next: cobrowser read ${id}(?: --section 0 --page 2 --page-size \\d+ --max-chars 900| ${secondId} --section 0 --max-chars 1800)`,
+        `next: cobrowser --browser chromium read ${id}(?: --section 0 --page 2 --page-size \\d+ --max-chars 900| ${secondId} --section 0 --max-chars 1800)`,
       ),
     );
     const pageOne = await command(
@@ -2044,7 +2043,7 @@ test.describe.serial('core loop', () => {
     expect(id).toBeTruthy();
     const outline = await command('--browser', 'chromium', 'read', id!, '--max-chars', '800');
     expect(outline.stdout).toMatch(/\d+ pages/);
-    expect(outline.stdout).toContain(`next: cobrowser read ${id} --page 1`);
+    expect(outline.stdout).toContain(`next: cobrowser --browser chromium read ${id} --page 1`);
   });
 
   test('stops a multi-tab read when the shared cap is reached', async () => {
@@ -2069,8 +2068,8 @@ test.describe.serial('core loop', () => {
       '--max-chars',
       '500',
     );
-    expect(result.stdout).toContain(`next: cobrowser read ${firstId}`);
-    expect(result.stdout).toContain(`also: cobrowser read ${secondId}`);
+    expect(result.stdout).toContain(`next: cobrowser --browser chromium read ${firstId}`);
+    expect(result.stdout).toContain(`also: cobrowser --browser chromium read ${secondId}`);
     const after = (await readFile(readsLog, 'utf8')).trim();
     const newEntries = after
       .slice(before.length)

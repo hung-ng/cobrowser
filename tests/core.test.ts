@@ -904,6 +904,27 @@ describe('setup files', () => {
     }
   });
 
+  it('uses the Chromium configuration root on Linux when one is set', () => {
+    const environment = { CHROME_CONFIG_HOME: '/chrome-config', XDG_CONFIG_HOME: '/xdg-config' };
+    expect(browserHostDirectory('chrome', '/home/test', 'linux', environment)).toBe(
+      '/chrome-config/google-chrome/NativeMessagingHosts',
+    );
+    expect(
+      browserHostDirectory('chromium', '/home/test', 'linux', {
+        ...environment,
+        CHROME_CONFIG_HOME: '',
+      }),
+    ).toBe('/xdg-config/chromium/NativeMessagingHosts');
+    expect(
+      browserHostDirectory('chrome', '/home/test', 'linux', {
+        XDG_CONFIG_HOME: 'relative-config',
+      }),
+    ).toBe('/home/test/.config/google-chrome/NativeMessagingHosts');
+    expect(browserHostDirectory('chrome', '/home/test', 'darwin', environment)).toBe(
+      '/home/test/Library/Application Support/Google/Chrome/NativeMessagingHosts',
+    );
+  });
+
   it('generates stable native host files for both desktop layouts', () => {
     expect(browserHostDirectory('chrome', '/home/test', 'darwin')).toBe(
       '/home/test/Library/Application Support/Google/Chrome/NativeMessagingHosts',

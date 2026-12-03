@@ -348,19 +348,8 @@ function commandArg(value: unknown): string {
   return shellCommandArg(value);
 }
 
-function commandPrefix(browser?: string): string[] {
-  return browser ? ['cobrowser', '--browser', browser] : ['cobrowser'];
-}
-
-function continuationBrowser(home: string, browser: string): string | undefined {
-  try {
-    const sockets = fs
-      .readdirSync(path.join(home, 'run'))
-      .filter((name) => name.endsWith('.sock') && SIMPLE_BROWSER_NAME.test(name.slice(0, -5)));
-    return sockets.length > 1 ? browser : undefined;
-  } catch {
-    return undefined;
-  }
+function commandPrefix(browser: string): string[] {
+  return ['cobrowser', '--browser', browser];
 }
 
 function pageCommand(
@@ -368,12 +357,12 @@ function pageCommand(
   section: string | undefined,
   page: number,
   params: RequestBody,
-  browser?: string,
+  browser: string,
 ): string {
   return readCommand([tabId], { ...params, section, page }, browser);
 }
 
-function readCommand(tabIds: number[], params: RequestBody, browser?: string): string {
+function readCommand(tabIds: number[], params: RequestBody, browser: string): string {
   const args = [...commandPrefix(browser), 'read', ...tabIds.map(String)];
   if (params.section !== undefined) args.push('--section', commandArg(params.section));
   if (params.page !== undefined) args.push('--page', commandArg(params.page));
@@ -384,7 +373,7 @@ function readCommand(tabIds: number[], params: RequestBody, browser?: string): s
   return args.join(' ');
 }
 
-function tabsCommand(offset: number, params: RequestBody, browser?: string): string {
+function tabsCommand(offset: number, params: RequestBody, browser: string): string {
   const args = [...commandPrefix(browser), 'tabs'];
   if (params.match) {
     const match = commandArg(params.match);
@@ -405,7 +394,7 @@ function continuationMaxChars(maxChars: number): number {
   return Math.min(Number.MAX_SAFE_INTEGER, Math.max(maxChars + 1, maxChars * 2));
 }
 
-function findCommand(tabId: number, query: string, maxChars: number, browser?: string): string {
+function findCommand(tabId: number, query: string, maxChars: number, browser: string): string {
   return [
     ...commandPrefix(browser),
     'find',
@@ -422,7 +411,7 @@ function queryCommand(
   selector: string,
   params: RequestBody,
   maxChars: number,
-  browser?: string,
+  browser: string,
 ): string {
   const args = [...commandPrefix(browser), 'query', String(tabId), commandArg(selector)];
   if (params.html) args.push('--html');
@@ -432,14 +421,14 @@ function queryCommand(
   return args.join(' ');
 }
 
-function selectionCommand(tabId: number | undefined, maxChars: number, browser?: string): string {
+function selectionCommand(tabId: number | undefined, maxChars: number, browser: string): string {
   const args = [...commandPrefix(browser), 'selection'];
   if (tabId !== undefined) args.push(String(tabId));
   args.push('--max-chars', String(continuationMaxChars(maxChars)));
   return args.join(' ');
 }
 
-function logCommand(limit: number, maxChars: number, browser?: string): string {
+function logCommand(limit: number, maxChars: number, browser: string): string {
   return `${[...commandPrefix(browser), 'log', '--limit', String(limit)].join(' ')} --max-chars ${continuationMaxChars(maxChars)}`;
 }
 
@@ -469,8 +458,8 @@ function pagedText(
   tabId: number,
   section: string | undefined,
   params: RequestBody,
-  pageNumber?: number,
-  browser?: string,
+  pageNumber: number | undefined,
+  browser: string,
   documentPages?: string[],
 ): RenderedRead {
   const cap = responseBudget.available;
@@ -679,8 +668,8 @@ function formatRead(
   tab: TabInfo,
   page: ConvertedPage,
   params: RequestBody,
-  note = page.note || '',
-  browser?: string,
+  note: string,
+  browser: string,
 ): RenderedRead {
   const sections = flattenSections(page.sections);
   const sectionCount = sections.some((section) => section.level > 0) ? sections.length : 0;
@@ -972,7 +961,6 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             },
           });
         const command = request.url.slice('/v1/'.length).split('?')[0];
-        const commandBrowser = continuationBrowser(home, browser);
         const assertRequestActive = () => {
           if (requestAborted || response.destroyed)
             throw error('BROWSER_OFFLINE', 'The client closed the request.');
@@ -1094,9 +1082,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const render = () => {
             const end = offset + visible.length;
             const next =
-              end < selected.length
-                ? tabsCommand(end, continuationParams, commandBrowser)
-                : undefined;
+              end < selected.length ? tabsCommand(end, continuationParams, browser) : undefined;
             return (
               [
                 ...visible.map(formatTabLine),
@@ -1118,7 +1104,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   ...continuationParams,
                   maxChars: continuationMaxChars(maxCharsFor(body.maxChars)),
                 },
-                commandBrowser,
+                browser,
               ),
               budget,
             );
@@ -1241,7 +1227,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             documentEpoch,
             reloaded,
             note,
-            rendered: render ? formatRead(tab, page, body, note, commandBrowser) : undefined,
+            rendered: render ? formatRead(tab, page, body, note, browser) : undefined,
           };
         };
         if (command === 'read') {
@@ -1274,14 +1260,14 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           let remaining: string | undefined;
           for (let index = 0; index < ids.length; index++) {
             if (nextCommand) {
-              remaining = readCommand(ids.slice(index), body, commandBrowser);
+              remaining = readCommand(ids.slice(index), body, browser);
               break;
             }
             const item = await readOne(ids[index], body.full === true, true);
             const rendered = item.rendered!;
             const candidate = text ? `${text}\n\n${rendered.text}` : rendered.text;
             if (jsonTextSize(candidate) > textCap) {
-              remaining = readCommand(ids.slice(index), body, commandBrowser);
+              remaining = readCommand(ids.slice(index), body, browser);
               break;
             }
             // Keep only response metadata after each converted page is rendered.
@@ -1305,7 +1291,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 readCommand(
                   ids,
                   { ...body, maxChars: continuationMaxChars(maxCharsFor(body.maxChars)) },
-                  commandBrowser,
+                  browser,
                 ),
                 budget,
               );
@@ -1378,7 +1364,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 text: capText(
                   text,
                   textCap,
-                  findCommand(id, query, maxChars, commandBrowser),
+                  findCommand(id, query, maxChars, browser),
                   'next',
                   overhead,
                 ).text,
@@ -1436,7 +1422,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
               selector,
               { ...body, html, offset: Number.MAX_SAFE_INTEGER },
               maxChars,
-              commandBrowser,
+              browser,
             );
             const fragmentBudget = budget.available - jsonTextSize(`\n\nnext: ${reserve}`);
             const fragment = capText(output, Math.max(0, fragmentBudget)).text;
@@ -1449,7 +1435,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   selector,
                   { ...body, html, offset: nextOffset },
                   maxChars,
-                  commandBrowser,
+                  browser,
                 ),
                 budget,
               );
@@ -1461,7 +1447,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   selector,
                   { ...body, html, offset },
                   continuationMaxChars(maxChars),
-                  commandBrowser,
+                  browser,
                 ),
                 budget,
               );
@@ -1576,7 +1562,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 text: capText(
                   text,
                   textCap,
-                  selectionCommand(safeResult.tabId, maxChars, commandBrowser),
+                  selectionCommand(safeResult.tabId, maxChars, browser),
                   'next',
                   overhead,
                 ).text,
@@ -1695,13 +1681,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             capResponse(
               {
                 ok: true,
-                text: capText(
-                  text,
-                  textCap,
-                  logCommand(limit, maxChars, commandBrowser),
-                  'next',
-                  overhead,
-                ).text,
+                text: capText(text, textCap, logCommand(limit, maxChars, browser), 'next', overhead)
+                  .text,
                 data: entries,
               },
               responseCap(body),

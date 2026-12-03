@@ -77,6 +77,40 @@ test('setup discovers browsers in the user Applications directory on macOS', asy
   });
 });
 
+test('setup finds and remembers the Chrome and Chromium configuration roots on Linux', async () => {
+  test.skip(process.platform !== 'linux', 'These configuration overrides are Linux-specific.');
+  await withInstall(async ({ root, home, env, run }) => {
+    delete env.CHROME_CONFIG_HOME;
+    delete env.XDG_CONFIG_HOME;
+    expect((await run('setup', '--browser', 'brave')).code).toBe(0);
+    const config = path.join(root, 'chrome-config');
+    env.CHROME_CONFIG_HOME = config;
+    env.XDG_CONFIG_HOME = path.join(root, 'xdg-config');
+    expect((await run('doctor', '--json')).code).toBe(0);
+    const chrome = path.join(config, 'google-chrome/NativeMessagingHosts/cobrowser.json');
+    const chromium = path.join(config, 'chromium/NativeMessagingHosts/cobrowser.json');
+    await mkdir(path.dirname(chrome), { recursive: true });
+    await mkdir(path.dirname(chromium), { recursive: true });
+    const first = await run('setup');
+    expect(first.code, first.stderr).toBe(0);
+    expect(JSON.parse(await readFile(chrome, 'utf8')).path).toBe(path.join(home, 'hosts/chrome'));
+    expect(JSON.parse(await readFile(chromium, 'utf8')).path).toBe(
+      path.join(home, 'hosts/chromium'),
+    );
+    expect((await run('doctor', '--json')).code).toBe(0);
+
+    await rm(chromium);
+    delete env.CHROME_CONFIG_HOME;
+    expect((await run('doctor', '--json')).code).toBe(1);
+    const repaired = await run('setup', '--browser', 'chromium');
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(JSON.parse(await readFile(chromium, 'utf8')).path).toBe(
+      path.join(home, 'hosts/chromium'),
+    );
+    expect((await run('doctor', '--json')).code).toBe(0);
+  });
+});
+
 test('doctor detects a missing installed extension even when the source build exists', async () => {
   await withInstall(async ({ home, hosts, run }) => {
     expect((await run('setup', '--browser', 'chrome', '--native-hosts-dir', hosts)).code).toBe(0);

@@ -434,6 +434,7 @@ test('setup upgrades a running installed extension and keeps its rules and pause
     }
     const privateUrl = 'http://upgrade.test/private';
     const denylist = ['upgrade.test/private'];
+    let continuation: string[] = [];
     const context = await launch();
     try {
       const extensions = await context.newPage();
@@ -508,6 +509,20 @@ test('setup upgrades a running installed extension and keeps its rules and pause
       const allowed = await read(currentVersion, articleTab!.id!);
       expect(allowed.code, allowed.stderr).toBe(0);
       expect(JSON.parse(allowed.stdout).text).toContain('Installed background content.');
+      const paged = await runInstalled(currentVersion, [
+        '--browser',
+        'chromium',
+        'read',
+        String(articleTab!.id),
+        '--full',
+        '--page-size',
+        '10',
+        '--json',
+      ]);
+      expect(paged.code, paged.stderr).toBe(0);
+      const next = /\n\nnext: cobrowser (.+)$/.exec(JSON.parse(paged.stdout).text)?.[1];
+      expect(next).toBeDefined();
+      continuation = next!.split(' ');
       expect(await state(afterWorker)).toEqual(before);
 
       const options = await context.newPage();
@@ -538,6 +553,26 @@ test('setup upgrades a running installed extension and keeps its rules and pause
       await context.close();
     }
     await expectSocketRemoved();
+
+    let alternateReads = 0;
+    const alternate = http.createServer((_request, response) => {
+      alternateReads++;
+      response.end(JSON.stringify({ ok: true, text: 'Alternate browser content' }));
+    });
+    await new Promise<void>((resolve) =>
+      alternate.listen(path.join(home, 'run/other.sock'), resolve),
+    );
+    try {
+      const offline = await runInstalled(currentVersion, [...continuation, '--json']);
+      expect(offline.code, offline.stdout).toBe(1);
+      expect(JSON.parse(offline.stdout)).toMatchObject({
+        ok: false,
+        error: { code: 'BROWSER_OFFLINE' },
+      });
+      expect(alternateReads).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => alternate.close(() => resolve()));
+    }
 
     const reopened = await launch();
     try {

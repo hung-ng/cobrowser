@@ -47,15 +47,18 @@ export function capText(
   if (size(text) <= maxChars) return { text, truncated: false };
   const suffix = nextCommand ? `\n\n${label}: ${nextCommand}` : '';
   const suffixLength = size(suffix);
-  if (suffixLength > maxChars)
+  if (suffixLength > maxChars) {
+    const minimumCap = suffixLength + responseOverhead;
+    const retryCap = Math.min(Number.MAX_SAFE_INTEGER, minimumCap + 128);
+    const advice =
+      minimumCap > Number.MAX_SAFE_INTEGER
+        ? 'Reduce responseOverhead and retry.'
+        : `Raise maxChars to ${retryCap} and retry.`;
     return {
-      text: boundedPrefix(
-        `Raise maxChars to ${suffixLength + responseOverhead + 128} and retry.`,
-        Math.max(0, maxChars),
-        size,
-      ),
+      text: boundedPrefix(advice, Math.max(0, maxChars), size),
       truncated: true,
     };
+  }
   const take = Math.max(0, maxChars - suffixLength);
   return { text: `${boundedPrefix(text, take, size)}${suffix}`, truncated: true };
 }

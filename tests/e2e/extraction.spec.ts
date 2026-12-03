@@ -538,7 +538,7 @@ test.describe('extraction correctness', () => {
       expect(withLinks.data.sections).toContainEqual({ ...heading, title: linkedTitle });
       const sized = await call(seam, 'read', { id: ids.outline, pageSize: 120 });
       expect(sized.text).toContain(
-        `next: cobrowser read ${ids.outline} --section ${sized.data.sections[0].number} --page-size 120`,
+        `next: cobrowser --browser chromium read ${ids.outline} --section ${sized.data.sections[0].number} --page-size 120`,
       );
       const selected = await call(seam, 'read', { id: ids.outline, section: heading.number });
       expect(body(selected.text)).toContain('## ~~~ Outline child source');

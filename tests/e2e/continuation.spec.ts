@@ -215,7 +215,7 @@ function splitContinuation(text: string) {
   return { content: match ? text.slice(0, match.index) : text, next: match?.[1] };
 }
 async function follow(command: string) {
-  expect(command.startsWith('cobrowser ')).toBe(true);
+  expect(command.startsWith('cobrowser --browser probe ')).toBe(true);
   const result = await exec(
     '/bin/sh',
     [
@@ -729,6 +729,18 @@ test.describe('public continuations', () => {
     const second = await rawRequest('query', { ...params, maxChars: larger });
     expect(second.body.length + params.responseOverhead).toBeLessThanOrEqual(larger);
     expect(splitContinuation(second.payload.text).next).toContain(selector);
+  });
+
+  test('suggests reducing the reserved envelope when no larger cap is valid', async () => {
+    const maxChars = Number.MAX_SAFE_INTEGER;
+    const result = await rawRequest('query', {
+      id: 43,
+      selector: 'body',
+      maxChars,
+      responseOverhead: maxChars - 64,
+    });
+    expect(result.body.length).toBeLessThanOrEqual(64);
+    expect(result.payload.text).toBe('Reduce responseOverhead and retry.');
   });
 
   test('finds flag-shaped text literally and follows its capped retry', async () => {
