@@ -37,7 +37,7 @@ import {
   type ConvertedPage,
   type PageSnapshot,
 } from './shared/read.js';
-import { findInMarkdown } from './shared/search.js';
+import { findInMarkdown, findInPlainText } from './shared/search.js';
 import { parseDuration } from './shared/duration.js';
 import { shellCommandArg, shellCommandTextArgs } from './shared/command.js';
 import {
@@ -566,8 +566,8 @@ function withContinuation(
   return capText(rendered, budget.available, command, label, budget.overhead).text;
 }
 
-function readBody(markdown: string, params: RequestBody): string {
-  return params.links ? markdown : plainLinks(markdown);
+function readBody(markdown: string, params: RequestBody, plainText = false): string {
+  return plainText || params.links ? markdown : plainLinks(markdown);
 }
 
 function readSectionTitle(title: string, params: RequestBody): string {
@@ -711,7 +711,7 @@ function formatRead(
         { code: 'BAD_REQUEST' },
       );
     return pagedText(
-      readBody(section.text, params),
+      readBody(section.text, params, page.plainText),
       budget,
       prefix,
       note,
@@ -723,7 +723,7 @@ function formatRead(
     );
   }
 
-  const text = readBody(page.markdown, params);
+  const text = readBody(page.markdown, params, page.plainText);
   const rendered = pagedText(
     text,
     budget,
@@ -1412,7 +1412,9 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const maxChars = maxCharsFor(body.maxChars);
           const { available: textCap, overhead } = responseTextBudget(body);
           const item = await readOne(id);
-          const matches = findInMarkdown(readBody(item.page.markdown, {}), query);
+          const matches = item.page.plainText
+            ? findInPlainText(item.page.markdown, query)
+            : findInMarkdown(readBody(item.page.markdown, {}), query);
           const text = matches.length
             ? matches
                 .map(

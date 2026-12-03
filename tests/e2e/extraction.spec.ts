@@ -12,6 +12,10 @@ const ordinary = '<p>Ordinary context words.</p>'.repeat(30);
 const queryContinuationText = 'Correct node. '.repeat(24).trim();
 const edgeMatch = `${'q'.repeat(197)}🐈`;
 const outlineSource = `https://example.test/outline-source/${'reference-'.repeat(30)}`;
+const exportedSlides =
+  'Migration slides\n\n# Previous output\r\nUse [adapter](legacy/package) and *exact* as typed.\n\n' +
+  '    Keep\tliteral spacing.\u0007\rOne last line.\n\n' +
+  'Stored URL https://operator:synthetic-secret@example.test/access';
 const exportedCode = [
   '# Root',
   '',
@@ -292,6 +296,18 @@ test.describe('extraction correctness', () => {
         });
       },
     );
+    await context.route('https://docs.google.com/presentation/d/*-review/**', async (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const exporting = pathname.endsWith('/export/txt');
+      await route.fulfill({
+        contentType: exporting ? 'text/plain' : 'text/html',
+        body: exporting
+          ? pathname.includes('/empty-review/')
+            ? ''
+            : exportedSlides
+          : '<html><body>Slides viewer fixture.</body></html>',
+      });
+    });
     await expect
       .poll(() => context.serviceWorkers().find((item) => item.url().includes('service-worker')))
       .toBeTruthy();
@@ -319,6 +335,17 @@ test.describe('extraction correctness', () => {
       async (href) => (await chrome.tabs.query({ url: href }))[0].id!,
       sheet.url(),
     );
+    for (const [name, deck] of [
+      ['slides', 'literal-review'],
+      ['emptySlides', 'empty-review'],
+    ]) {
+      const page = await context.newPage();
+      await page.goto(`https://docs.google.com/presentation/d/${deck}/edit`);
+      ids[name] = await worker.evaluate(
+        async (href) => (await chrome.tabs.query({ url: href }))[0].id!,
+        page.url(),
+      );
+    }
     await foreground.bringToFront();
     await foreground.evaluate(() => window.scrollTo(0, 125));
     await expect
@@ -340,6 +367,71 @@ test.describe('extraction correctness', () => {
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
     if (home) await rm(home, { recursive: true, force: true });
     if (profile) await rm(profile, { recursive: true, force: true });
+  });
+
+  test('reads, searches and pages Slides as literal exported text', async () => {
+    const id = ids.slides;
+    const expected = exportedSlides.replace('\u0007', '').replace('operator:synthetic-secret@', '');
+    const read = await call('socket', 'read', { id });
+    expect(body(read.text)).toBe(expected);
+    expect(read.data.sections).toMatchObject([{ number: '0', title: 'Introduction' }]);
+    expect(read.data.pages).toBe(1);
+    const linked = await call('cli', 'read', { id, section: '0', links: true });
+    expect(body(linked.text)).toBe(expected);
+
+    for (const [query, line] of [
+      ['# Previous output', '# Previous output'],
+      [
+        '[adapter](legacy/package) and *exact*',
+        'Use [adapter](legacy/package) and *exact* as typed.',
+      ],
+      ['Keep\tliteral spacing.', '    Keep\tliteral spacing.'],
+      ['One last line.', 'One last line.'],
+    ]) {
+      const found = await call('mcp', 'find', { id, query });
+      expect(found.data.matches).toEqual([{ section: '0', line }]);
+    }
+
+    const pageSize = 72;
+    let maxChars = 320;
+    let page = 1;
+    const pieces: string[] = [];
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const result = await call(attempt === 0 ? 'socket' : 'cli', 'read', {
+        id,
+        page,
+        pageSize,
+        maxChars,
+      });
+      expect(JSON.stringify(result).length).toBeLessThanOrEqual(maxChars);
+      const next =
+        /\n\n(next|more): cobrowser --browser chromium read (\d+) --page (\d+) --page-size (\d+) --max-chars (\d+)$/.exec(
+          result.text,
+        );
+      if (!next) {
+        pieces.push(body(result.text));
+        break;
+      }
+      const [, label, nextId, nextPage, nextPageSize, nextCap] = next;
+      expect(Number(nextId)).toBe(id);
+      expect(Number(nextPageSize)).toBe(pageSize);
+      if (label === 'next') {
+        pieces.push(body(result.text.slice(0, next.index)));
+        expect(Number(nextPage)).toBe(page + 1);
+        expect(Number(nextCap)).toBe(maxChars);
+      } else {
+        expect(next.index).toBe(0);
+        expect(Number(nextPage)).toBe(page);
+        expect(Number(nextCap)).toBeGreaterThan(maxChars);
+      }
+      page = Number(nextPage);
+      maxChars = Number(nextCap);
+    }
+    expect(pieces.length).toBeGreaterThan(1);
+    expect(pieces.join('')).toBe(expected);
+
+    const empty = await call('socket', 'read', { id: ids.emptySlides });
+    expect(body(empty.text)).toBe('The exported document was empty.');
   });
 
   for (const seam of seams) {

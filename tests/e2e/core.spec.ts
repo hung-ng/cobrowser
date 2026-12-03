@@ -2483,7 +2483,9 @@ test.describe.serial('core loop', () => {
     }
   });
 
-  test('falls back to the Google Docs text export when Markdown is empty', async () => {
+  test('keeps Google Docs fallback text literal when the Markdown export is empty', async () => {
+    const fallbackText =
+      'Fallback text export content.\n\n# Literal heading\nUse [adapter](legacy/package) and *exact*.';
     await context.route('https://docs.google.com/**', async (route) => {
       const requestUrl = route.request().url();
       if (requestUrl.includes('format=md')) {
@@ -2494,7 +2496,7 @@ test.describe.serial('core loop', () => {
         await route.fulfill({
           status: 200,
           contentType: 'text/plain',
-          body: 'Fallback text export content.',
+          body: fallbackText,
         });
         return;
       }
@@ -2511,7 +2513,24 @@ test.describe.serial('core loop', () => {
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+docs\.google\.com/)?.[1];
       expect(id).toBeTruthy();
       const read = await command('--browser', 'chromium', 'read', id!);
-      expect(read.stdout).toContain('Fallback text export content.');
+      expect.soft(read.stdout).toContain(fallbackText);
+
+      const before = await invariant();
+      const raw = await helperRequest('read', { id: Number(id), section: '0', links: true });
+      expect.soft(raw).toMatchObject({ ok: true, text: expect.stringContaining(fallbackText) });
+      const [found] = await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'find_in_tab',
+          arguments: { id: Number(id), query: '[adapter](legacy/package)' },
+        },
+      });
+      expect
+        .soft(found.result.structuredContent.data.matches)
+        .toEqual([{ section: '0', line: 'Use [adapter](legacy/package) and *exact*.' }]);
+      expectInvariantUnchanged(before, await invariant());
     } finally {
       await page.close();
       await context.unroute('https://docs.google.com/**');

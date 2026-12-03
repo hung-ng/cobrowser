@@ -205,10 +205,7 @@ function excerpt(line: string, start: number, end: number): string {
   return `${from ? '…' : ''}${line.slice(from, to)}${to < line.length ? '…' : ''}`;
 }
 
-export function findInMarkdown(markdown: string, query: string, limit = 20): SearchMatch[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [];
-  const matches: SearchMatch[] = [];
+function* markdownSearchLines(markdown: string): Generator<SearchMatch> {
   const headings = markdownHeadings(markdown);
   let section = '0';
   const stack: Array<{ level: number; number: string; children: number }> = [];
@@ -228,13 +225,37 @@ export function findInMarkdown(markdown: string, query: string, limit = 20): Sea
       }
       stack.push({ level, number: section, children: 0 });
     }
-    for (const line of lines) {
-      const index = line.toLowerCase().indexOf(needle);
-      if (index < 0) continue;
-      const [start, end] = matchBounds(line, index, needle.length);
-      matches.push({ line: excerpt(line, start, end), section });
-      if (matches.length >= limit) return matches;
-    }
+    for (const line of lines) yield { line, section };
+  }
+}
+
+function* plainSearchLines(text: string): Generator<SearchMatch> {
+  let start = 0;
+  for (const separator of text.matchAll(/\r\n?|\n/g)) {
+    yield { line: text.slice(start, separator.index), section: '0' };
+    start = separator.index + separator[0].length;
+  }
+  yield { line: text.slice(start), section: '0' };
+}
+
+function findInLines(lines: Iterable<SearchMatch>, query: string, limit: number): SearchMatch[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const matches: SearchMatch[] = [];
+  for (const { line, section } of lines) {
+    const index = line.toLowerCase().indexOf(needle);
+    if (index < 0) continue;
+    const [start, end] = matchBounds(line, index, needle.length);
+    matches.push({ line: excerpt(line, start, end), section });
+    if (matches.length >= limit) break;
   }
   return matches;
+}
+
+export function findInMarkdown(markdown: string, query: string, limit = 20): SearchMatch[] {
+  return findInLines(markdownSearchLines(markdown), query, limit);
+}
+
+export function findInPlainText(text: string, query: string, limit = 20): SearchMatch[] {
+  return findInLines(plainSearchLines(text), query, limit);
 }

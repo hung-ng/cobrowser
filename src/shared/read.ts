@@ -19,13 +19,20 @@ export interface PageSnapshot {
   feed?: boolean;
   canvas?: boolean;
   reloaded?: boolean;
-  special?: { kind: SpecialKind; text?: string; base64?: string; sourceUrls?: string[] };
+  special?: {
+    kind: SpecialKind;
+    text?: string;
+    plainText?: boolean;
+    base64?: string;
+    sourceUrls?: string[];
+  };
 }
 
 export interface ConvertedPage {
   url: string;
   title: string;
   markdown: string;
+  plainText?: boolean;
   words: number;
   sections: SectionNode[];
   pages: string[];
@@ -215,6 +222,7 @@ function csvToMarkdown(csv: string): string {
 export function convertSpecialSnapshot(snapshot: PageSnapshot): ConvertedPage {
   const special = snapshot.special;
   if (!special) return convertSnapshot(snapshot);
+  const plainText = special.kind === 'google-slide' || special.plainText === true;
   let markdown = '';
   let documentPages: string[] | undefined;
   let extractionNote: string | undefined;
@@ -231,12 +239,16 @@ export function convertSpecialSnapshot(snapshot: PageSnapshot): ConvertedPage {
       special.kind === 'pdf'
         ? 'PDF text could not be extracted. Use a screenshot of the visible tab.'
         : 'The exported document was empty.';
-  const sections = buildSectionTree(markdown);
+  const words = markdown.split(/\s+/).filter(Boolean).length;
+  const sections = plainText
+    ? [{ number: '0', title: 'Introduction', level: 0, text: markdown, words, children: [] }]
+    : buildSectionTree(markdown);
   return {
     url: snapshot.url,
     title: snapshot.title,
     markdown,
-    words: markdown.split(/\s+/).filter(Boolean).length,
+    plainText,
+    words,
     sections,
     pages: documentPages?.length ? documentPages : splitPages(markdown, 20_000),
     pagesAreDocumentPages: special.kind === 'pdf' && Boolean(documentPages?.length),

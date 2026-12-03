@@ -883,12 +883,15 @@ async function fetchSpecial(
       new Error('Local files are unavailable; turn on file URL access for cobrowser and retry.'),
       { code: 'UNREADABLE' },
     );
-  const targets =
-    kind === 'google-doc' ? [target, target.replace('format=md', 'format=txt')] : [target];
+  const textFallback =
+    kind === 'google-doc' ? target.replace('format=md', 'format=txt') : undefined;
+  const targets = textFallback ? [target, textFallback] : [target];
   let lastStatus = 0;
   let unexpectedExport = false;
-  let emptyGoogleDoc: { kind: 'google-doc'; text: string; sourceUrls: string[] } | undefined;
+  let emptyGoogleDoc:
+    { kind: 'google-doc'; text: string; plainText: boolean; sourceUrls: string[] } | undefined;
   for (const requestUrl of targets) {
+    const plainText = kind === 'google-slide' || requestUrl === textFallback;
     check();
     if (Date.now() >= deadline) throw documentFetchError();
     checks.allowed(requestUrl);
@@ -898,8 +901,8 @@ async function fetchSpecial(
         return { kind, base64: pageResult.base64 || '', sourceUrls: pageResult.sourceUrls };
       const text = pageResult.text || '';
       if (kind !== 'google-doc' || text.trim())
-        return { kind, text, sourceUrls: pageResult.sourceUrls };
-      emptyGoogleDoc = { kind, text: '', sourceUrls: pageResult.sourceUrls };
+        return { kind, text, plainText, sourceUrls: pageResult.sourceUrls };
+      emptyGoogleDoc = { kind, text: '', plainText, sourceUrls: pageResult.sourceUrls };
       continue;
     }
     if (pageResult?.unexpectedContentType) {
@@ -970,8 +973,8 @@ async function fetchSpecial(
         lastStatus = 413;
         break;
       }
-      if (kind !== 'google-doc' || text.trim()) return { kind, text, sourceUrls };
-      emptyGoogleDoc = { kind, text: '', sourceUrls };
+      if (kind !== 'google-doc' || text.trim()) return { kind, text, plainText, sourceUrls };
+      emptyGoogleDoc = { kind, text: '', plainText, sourceUrls };
     } finally {
       attempt.controller.abort();
       attempt.dispose();
