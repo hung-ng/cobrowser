@@ -1167,6 +1167,51 @@ test.describe.serial('core loop', () => {
     );
   });
 
+  test('keeps whole Unicode characters when shortening tab titles', async () => {
+    const exact = await context.newPage();
+    const shortened = await context.newPage();
+    try {
+      const exactUrl = url('article.test', '/scalar-tab-title-exact');
+      const shortenedUrl = url('article.test', '/scalar-tab-title-shortened');
+      const exactTitle = `${'a'.repeat(58)}😀`;
+      const shortenedTitle = 'b'.repeat(59);
+      await exact.goto(exactUrl);
+      await shortened.goto(shortenedUrl);
+      await exact.evaluate((title) => (document.title = title), exactTitle);
+      await shortened.evaluate((title) => (document.title = title), `${shortenedTitle}😀 tail`);
+      const before = await invariant();
+      const match = 'scalar-tab-title';
+      const socket = await helperRequest('tabs', { match });
+      expect(socket).toMatchObject({
+        ok: true,
+        data: {
+          tabs: expect.arrayContaining([
+            expect.objectContaining({ url: exactUrl, title: exactTitle }),
+            expect.objectContaining({ url: shortenedUrl, title: shortenedTitle }),
+          ]),
+        },
+      });
+      const [rpc] = await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_tabs', arguments: { match } },
+      });
+      const cli = await command('--browser', 'chromium', 'tabs', '--match', match);
+      expect(cli.stdout.trimEnd()).toBe(socket.text);
+      expect(rpc.result).toEqual({
+        content: [{ type: 'text', text: socket.text }],
+        structuredContent: { data: socket.data },
+      });
+      expect(socket.text).toContain(exactTitle);
+      expect(socket.text).not.toMatch(/[\ud800-\udfff]/u);
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await shortened.close();
+      await exact.close();
+    }
+  });
+
   test('accepts fractional since filters across the CLI, socket, and MCP', async () => {
     const page = await context.newPage();
     try {

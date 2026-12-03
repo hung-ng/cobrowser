@@ -408,11 +408,14 @@ function boundedScreenshotResponse(
   const dataUrl = result.data?.dataUrl || '';
   const metadata = result.data ? { ...result.data, dataUrl: undefined } : undefined;
   const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
-  if (match) {
-    const image = response(id, {
-      content: [{ type: 'image', data: match[2], mimeType: match[1] }],
+  if (match && match[2].length <= maxChars) {
+    const content = [{ type: 'image', data: match[2], mimeType: match[1] }];
+    const withMetadata = response(id, {
+      content,
       structuredContent: { data: metadata ?? null },
     });
+    if (withMetadata.length <= maxChars) return withMetadata;
+    const image = response(id, { content });
     if (image.length <= maxChars) return image;
   }
   return boundedToolResponse(

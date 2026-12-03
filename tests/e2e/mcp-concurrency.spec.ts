@@ -18,7 +18,7 @@ interface Received {
   closed: boolean;
 }
 
-async function fixture() {
+async function fixture(screenshot?: Rpc) {
   const home = await mkdtemp('/tmp/cb-mcp-');
   await mkdir(path.join(home, 'run'));
   const requests: Received[] = [];
@@ -41,7 +41,9 @@ async function fixture() {
       response.on('close', () => {
         received.closed = true;
       });
-      if (received.command !== 'read')
+      if (received.command === 'screenshot' && screenshot)
+        response.end(JSON.stringify({ ok: true, text: '', data: screenshot }));
+      else if (received.command !== 'read')
         response.end(JSON.stringify({ ok: true, text: 'Fast tab list.' }));
     });
   });
@@ -320,6 +322,34 @@ test('MCP fits a protocol error when the cap has no room for a tool error', asyn
       error: { code: -32000, message: expect.stringContaining('DENIED') },
     });
     expect(JSON.stringify(reply).length).toBeLessThanOrEqual(100);
+  } finally {
+    await f.close();
+  }
+});
+
+test('MCP keeps the screenshot when only its metadata exceeds the cap', async () => {
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=';
+  const metadata = { tabId: 17, url: 'https://example.test/screenshot' };
+  const f = await fixture({ ...metadata, dataUrl: `data:image/png;base64,${png}` });
+  try {
+    const result = { content: [{ type: 'image', data: png, mimeType: 'image/png' }] };
+    const imageOnly = { jsonrpc: '2.0', id: 2, result };
+    const imageLength = JSON.stringify(imageOnly).length;
+    f.send(tool(1, 'screenshot', { maxChars: 500 }));
+    expect(await f.next((message) => message.id === 1)).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { ...result, structuredContent: { data: metadata } },
+    });
+    f.send(tool(2, 'screenshot', { maxChars: imageLength }));
+    expect(await f.next((message) => message.id === 2)).toEqual(imageOnly);
+    f.send(tool(3, 'screenshot', { maxChars: imageLength - 1 }));
+    const omitted = await f.next((message) => message.id === 3);
+    expect(omitted.result.content).toEqual([
+      { type: 'text', text: expect.stringContaining('screenshot was omitted') },
+    ]);
+    expect(JSON.stringify(omitted).length).toBeLessThan(imageLength);
   } finally {
     await f.close();
   }

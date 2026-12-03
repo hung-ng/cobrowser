@@ -95,12 +95,13 @@ function responseTextCap(params: RequestBody): number {
 }
 
 function oneLine(value: unknown, maxLength = 200): string {
-  return redactEmbeddedUrls(
+  const text = redactEmbeddedUrls(
     String(value ?? '')
       .replace(/[\u0000-\u001f\u007f]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim(),
-  ).slice(0, maxLength);
+  );
+  return measuredCapText(text, maxLength).text;
 }
 
 function requestAgent(value: string | string[] | undefined): string {

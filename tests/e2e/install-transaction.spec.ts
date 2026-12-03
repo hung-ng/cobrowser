@@ -382,7 +382,7 @@ test('a successful upgrade updates every configured browser and keeps ESM metada
   });
 });
 
-test('setup upgrades a running installed extension and keeps its saved rules', async () => {
+test('setup upgrades a running installed extension and keeps its rules and pause setting', async () => {
   await withInstall(async ({ root, home, run, runInstalled }) => {
     const profile = path.join(root, 'chromium-profile');
     const install = await run(previousSource, [
@@ -425,10 +425,12 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
     }
     const read = (version: string, id: number) =>
       runInstalled(version, ['--browser', 'chromium', 'read', String(id), '--json']);
-    async function expectDenied(version: string, id: number) {
+    const setPaused = (worker: Worker, paused: boolean) =>
+      worker.evaluate((value) => chrome.storage.local.set({ paused: value }), paused);
+    async function expectBlocked(version: string, id: number, code: 'DENIED' | 'PAUSED') {
       const result = await read(version, id);
       expect(result.code, result.stderr).toBe(1);
-      expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code: 'DENIED' } });
+      expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code } });
     }
     const privateUrl = 'http://upgrade.test/private';
     const denylist = ['upgrade.test/private'];
@@ -486,7 +488,9 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
       const articleTab = before.tabs.find((tab) => tab.url === background.url());
       expect(privateTab).toMatchObject({ active: true });
       expect(articleTab).toMatchObject({ active: false });
-      await expectDenied(previousVersion, privateTab!.id!);
+      await expectBlocked(previousVersion, privateTab!.id!, 'DENIED');
+      await setPaused(beforeWorker, true);
+      await expectBlocked(previousVersion, articleTab!.id!, 'PAUSED');
       expect(await state(beforeWorker)).toEqual(before);
 
       const upgrade = await run(currentSource, ['setup', '--browser', 'chromium']);
@@ -498,7 +502,9 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
         .find((worker) => worker !== beforeWorker && worker.url().endsWith('/service-worker.js'))!;
       expect(afterWorker).toBeDefined();
       expect(await state(afterWorker)).toEqual(before);
-      await expectDenied(currentVersion, privateTab!.id!);
+      await expectBlocked(currentVersion, articleTab!.id!, 'PAUSED');
+      await setPaused(afterWorker, false);
+      await expectBlocked(currentVersion, privateTab!.id!, 'DENIED');
       const allowed = await read(currentVersion, articleTab!.id!);
       expect(allowed.code, allowed.stderr).toBe(0);
       expect(JSON.parse(allowed.stdout).text).toContain('Installed background content.');
@@ -507,6 +513,7 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
       const options = await context.newPage();
       await options.goto(new URL('options.html', afterWorker.url()).href);
       await options.bringToFront();
+      await setPaused(afterWorker, true);
       const beforeRerun = await state(afterWorker);
       expect(beforeRerun.tabs).toContainEqual(
         expect.objectContaining({ url: options.url(), active: true }),
@@ -525,6 +532,7 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
       await expectConnected(currentVersion, nextRevision);
       expect(context.serviceWorkers()).toContain(afterWorker);
       expect(await options.title()).toBe('cobrowser options');
+      await expectBlocked(currentVersion, articleTab!.id!, 'PAUSED');
       expect(await state(afterWorker)).toEqual(beforeRerun);
     } finally {
       await context.close();
@@ -546,7 +554,9 @@ test('setup upgrades a running installed extension and keeps its saved rules', a
         privateUrl,
       );
       expect(tabId).toBeDefined();
-      await expectDenied(currentVersion, tabId!);
+      await expectBlocked(currentVersion, tabId!, 'PAUSED');
+      await setPaused(worker, false);
+      await expectBlocked(currentVersion, tabId!, 'DENIED');
     } finally {
       await reopened.close();
     }
