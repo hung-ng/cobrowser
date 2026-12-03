@@ -407,15 +407,33 @@ async function main() {
     }
     body.maxChars = MAX_SCREENSHOT_CHARS;
     ensureNoArgs(args);
+    const target = out || path.join(os.tmpdir(), `cobrowser-${randomUUID()}.png`);
+    const saved = { ok: true, text: target };
+    if (!json && safeTerminalText(target) !== target)
+      throw Object.assign(new Error('Use --json to return the screenshot path.'), {
+        code: 'BAD_REQUEST',
+      });
+    const requiredCap = json ? JSON.stringify(saved).length : target.length;
+    if (requiredCap > outputMaxChars) {
+      const code = 'BAD_REQUEST';
+      const hint = `--max-chars ${requiredCap}`;
+      const hintLength = json
+        ? JSON.stringify({ ok: false, error: { code, message: hint } }).length
+        : `${code}: ${hint}`.length;
+      const message =
+        hintLength <= outputMaxChars
+          ? `${hint} is needed to return the screenshot path.`
+          : 'The screenshot path exceeds the character cap.';
+      throw Object.assign(new Error(message), { code });
+    }
     const result = await new CobrowserClient({ browser }).request('screenshot', body);
-    if (!result.ok) return print(result, json, maxCharsValue ?? MAX_CHARS);
+    if (!result.ok) return print(result, json, outputMaxChars);
     const dataUrl = result.data?.dataUrl;
     const match = typeof dataUrl === 'string' && /^data:image\/png;base64,(.+)$/.exec(dataUrl);
     if (!match)
       throw Object.assign(new Error('The browser returned no PNG screenshot.'), {
         code: 'UNREADABLE',
       });
-    const target = out || path.join(os.tmpdir(), `cobrowser-${randomUUID()}.png`);
     try {
       await fsp.writeFile(target, Buffer.from(match[1], 'base64'));
       await fsp.chmod(target, 0o600);
@@ -427,8 +445,7 @@ async function main() {
     if (json) {
       print(
         {
-          ok: true,
-          text: target,
+          ...saved,
           data: {
             path: target,
             windowId: result.data.windowId,
@@ -437,11 +454,11 @@ async function main() {
           },
         },
         true,
-        maxCharsValue ?? MAX_CHARS,
+        outputMaxChars,
       );
       return;
     }
-    writeBoundedText(target, maxCharsValue ?? MAX_CHARS);
+    writeBoundedText(target, outputMaxChars);
     return;
   }
   if (command === 'log') {

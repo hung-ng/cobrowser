@@ -931,6 +931,39 @@ for (const [name, corrupt] of corruptions) {
   });
 }
 
+test('setup keeps the working extension when the source worker has a syntax error', async () => {
+  await withInstall(async (install) => {
+    const worker = path.join(install.home, 'extension/service-worker.js');
+    const original = await readFile(worker, 'utf8');
+    const [revision] = original.split('\n', 1);
+    expect(revision).toMatch(/^\/\/ cobrowser-extension-build: [a-f0-9]{64}$/);
+    const truncated = `${revision}\n(() => {\n`;
+    const broken = path.join(install.root, 'broken-source');
+    await cp(currentSource, broken, { recursive: true });
+    await writeFile(path.join(broken, 'dist/extension/service-worker.js'), truncated);
+
+    const before = await filesUnder(install.home);
+    const rejected = await install.run(['setup', '--browser', 'original'], { source: broken });
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain('extension build is invalid');
+    expect(await filesUnder(install.home)).toEqual(before);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+
+    await writeFile(worker, truncated);
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(doctor.stdout).toContain(
+      'fix run cobrowser setup --browser original to restore the extension files',
+    );
+    expect(doctor.stdout).not.toContain('ok extension build is present');
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(await readFile(worker, 'utf8')).toBe(original);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
 test('staged manifest validation rejects corruption before core replacement', async () => {
   await withInstall(async (install) => {
     const before = await filesUnder(install.home);

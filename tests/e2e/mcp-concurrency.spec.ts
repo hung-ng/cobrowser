@@ -527,28 +527,64 @@ test('MCP gives a sufficient screenshot retry cap with the original request ID',
   }
 });
 
-test('CLI keeps the full screenshot path when it fits in compact JSON', async () => {
+test('CLI checks the full screenshot path against the cap before capturing', async () => {
   const f = await fixture({ screenshot: { dataUrl: `data:image/png;base64,${screenshotPng}` } });
   try {
-    const file = path.join(f.home, 'captured-screen.png');
+    const file = path.join(f.home, `${'captured-screen-'.repeat(6)}"frame".png`);
     const expected = { ok: true, text: file };
-    const cap = JSON.stringify(expected).length;
-    const { stdout } = await exec(
-      process.execPath,
-      [
-        cli,
-        '--browser',
-        'fixture',
-        'screenshot',
-        '--out',
-        file,
-        '--json',
-        '--max-chars',
-        String(cap),
-      ],
-      { env: { ...process.env, COBROWSER_HOME: f.home } },
-    );
-    expect(stdout.length).toBeLessThanOrEqual(cap);
+    const jsonCap = JSON.stringify(expected).length;
+    const plainCap = file.length;
+    const capture = (cap: number, json: boolean) =>
+      exec(
+        process.execPath,
+        [
+          cli,
+          '--browser',
+          'fixture',
+          'screenshot',
+          '--out',
+          file,
+          '--max-chars',
+          String(cap),
+          ...(json ? ['--json'] : []),
+        ],
+        {
+          env: {
+            ...process.env,
+            COBROWSER_HOME: f.home,
+            FORCE_COLOR: undefined,
+            NO_COLOR: undefined,
+          },
+        },
+      );
+    const plainError = await capture(plainCap - 1, false).catch((error) => error);
+    expect(plainError.code).toBe(1);
+    expect(plainError.stderr).toContain(`--max-chars ${plainCap} `);
+    expect(plainError.stderr.length).toBeLessThan(plainCap);
+    const jsonError = await capture(jsonCap - 1, true).catch((error) => error);
+    expect(jsonError.code).toBe(1);
+    expect(JSON.parse(jsonError.stdout)).toMatchObject({
+      ok: false,
+      error: { code: 'BAD_REQUEST', message: expect.stringContaining(`--max-chars ${jsonCap} `) },
+    });
+    expect(jsonError.stdout.length).toBeLessThan(jsonCap);
+    const plainHint = `BAD_REQUEST: --max-chars ${plainCap}`;
+    const briefPlainError = await capture(plainHint.length, false).catch((error) => error);
+    expect(briefPlainError).toMatchObject({ code: 1, stderr: plainHint });
+    const jsonHint = JSON.stringify({
+      ok: false,
+      error: { code: 'BAD_REQUEST', message: `--max-chars ${jsonCap}` },
+    });
+    const briefJsonError = await capture(jsonHint.length, true).catch((error) => error);
+    expect(briefJsonError).toMatchObject({ code: 1, stdout: jsonHint });
+    await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(f.requests).toHaveLength(0);
+
+    expect((await capture(plainCap, false)).stdout).toBe(file);
+    expect(await readFile(file)).toEqual(Buffer.from(screenshotPng, 'base64'));
+    await rm(file);
+    const { stdout } = await capture(jsonCap, true);
+    expect(stdout.length).toBe(jsonCap);
     expect(JSON.parse(stdout)).toEqual(expected);
     expect(await readFile(file)).toEqual(Buffer.from(screenshotPng, 'base64'));
   } finally {

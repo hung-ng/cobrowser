@@ -249,6 +249,30 @@ test('reads page content streams through an indirect PDF array in order', async 
   expect(found.data.matches).toEqual([{ line: 'Second stream', section: '2' }]);
 });
 
+test('reads PDF pages in tree order when a nested Kids array is indirect', async ({ pdf }) => {
+  const id = pdf.add(
+    [
+      { ...pdfTextPage('Text from the nested branch'), indirectParentKids: true },
+      pdfTextPage('Text from the direct sibling'),
+    ],
+    [
+      { title: 'Nested branch', page: 0 },
+      { title: 'Direct sibling', page: 1 },
+    ],
+  );
+
+  const first = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(first.ok).toBe(true);
+  expect(first.data.pages).toBe(2);
+  expect(first.text).toContain('# Nested branch\n\nText from the nested branch');
+  expect(first.text).not.toContain('Text from the direct sibling');
+  const second = await pdf.request('read', { id, page: 2 });
+  expect(second.ok).toBe(true);
+  expect(second.text).toContain('# Direct sibling\n\nText from the direct sibling');
+  const found = await pdf.request('find', { id, query: 'Text from the nested branch' });
+  expect(found.data.matches).toEqual([{ line: 'Text from the nested branch', section: '1' }]);
+});
+
 test('reads and finds captions after an inline PDF image', async ({ pdf }) => {
   const id = pdf.add([pdfInlineImagePage('/W 1 /H 1 /BPC 8 /CS /G', '(')]);
   const page = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));

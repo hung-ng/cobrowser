@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
 import {
   inspectAgentRegistration,
   updateAgentRegistration,
@@ -423,17 +424,16 @@ function validExtensionManifest(value: unknown): boolean {
 }
 
 async function validateExtensionBuild(directory: string): Promise<void> {
-  await validateBuildFiles(directory, [
-    'manifest.json',
-    'service-worker.js',
-    'popup.html',
-    'popup.js',
-    'options.html',
-    'options.js',
-  ]);
+  const scripts = ['service-worker.js', 'popup.js', 'options.js'];
+  await validateBuildFiles(directory, ['manifest.json', ...scripts, 'popup.html', 'options.html']);
   try {
     const manifest = JSON.parse(await fsp.readFile(path.join(directory, 'manifest.json'), 'utf8'));
     if (!validExtensionManifest(manifest)) throw new Error('Invalid extension build.');
+    // The generated bundles are classic scripts and need browser APIs only when executed.
+    for (const script of scripts) {
+      const filename = path.join(directory, script);
+      new Script(await fsp.readFile(filename, 'utf8'), { filename });
+    }
   } catch {
     throw new Error(
       'The cobrowser extension build is invalid; reinstall cobrowser and run setup again.',

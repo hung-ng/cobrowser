@@ -13,6 +13,7 @@ export interface PdfPageFixture {
   compressed?: boolean;
   filter?: string;
   indirectContents?: boolean;
+  indirectParentKids?: boolean;
   images?: { width: number; height: number; compressedPixels: Buffer }[];
 }
 
@@ -23,14 +24,26 @@ export function pdfLiteralText(text: string): string {
 export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[] = []): Buffer {
   const objects = new Map<number, string>();
   const pageIds = pages.map((_, index) => 20 + index);
+  let nextId = 100;
   objects.set(1, `<< /Type /Catalog /Pages 2 0 R${outline.length ? ' /Outlines 3 0 R' : ''} >>`);
+  const parents = pages.map((page, index) => {
+    if (!page.indirectParentKids) return 2;
+    const parent = nextId++;
+    const kids = nextId++;
+    objects.set(parent, `<< /Type /Pages /Parent 2 0 R /Kids ${kids} 0 R /Count 1 >>`);
+    objects.set(kids, `% Page children\n[${pageIds[index]} 0 R]`);
+    return parent;
+  });
+  const rootKids = parents.map((parent, index) => (parent === 2 ? pageIds[index] : parent));
   objects.set(
     2,
-    `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+    `<< /Type /Pages /Kids [${rootKids.map((id) => `${id} 0 R`).join(' ')}] /Count ${pages.length} >>`,
   );
   objects.set(4, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
-  let nextId = 100;
-  for (const [index, page] of pages.entries()) {
+  // Store leaves in a different order so scanning for page objects cannot reproduce the tree.
+  const pageEntries = [...pages.entries()];
+  if (parents.some((parent) => parent !== 2)) pageEntries.reverse();
+  for (const [index, page] of pageEntries) {
     const imageReferences: string[] = [];
     const drawings: string[] = [];
     for (const [position, image] of (page.images ?? []).entries()) {
@@ -66,7 +79,7 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
     }
     objects.set(
       pageIds[index],
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >>${xObjects} >> /Contents ${contentsEntry} >>`,
+      `<< /Type /Page /Parent ${parents[index]} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >>${xObjects} >> /Contents ${contentsEntry} >>`,
     );
   }
   if (outline.length) {

@@ -600,13 +600,13 @@ function pdfStreamLength(body: string): number | undefined {
 function pdfReferences(
   body: string,
   key: string,
-  objects?: ReadonlyMap<number, PdfObject>,
+  objects: ReadonlyMap<number, PdfObject>,
 ): number[] {
   const value = pdfDictionaryValue(body, key);
   if (value[0]?.kind === 'array') return pdfArrayReferences(value[0].values);
   const single = pdfTokenReference(value);
   if (single === undefined) return [];
-  const referencedValue = firstPdfToken(objects?.get(single)?.body);
+  const referencedValue = firstPdfToken(objects.get(single)?.body);
   return referencedValue?.kind === 'array' ? pdfArrayReferences(referencedValue.values) : [single];
 }
 
@@ -738,7 +738,7 @@ function pdfPageReferences(objects: Map<number, PdfObject>): number[] {
       pages.push(id);
       return;
     }
-    for (const child of pdfReferences(object.body, 'Kids')) visit(child, depth + 1);
+    for (const child of pdfReferences(object.body, 'Kids', objects)) visit(child, depth + 1);
   };
   if (root) visit(root.id, 0);
   if (pages.length) return pages;
