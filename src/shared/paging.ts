@@ -3,6 +3,16 @@ const characterCount: TextSize = (text) => text.length;
 
 export const jsonTextSize: TextSize = (text) => JSON.stringify(text).length - 2;
 
+export function remainingReadSuffix(
+  remaining: string,
+  next: string | undefined,
+  availableChars: number,
+): string | undefined {
+  if (remaining === next) return '';
+  const suffix = `\n\n${next ? 'also' : 'next'}: ${remaining}`;
+  return jsonTextSize(suffix) <= availableChars ? suffix : undefined;
+}
+
 function boundedPrefix(text: string, limit: number, size: TextSize): string {
   let length = 0;
   let used = 0;

@@ -18,7 +18,7 @@ export function redactUrl(value: unknown, maxLength = 2_000): string {
 }
 
 const EMBEDDED_URL = /https?:\/\/[^\s<>"']+/gi;
-const AUTHORITY_CREDENTIALS = /(https?:\/\/|(?<!:)\/\/)[^/\s?#<>]*@/gi;
+const AUTHORITY_CREDENTIALS = /(https?:\/+|(?<!:)\/\/)[^/\s?#<>]*@/gi;
 
 export function redactEmbeddedUrls(value: unknown): string {
   // Quotes can belong to a password, so remove userinfo before locating URL boundaries.

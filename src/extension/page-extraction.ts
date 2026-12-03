@@ -198,7 +198,7 @@ export function extractPage(options: ExtractionOptions) {
     // Redact the whole element before a chunk can split a URL or its credentials.
     const text = raw
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-      .replace(/(https?:\/\/|(?<!:)\/\/)[^/\s?#<>]*@/gi, '$1')
+      .replace(/(https?:\/+|(?<!:)\/\/)[^/\s?#<>]*@/gi, '$1')
       .replace(/https?:\/\/[^\s<>"']+/gi, (candidate) => {
         try {
           const parsed = new URL(candidate);

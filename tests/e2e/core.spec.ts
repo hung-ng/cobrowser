@@ -101,6 +101,19 @@ async function worker() {
   return context.serviceWorkers().find((item) => item.url().includes('service-worker'))!;
 }
 
+async function waitForLoadingTab(url: string) {
+  const serviceWorker = await worker();
+  await expect
+    .poll(() =>
+      serviceWorker.evaluate(
+        async (href) =>
+          (await chrome.tabs.query({ status: 'loading' })).some((tab) => tab.url === href),
+        url,
+      ),
+    )
+    .toBe(true);
+}
+
 async function invariant() {
   const serviceWorker = await worker();
   const browserState = await serviceWorker.evaluate(async () => {
@@ -2205,6 +2218,7 @@ test.describe.serial('core loop', () => {
     const delayedUrl = url('article.test', '/delayed-abort');
     try {
       await loading.goto(delayedUrl, { waitUntil: 'commit' });
+      await waitForLoadingTab(delayedUrl);
       const tabs = await command('--browser', 'chromium', 'tabs', '--match', 'delayed-abort');
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+article\.test/)?.[1];
       expect(id).toBeTruthy();
@@ -2258,6 +2272,7 @@ test.describe.serial('core loop', () => {
     const delayedUrl = url('article.test', '/delayed-abort?shared=1');
     try {
       await loading.goto(delayedUrl, { waitUntil: 'commit' });
+      await waitForLoadingTab(delayedUrl);
       const tabs = await command('--browser', 'chromium', 'tabs', '--match', 'shared=1');
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+article\.test/)?.[1];
       expect(id).toBeTruthy();

@@ -2,6 +2,7 @@ import { parseHTML } from 'linkedom';
 import { Readability } from '@mozilla/readability';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
+import { plainInlineLinks } from './links.js';
 import { buildSectionTree, type SectionNode } from './sections.js';
 import { splitPages } from './paging.js';
 import type { SpecialKind } from './special.js';
@@ -57,7 +58,19 @@ const HTML_HEADINGS = [
 const HTML_HEADING_SELECTOR = HTML_HEADINGS.join(', ');
 
 function escapeHeadingEnd(content: string): string {
-  return content.replace(/(^|[ \t])(?=#+[ \t]*$)/, '$1\\');
+  const text = stripUnsafeControls(content);
+  const escaped = text.replace(/(^|[ \t])(?=#+[ \t]*$)/, '$1\\');
+  if (escaped !== text || !text.includes('[](')) return escaped;
+
+  // Track the hash position while testing what remains after empty links are removed.
+  const marked = text.replace(
+    /#+(?=[ \t]*(?:\[\]\(|$))/g,
+    (hashes, offset: number) => `\0${offset}\0${hashes}`,
+  );
+  const closing = /(?:^|[ \t])\0(\d+)\0#+[ \t]*$/.exec(plainInlineLinks(marked));
+  if (!closing) return text;
+  const offset = Number(closing[1]);
+  return `${text.slice(0, offset)}\\${text.slice(offset)}`;
 }
 
 export function convertSnapshot(snapshot: PageSnapshot, full = false): ConvertedPage {
@@ -158,7 +171,7 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
         .replace(/[\\"]/g, '\\$&');
       const target = title ? `${destination} "${title}"` : destination;
       const label =
-        content.trimEnd().endsWith('#') && node.closest(HTML_HEADING_SELECTOR)
+        content.includes('#') && node.closest(HTML_HEADING_SELECTOR)
           ? escapeHeadingEnd(content)
           : content;
       return node.querySelector(LINK_BLOCKS)

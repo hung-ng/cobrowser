@@ -22,7 +22,7 @@ import {
   normalizeDenylist,
   normalizeDenylistPattern,
 } from '../src/shared/denylist.js';
-import { filterTabs } from '../src/shared/filters.js';
+import { type TabInfo, filterTabs } from '../src/shared/filters.js';
 import { parseDuration } from '../src/shared/duration.js';
 import { shellCommandArg } from '../src/shared/command.js';
 import { NativeFrameDecoder, encodeFrame } from '../src/shared/native.js';
@@ -31,6 +31,7 @@ import {
   capResponse,
   capText,
   jsonTextSize,
+  remainingReadSuffix,
   splitPages,
 } from '../src/shared/paging.js';
 import { convertSnapshot, convertSpecialSnapshot } from '../src/shared/read.js';
@@ -91,6 +92,20 @@ describe('filters', () => {
     const result = filterTabs(tabs, { match: 'github issue', now: 30 });
 
     expect(result.map((tab) => tab.id)).toEqual([1]);
+  });
+
+  it('matches credential-free metadata without changing the original tab', () => {
+    const tab: TabInfo = {
+      id: 42,
+      windowId: 1,
+      active: true,
+      title: 'Public report https:/title-user:fixture@example.test/report',
+      url: 'https://url-user:fixture@site.test/public-path',
+    };
+    expect(filterTabs([tab], { match: 'title-user' })).toEqual([]);
+    expect(filterTabs([tab], { match: 'url-user' })).toEqual([]);
+    expect(filterTabs([tab], { match: 'public report site.test public-path' })).toEqual([tab]);
+    expect(tab.url).toContain('url-user');
   });
 
   it('treats tabs without open times as older than a since filter', () => {
@@ -205,6 +220,16 @@ describe('sections', () => {
 });
 
 describe('paging', () => {
+  it('keeps a complete remaining-tab suffix only when its escaped size fits', () => {
+    const remaining = 'cobrowser --browser fixture read 43';
+    const next = `\n\nnext: ${remaining}`;
+    const also = `\n\nalso: ${remaining}`;
+    expect(remainingReadSuffix(remaining, undefined, jsonTextSize(next))).toBe(next);
+    expect(remainingReadSuffix(remaining, 'read 42', jsonTextSize(also))).toBe(also);
+    expect(remainingReadSuffix(remaining, 'read 42', jsonTextSize(also) - 1)).toBeUndefined();
+    expect(remainingReadSuffix(remaining, remaining, 0)).toBe('');
+  });
+
   it('splits at paragraph breaks', () => {
     const source = 'aaaa\n\nbbbb';
     const pages = splitPages(source, 4);

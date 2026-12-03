@@ -11,6 +11,7 @@ import {
   capResponse,
   capText as measuredCapText,
   jsonTextSize,
+  remainingReadSuffix,
   splitPages,
 } from './shared/paging.js';
 import { filterTabs, siteForUrl, type TabInfo } from './shared/filters.js';
@@ -1435,15 +1436,13 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const budget = responseTextBudget(body);
           const textCap = budget.available;
           const items: Array<{
-            id: number;
+            tab: GuardTab;
+            sourceUrls: string[];
             data: ReturnType<typeof pageData>;
-            url: string;
             chars: number;
           }> = [];
-          const guardUrls: string[] = [];
-          const guardTabs: GuardTab[] = [];
           let text = '';
-          let completePrefix: { text: string; tabCount: number; urlCount: number } | undefined;
+          let completePrefix: { text: string; tabCount: number } | undefined;
           for (const [index, id] of ids.entries()) {
             const item = await readOne(id, body.full === true, true);
             const rendered = item.rendered!;
@@ -1452,33 +1451,26 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             if (candidateSize > textCap) break;
             // Keep only response metadata after each converted page is rendered.
             items.push({
-              id: item.id,
+              tab: { id: item.id, url: item.page.url, documentEpoch: item.documentEpoch },
+              sourceUrls: item.sourceUrls,
               data: pageData(item.page, rendered.pages, body),
-              url: item.page.url,
               chars: rendered.text.length,
             });
-            guardUrls.push(item.page.url, ...item.sourceUrls);
-            guardTabs.push({ id: item.id, url: item.page.url, documentEpoch: item.documentEpoch });
             text = candidate;
             if (index + 1 < ids.length) {
               const remaining = readCommand(ids.slice(index + 1), body, browser);
-              const suffix =
-                rendered.nextCommand === remaining
-                  ? ''
-                  : `\n\n${rendered.nextCommand ? 'also' : 'next'}: ${remaining}`;
-              if (candidateSize + jsonTextSize(suffix) <= textCap)
-                completePrefix = {
-                  text: candidate + suffix,
-                  tabCount: items.length,
-                  urlCount: guardUrls.length,
-                };
+              const suffix = remainingReadSuffix(
+                remaining,
+                rendered.nextCommand,
+                textCap - candidateSize,
+              );
+              if (suffix !== undefined)
+                completePrefix = { text: candidate + suffix, tabCount: items.length };
             }
             if (rendered.nextCommand) break;
           }
           if (items.length < ids.length) {
             items.length = completePrefix?.tabCount ?? 0;
-            guardTabs.length = items.length;
-            guardUrls.length = completePrefix?.urlCount ?? 0;
             text =
               completePrefix?.text ??
               withNext(
@@ -1491,22 +1483,24 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 budget,
               );
           }
+          const guardUrls = items.flatMap(({ tab, sourceUrls }) => [tab.url, ...sourceUrls]);
+          const guardTabs = items.map(({ tab }) => tab);
           await ensureActive(guardUrls, guardTabs);
-          for (const item of items)
+          for (const { tab, chars } of items)
             await recordRead({
               time: new Date().toISOString(),
               browser,
               agent: requestAgent(request.headers['x-cobrowser-agent']),
               command: 'read',
-              tabId: item.id,
-              url: item.url,
-              chars: item.chars,
+              tabId: tab.id,
+              url: tab.url,
+              chars,
             });
           await ensureActive(guardUrls, guardTabs);
           const multiple = ids.length > 1;
           const data = boundedReadData(
             text,
-            items.map(({ id, data }) => (multiple ? { tabId: id, ...data } : data)),
+            items.map(({ tab, data }) => (multiple ? { tabId: tab.id, ...data } : data)),
             multiple,
             structuredCap,
           );

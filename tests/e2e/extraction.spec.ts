@@ -56,7 +56,8 @@ const quoteFixtures = {
 const fixtures: Record<string, string> = {
   code: `<h1>Code sample</h1><pre><code>${code}</code></pre>${ordinary}`,
   headingHashes:
-    '<h1>Issue #</h1><p>Incident fields.</p><h2>Order <em>reference</em> ##</h2>' +
+    '<h1>Issue #<a href="/empty#retained"><img src="/pixel"></a></h1><p>Incident fields.</p>' +
+    '<h2>Order <em>reference</em> ##&#27;</h2>' +
     '<p>Reference details.</p><h3>Ticket <a href="/reference">#</a></h3><p>Linked detail.</p>' +
     '<h1>C# examples</h1><p>Static examples.</p>',
   codeBreaks:
@@ -602,6 +603,7 @@ test.describe('extraction correctness', () => {
         { number: '2', title: 'C# examples' },
       ]);
       const linked = await call(seam, 'read', { id, full: true, links: true });
+      expect(linked.text).toContain(String.raw`# Issue \#[](/empty#retained)`);
       expect(linked.text).toContain(String.raw`### Ticket [\#](/reference)`);
 
       for (const [line, section] of [
