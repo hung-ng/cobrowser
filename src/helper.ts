@@ -11,16 +11,21 @@ import {
   capResponse,
   capText as measuredCapText,
   jsonTextSize,
+  remainingReadSuffix,
   splitPages,
 } from './shared/paging.js';
 import { filterTabs, siteForUrl, type TabInfo } from './shared/filters.js';
 import { flattenSections, isSectionNumber, sectionOutline } from './shared/sections.js';
+import { plainInlineLinks, plainLinks } from './shared/links.js';
 import {
   MAX_CHARS,
   MAX_GUARD_URL_CHARS,
   MAX_SCREENSHOT_CHARS,
+  MIN_SOCKET_CHARS,
+  NATIVE_READ_TIMEOUT_MS,
   normalizeErrorCode,
   PROTOCOL_VERSION,
+  READ_LOG_LOCK_NAME,
   VERSION,
 } from './shared/constants.js';
 import {
@@ -32,14 +37,19 @@ import {
 import {
   convertSnapshot,
   convertSpecialSnapshot,
-  plainLinks,
   type ConvertedPage,
   type PageSnapshot,
 } from './shared/read.js';
-import { findInMarkdown } from './shared/search.js';
+import { findInMarkdown, findInPlainText, findInSheetTable } from './shared/search.js';
 import { parseDuration } from './shared/duration.js';
-import { shellCommandArg } from './shared/command.js';
-import { redactEmbeddedUrls, redactUrl } from './shared/url.js';
+import { shellCommandArg, shellCommandTextArgs } from './shared/command.js';
+import {
+  acquireDirectoryLock,
+  DirectoryLockTimeout,
+  recoverDirectoryLockWaiters,
+} from './shared/directory-lock.js';
+import { redactEmbeddedUrls, redactUrl, redactUrlLine } from './shared/url.js';
+import { stripUnsafeControls } from './shared/text.js';
 
 interface NativeMessage {
   id?: number;
@@ -69,16 +79,23 @@ interface GuardAccess {
 
 const SIMPLE_BROWSER_NAME = /^[a-z0-9][a-z0-9._-]*$/i;
 const MAX_READ_LOG_BYTES = 5_000_000;
+const MAX_LOG_URL_CHARS = 2_000;
+const READ_LOG_LOCK_WAIT_MS = 2_000;
+const READ_LOG_WAITER_PREFIX = '.cb-read-log-waiter-';
 const CACHE_TTL_MS = 600_000;
 const MAX_CACHE_ENTRIES = 32;
 const MAX_CACHE_BYTES = 128 * 1024 * 1024;
 const MAX_SELECTOR_CHARS = 10_000;
 const MAX_SEARCH_CHARS = 10_000;
 const MAX_READ_TABS = 200;
-const MIN_SOCKET_CHARS = 64;
 
-function capText(text: string, cap: number, next?: string, label = 'more') {
-  return measuredCapText(text, cap, next, label, jsonTextSize);
+interface ResponseTextBudget {
+  available: number;
+  overhead: number;
+}
+
+function capText(text: string, cap: number, next?: string, label = 'more', overhead = 0) {
+  return measuredCapText(text, cap, next, label, jsonTextSize, overhead);
 }
 
 function responseCap(params: RequestBody): number {
@@ -89,17 +106,28 @@ function responseCap(params: RequestBody): number {
   return cap - overhead;
 }
 
-function responseTextCap(params: RequestBody): number {
-  return Math.max(0, responseCap(params) - JSON.stringify({ ok: true, text: '' }).length);
+function responseTextBudget(params: RequestBody): ResponseTextBudget {
+  const socketCap = responseCap(params);
+  const envelope = JSON.stringify({ ok: true, text: '' }).length;
+  return {
+    available: Math.max(0, socketCap - envelope),
+    overhead: maxCharsFor(params.maxChars) - socketCap + envelope,
+  };
+}
+
+function boundedRecoveryMessage(
+  code: string,
+  message: string,
+  fallback: string,
+  cap: number,
+): string {
+  const errorSize = JSON.stringify({ ok: false, error: { code, message } }).length;
+  return errorSize <= cap ? message : fallback;
 }
 
 function oneLine(value: unknown, maxLength = 200): string {
-  return redactEmbeddedUrls(
-    String(value ?? '')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim(),
-  ).slice(0, maxLength);
+  const text = redactUrlLine(value);
+  return measuredCapText(text, maxLength).text;
 }
 
 function requestAgent(value: string | string[] | undefined): string {
@@ -336,19 +364,8 @@ function commandArg(value: unknown): string {
   return shellCommandArg(value);
 }
 
-function commandPrefix(browser?: string): string[] {
-  return browser ? ['cobrowser', '--browser', browser] : ['cobrowser'];
-}
-
-function continuationBrowser(home: string, browser: string): string | undefined {
-  try {
-    const sockets = fs
-      .readdirSync(path.join(home, 'run'))
-      .filter((name) => name.endsWith('.sock') && SIMPLE_BROWSER_NAME.test(name.slice(0, -5)));
-    return sockets.length > 1 ? browser : undefined;
-  } catch {
-    return undefined;
-  }
+function commandPrefix(browser: string): string[] {
+  return ['cobrowser', '--browser', browser];
 }
 
 function pageCommand(
@@ -356,19 +373,12 @@ function pageCommand(
   section: string | undefined,
   page: number,
   params: RequestBody,
-  browser?: string,
+  browser: string,
 ): string {
-  const args = [...commandPrefix(browser), 'read', String(tabId)];
-  if (section !== undefined) args.push('--section', section);
-  args.push('--page', String(page));
-  if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize));
-  if (params.full) args.push('--full');
-  if (params.links) args.push('--links');
-  if (params.maxChars !== undefined) args.push('--max-chars', commandArg(params.maxChars));
-  return args.join(' ');
+  return readCommand([tabId], { ...params, section, page }, browser);
 }
 
-function readCommand(tabIds: number[], params: RequestBody, browser?: string): string {
+function readCommand(tabIds: number[], params: RequestBody, browser: string): string {
   const args = [...commandPrefix(browser), 'read', ...tabIds.map(String)];
   if (params.section !== undefined) args.push('--section', commandArg(params.section));
   if (params.page !== undefined) args.push('--page', commandArg(params.page));
@@ -379,36 +389,21 @@ function readCommand(tabIds: number[], params: RequestBody, browser?: string): s
   return args.join(' ');
 }
 
-function continuationCommand(text: string): string | undefined {
-  return /\n\n(?:next|more): ([^\n]+)$/.exec(text)?.[1];
-}
-
-function sectionCommand(
-  tabId: number,
-  section: string,
-  params: RequestBody,
-  browser?: string,
-): string {
-  const args = [...commandPrefix(browser), 'read', String(tabId), '--section', section];
-  if (params.full) args.push('--full');
-  if (params.links) args.push('--links');
-  if (params.maxChars !== undefined) args.push('--max-chars', commandArg(params.maxChars));
-  return args.join(' ');
-}
-
-function tabsCommand(offset: number, params: RequestBody, browser?: string): string {
+function tabsCommand(offset: number, params: RequestBody, browser: string): string {
   const args = [...commandPrefix(browser), 'tabs'];
   if (params.match) {
     const match = commandArg(params.match);
     if (String(params.match).startsWith('--')) args.push(`--match=${match}`);
     else args.push('--match', match);
   }
-  if (params.since) args.push('--since', commandArg(params.since));
+  const since = params.since ?? (params.sinceMs === undefined ? undefined : `${params.sinceMs}ms`);
+  if (since !== undefined) args.push('--since', commandArg(since));
   if (params.window !== undefined) args.push('--window', commandArg(params.window));
   if (params.active) args.push('--active');
   if (params.limit !== undefined) args.push('--limit', commandArg(params.limit));
   args.push('--offset', String(offset));
   if (params.maxChars !== undefined) args.push('--max-chars', commandArg(params.maxChars));
+  if (!params.textOnly) args.push('--json');
   return args.join(' ');
 }
 
@@ -417,15 +412,14 @@ function continuationMaxChars(maxChars: number): number {
   return Math.min(Number.MAX_SAFE_INTEGER, Math.max(maxChars + 1, maxChars * 2));
 }
 
-function findCommand(tabId: number, query: string, maxChars: number, browser?: string): string {
+function findCommand(tabId: number, query: string, maxChars: number, browser: string): string {
   return [
     ...commandPrefix(browser),
     'find',
     String(tabId),
     '--max-chars',
     String(continuationMaxChars(maxChars)),
-    '--',
-    commandArg(query),
+    ...shellCommandTextArgs(query, '--query-json'),
   ].join(' ');
 }
 
@@ -434,49 +428,67 @@ function queryCommand(
   selector: string,
   params: RequestBody,
   maxChars: number,
-  browser?: string,
+  browser: string,
+  json = false,
 ): string {
-  const args = [...commandPrefix(browser), 'query', String(tabId), commandArg(selector)];
+  const args = [...commandPrefix(browser), 'query', String(tabId)];
   if (params.html) args.push('--html');
   if (params.limit !== undefined) args.push('--limit', commandArg(params.limit));
   if (params.offset !== undefined) args.push('--offset', commandArg(params.offset));
   args.push('--max-chars', String(maxChars));
+  if (json) args.push('--json');
+  args.push(...shellCommandTextArgs(selector, '--selector-json'));
   return args.join(' ');
 }
 
-function selectionCommand(tabId: number | undefined, maxChars: number, browser?: string): string {
+function selectionCommand(tabId: number | undefined, maxChars: number, browser: string): string {
   const args = [...commandPrefix(browser), 'selection'];
   if (tabId !== undefined) args.push(String(tabId));
   args.push('--max-chars', String(continuationMaxChars(maxChars)));
   return args.join(' ');
 }
 
-function logCommand(limit: number, maxChars: number, browser?: string): string {
+function logCommand(limit: number, maxChars: number, browser: string): string {
   return `${[...commandPrefix(browser), 'log', '--limit', String(limit)].join(' ')} --max-chars ${continuationMaxChars(maxChars)}`;
 }
 
 interface RenderedRead {
   text: string;
   pages?: number;
+  pageSize?: number;
+  nextCommand?: string;
+  retryCommand?: string;
+}
+
+function renderReadContinuation(
+  prefix: string,
+  command: string,
+  budget: ResponseTextBudget,
+  label = 'next',
+): Pick<RenderedRead, 'text' | 'nextCommand'> {
+  const text = withContinuation(prefix, command, budget, label);
+  return { text, nextCommand: text.endsWith(`\n\n${label}: ${command}`) ? command : undefined };
 }
 
 function pagedText(
   text: string,
-  cap: number,
+  responseBudget: ResponseTextBudget,
   prefix: string,
   note: string,
   tabId: number,
   section: string | undefined,
   params: RequestBody,
-  pageNumber?: number,
-  browser?: string,
+  pageNumber: number | undefined,
+  browser: string,
   documentPages?: string[],
 ): RenderedRead {
+  const cap = responseBudget.available;
   const noteText = note ? `\n\n${note}` : '';
   const physicalPages = documentPages?.length ? documentPages : undefined;
   const fixedPages =
     physicalPages ||
     (params.pageSize === undefined ? undefined : splitPages(text, params.pageSize, jsonTextSize));
+  const fixedPaging = { pages: fixedPages?.length, pageSize: params.pageSize };
   if (
     params.pageSize === undefined &&
     (!physicalPages || pageNumber === undefined) &&
@@ -487,23 +499,28 @@ function pagedText(
         'BAD_REQUEST',
         `Page ${pageNumber} was not found. Choose a page from the previous response.`,
       );
-    return { text: prefix + text + noteText, pages: physicalPages?.length ?? 1 };
+    return {
+      text: prefix + text + noteText,
+      pages: physicalPages?.length ?? 1,
+      pageSize: physicalPages ? undefined : Math.max(1, jsonTextSize(text)),
+    };
   }
-  const largerCap = { ...params, maxChars: continuationMaxChars(maxCharsFor(params.maxChars)) };
+  function retryWithLargerCap(): RenderedRead {
+    const largerCap = { ...params, maxChars: continuationMaxChars(maxCharsFor(params.maxChars)) };
+    const retryCommand = pageCommand(tabId, section, pageNumber ?? 1, largerCap, browser);
+    return {
+      ...renderReadContinuation('', retryCommand, responseBudget, 'more'),
+      ...fixedPaging,
+      retryCommand,
+    };
+  }
   if (
+    !fixedPages &&
     jsonTextSize(
       prefix + noteText + `\n\nnext: ${pageCommand(tabId, section, 2, params, browser)}`,
     ) >= cap
   )
-    return {
-      text: withContinuation(
-        '',
-        pageCommand(tabId, section, pageNumber || 1, largerCap, browser),
-        cap,
-        'more',
-      ),
-      pages: fixedPages?.length,
-    };
+    return retryWithLargerCap();
   let budget = params.pageSize ?? Math.max(1, cap - jsonTextSize(prefix + noteText) - 80);
   let pages: string[] = fixedPages || [];
   if (!physicalPages && params.pageSize === undefined)
@@ -537,39 +554,34 @@ function pagedText(
       ? pageCommand(tabId, section, start + 2, pageParams, browser)
       : undefined;
   const base = `${prefix}${pages[start]}${noteText}`;
-  if (jsonTextSize(base + (next ? `\n\nnext: ${next}` : '')) > cap)
-    return {
-      text: withContinuation(
-        '',
-        pageCommand(tabId, section, start + 1, largerCap, browser),
-        cap,
-        'more',
-      ),
-      pages: fixedPages?.length,
-    };
-  return { text: next ? withNext(base, next, cap) : capText(base, cap).text, pages: pages.length };
+  if (jsonTextSize(base + (next ? `\n\nnext: ${next}` : '')) > cap) return retryWithLargerCap();
+  return {
+    ...(next ? renderReadContinuation(base, next, responseBudget) : { text: base }),
+    pages: pages.length,
+    pageSize: pageParams.pageSize,
+  };
 }
 
-function withNext(text: string, command: string, cap: number): string {
-  return withContinuation(text, command, cap, 'next');
+function withNext(text: string, command: string, budget: ResponseTextBudget): string {
+  return withContinuation(text, command, budget, 'next');
 }
 
-function withContinuation(text: string, command: string, cap: number, label: string): string {
+function withContinuation(
+  text: string,
+  command: string,
+  budget: ResponseTextBudget,
+  label: string,
+): string {
   const rendered = `${text}\n\n${label}: ${command}`;
-  return capText(rendered, cap, command, label).text;
+  return capText(rendered, budget.available, command, label, budget.overhead).text;
 }
 
-function withAdditionalNext(text: string, command: string, cap: number): string | undefined {
-  const continuation = /\n\n(next|more): ([^\n]+)$/.exec(text);
-  if (!continuation || continuation[2] === command) return withNext(text, command, cap);
-  const suffix = `\n\n${continuation[1]}: ${continuation[2]}\n\nalso: ${command}`;
-  if (jsonTextSize(suffix) > cap) return undefined;
-  const prefix = text.slice(0, continuation.index);
-  return `${capText(prefix, cap - jsonTextSize(suffix)).text}${suffix}`;
+function readBody(markdown: string, params: RequestBody, plainText = false): string {
+  return plainText || params.links ? markdown : plainLinks(markdown);
 }
 
-function readBody(markdown: string, params: RequestBody): string {
-  return params.links ? markdown : plainLinks(markdown);
+function readSectionTitle(title: string, params: RequestBody): string {
+  return params.links ? title : plainInlineLinks(title);
 }
 
 function maxCharsFor(value: unknown): number {
@@ -674,18 +686,20 @@ function windowParam(value: unknown): number | 'front' | undefined {
 }
 
 function formatRead(
-  tab: TabInfo,
+  tab: GuardedTabInfo,
   page: ConvertedPage,
+  documentEpoch: string,
   params: RequestBody,
-  note = page.note || '',
-  browser?: string,
+  note: string,
+  browser: string,
 ): RenderedRead {
   const sections = flattenSections(page.sections);
   const sectionCount = sections.some((section) => section.level > 0) ? sections.length : 0;
-  const title = oneLine(page.title || tab.title || '(untitled)');
+  const tabTitle = tab.documentEpoch === documentEpoch ? tab.title : undefined;
+  const title = oneLine(page.title || tabTitle || '(untitled)');
   const url = safeUrl(page.url);
   const header = `## ${tab.id} · ${siteForUrl(url)} · ${title}\n${url}\n${page.words.toLocaleString()} words · ${sectionCount} sections`;
-  const cap = responseTextCap(params);
+  const budget = responseTextBudget(params);
   const prefix = `${header}\n\n`;
   const sectionNumber = params.section === undefined ? undefined : String(params.section);
   if (sectionNumber !== undefined && !isSectionNumber(sectionNumber))
@@ -699,16 +713,31 @@ function formatRead(
 
   if (sectionNumber !== undefined) {
     const section = sections.find((item) => item.number === sectionNumber);
-    if (!section)
-      throw Object.assign(
-        new Error(
-          `Section ${sectionNumber} was not found. Run cobrowser read ${tab.id} to see the outline.`,
-        ),
-        { code: 'BAD_REQUEST' },
+    if (!section) {
+      const recovery = readCommand(
+        [tab.id],
+        {
+          full: params.full,
+          links: params.links,
+          maxChars: params.maxChars === undefined ? undefined : maxCharsFor(params.maxChars),
+        },
+        browser,
       );
+      const message = `Section ${sectionNumber} was not found. Run ${recovery} to see the outline.`;
+      // Leave room for the client's response envelope so the command stays whole.
+      throw error(
+        'BAD_REQUEST',
+        boundedRecoveryMessage(
+          'BAD_REQUEST',
+          message,
+          'Section not found. Read without a section.',
+          responseCap(params),
+        ),
+      );
+    }
     return pagedText(
-      readBody(section.text, params),
-      cap,
+      readBody(section.text, params, page.plainText),
+      budget,
       prefix,
       note,
       tab.id,
@@ -719,9 +748,10 @@ function formatRead(
     );
   }
 
+  const text = readBody(page.markdown, params, page.plainText);
   const rendered = pagedText(
-    readBody(page.markdown, params),
-    cap,
+    text,
+    budget,
     prefix,
     note,
     tab.id,
@@ -735,25 +765,49 @@ function formatRead(
     return rendered;
   }
 
-  const outline = sectionOutline(page.sections);
   const hasHeadings = page.sections.some((section) => section.level > 0);
   if (!hasHeadings) {
     return {
-      text: withNext(
+      ...renderReadContinuation(
         `${prefix}${rendered.pages === undefined ? 'Read a page with a larger character cap.' : `${rendered.pages} pages`}${note ? `\n\n${note}` : ''}`,
-        pageCommand(tab.id, undefined, 1, params, browser),
-        cap,
+        rendered.retryCommand ??
+          pageCommand(tab.id, undefined, 1, { ...params, pageSize: rendered.pageSize }, browser),
+        budget,
       ),
       pages: rendered.pages,
     };
   }
+  const outline = sectionOutline(sections, (title) => readSectionTitle(title, params));
+  const outlineText = `${prefix}${outline}${note ? `\n\n${note}` : ''}`;
   const firstSection = page.sections[0]?.number;
-  const next =
+  const firstSectionCommand = (commandParams: RequestBody) =>
     firstSection === undefined
-      ? pageCommand(tab.id, undefined, 1, params, browser)
-      : sectionCommand(tab.id, firstSection, params, browser);
+      ? pageCommand(tab.id, undefined, 1, commandParams, browser)
+      : readCommand([tab.id], { ...commandParams, section: firstSection }, browser);
+  const next = firstSectionCommand(params);
+  const outlineSize = jsonTextSize(outlineText);
+  if (outlineSize + jsonTextSize(`\n\nnext: ${next}`) <= budget.available)
+    return { ...renderReadContinuation(outlineText, next, budget), pages: rendered.pages };
+
+  // The first-section command on retry includes the larger cap.
+  const largestNext = firstSectionCommand({ ...params, maxChars: Number.MAX_SAFE_INTEGER });
+  const retryCap = Math.min(
+    Number.MAX_SAFE_INTEGER,
+    budget.overhead + outlineSize + jsonTextSize(`\n\nnext: ${largestNext}`),
+  );
+  const retry = readCommand([tab.id], { ...params, maxChars: retryCap }, browser);
+  const previewCap = budget.available - jsonTextSize(`\n\nnext: ${retry}`);
+  let previewSize = jsonTextSize(header);
+  let preview = previewSize <= previewCap ? header : '';
+  for (const row of outline.split('\n')) {
+    const addition = `${preview === header ? '\n\n' : '\n'}${row}`;
+    const size = jsonTextSize(addition);
+    if (previewSize + size > previewCap) break;
+    preview += addition;
+    previewSize += size;
+  }
   return {
-    text: withNext(`${prefix}${outline}${note ? `\n\n${note}` : ''}`, next, cap),
+    ...renderReadContinuation(preview, retry, budget),
     pages: rendered.pages,
   };
 }
@@ -772,14 +826,15 @@ function compactTab(tab: TabInfo): Record<string, unknown> {
   };
 }
 
-function pageData(page: ConvertedPage, pages: number | undefined): Record<string, unknown> {
+function pageData(page: ConvertedPage, pages: number | undefined, params: RequestBody) {
+  const sectionTitleLimit = params.links ? responseCap(params) : 200;
   return {
     url: safeUrl(page.url),
-    title: oneLine(pdfSafeText(page.title), 200),
+    title: oneLine(stripUnsafeControls(page.title), 200),
     words: page.words,
     sections: flattenSections(page.sections).map(({ number, title, level, words }) => ({
       number,
-      title: oneLine(pdfSafeText(title), 200),
+      title: oneLine(stripUnsafeControls(readSectionTitle(title, params)), sectionTitleLimit),
       level,
       words,
     })),
@@ -788,20 +843,64 @@ function pageData(page: ConvertedPage, pages: number | undefined): Record<string
   };
 }
 
+function boundedReadData(
+  text: string,
+  items: Array<ReturnType<typeof pageData> & { tabId?: number }>,
+  multiple: boolean,
+  cap: number,
+) {
+  const envelope = JSON.stringify({ ok: true, text, data: null }).length - 'null'.length;
+  const budget = cap - envelope;
+  const shape = (entries: Record<string, unknown>[]) => (multiple ? entries : entries[0]);
+  const fits = (entries: Record<string, unknown>[]) => {
+    const data = shape(entries);
+    return data !== undefined && JSON.stringify(data).length <= budget;
+  };
+  if (fits(items)) return shape(items);
+
+  const selected: Record<string, unknown>[] = items.map(({ tabId, pages }) => ({ tabId, pages }));
+  if (!fits(selected)) return undefined;
+  // Keep page counts and tab identities before adding optional fields.
+  for (const key of ['url', 'title', 'words', 'note', 'sections'] as const) {
+    for (const [index, item] of items.entries()) {
+      if (item[key] === undefined) continue;
+      selected[index][key] = item[key];
+      if (!fits(selected)) delete selected[index][key];
+    }
+  }
+  return selected.some((item) => Object.values(item).some((value) => value !== undefined))
+    ? shape(selected)
+    : undefined;
+}
+
 function error(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
 }
 
-function pdfSafeText(value: string): string {
-  return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+async function withReadLogLock<T>(file: string, action: () => Promise<T>): Promise<T> {
+  const directory = path.dirname(file);
+  const release = await acquireDirectoryLock(
+    path.join(directory, READ_LOG_LOCK_NAME),
+    path.join(directory, `${READ_LOG_WAITER_PREFIX}${process.pid}-`),
+    READ_LOG_LOCK_WAIT_MS,
+  ).catch((cause: unknown) => {
+    if (cause instanceof DirectoryLockTimeout)
+      throw error('TIMEOUT', 'Try again when the read log is available.');
+    throw error('BAD_REQUEST', 'Check the read log directory permissions and try again.');
+  });
+  try {
+    return await action();
+  } finally {
+    await release();
+  }
 }
 
 function safeUrl(value: unknown, maxLength = 2_000): string {
-  return redactUrl(pdfSafeText(String(value ?? '')), maxLength);
+  return redactUrl(stripUnsafeControls(String(value ?? '')), maxLength);
 }
 
 function comparableGuardUrl(value: unknown): string {
-  const text = pdfSafeText(String(value ?? ''));
+  const text = stripUnsafeControls(String(value ?? ''));
   try {
     const parsed = new URL(text);
     parsed.username = '';
@@ -856,23 +955,58 @@ function requireGuardAccess(value: unknown): GuardAccess {
   return access;
 }
 
-function safeLogEntry(value: unknown): Record<string, unknown> | undefined {
+function logPathMayBeShortened(url: string): boolean {
+  return url.length === MAX_LOG_URL_CHARS && !/[?#]/.test(url);
+}
+
+function logDenylistUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.href.length <= MAX_GUARD_URL_CHARS ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface ReadLogRecord {
+  entry: Record<string, unknown>;
+  denylistUrl?: string;
+}
+
+function safeLogEntry(value: unknown, browser: string): ReadLogRecord | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const source = value as Record<string, unknown>;
-  const entry: Record<string, unknown> = {};
+  if (source.browser !== browser) return undefined;
+  const entry: Record<string, unknown> = { browser: oneLine(browser, 80) };
   if (typeof source.time === 'string') entry.time = oneLine(source.time, 80);
-  if (typeof source.browser === 'string') entry.browser = oneLine(source.browser, 80);
   if (typeof source.agent === 'string') entry.agent = oneLine(source.agent, 120);
   if (typeof source.command === 'string') entry.command = oneLine(source.command, 80);
   if (typeof source.tabId === 'number' && Number.isSafeInteger(source.tabId) && source.tabId >= 0)
     entry.tabId = source.tabId;
-  if (typeof source.url === 'string') {
-    const url = oneLine(safeUrl(source.url), 2_000);
-    if (url) entry.url = url;
+  let denylistUrl: string | undefined;
+  const savedUrl = typeof source.url === 'string' ? source.url : '';
+  const url = safeUrl(savedUrl, MAX_LOG_URL_CHARS);
+  if (url) {
+    if (logPathMayBeShortened(savedUrl)) {
+      const saved = source.denylistUrl;
+      if (
+        typeof saved !== 'string' ||
+        logDenylistUrl(saved) !== saved ||
+        safeUrl(saved, MAX_LOG_URL_CHARS) !== url
+      )
+        return undefined;
+      denylistUrl = saved;
+    } else denylistUrl = logDenylistUrl(savedUrl);
+    if (!denylistUrl) return undefined;
+    entry.url = oneLine(url, MAX_LOG_URL_CHARS);
   }
   if (typeof source.chars === 'number' && Number.isSafeInteger(source.chars) && source.chars >= 0)
     entry.chars = source.chars;
-  return Object.keys(entry).length ? entry : undefined;
+  return { entry, denylistUrl };
 }
 
 interface HelperServerOptions {
@@ -934,9 +1068,12 @@ function createHelperServer(options: HelperServerOptions): http.Server {
     request.on('end', async () => {
       if (requestAborted) return;
       let validatedCap = MAX_CHARS;
+      let errorCap = MAX_CHARS;
       const send = (status: number, payload: unknown) => {
         if (requestAborted || response.destroyed || response.writableEnded) return;
-        const body = JSON.stringify(capResponse(payload as Record<string, unknown>, validatedCap));
+        // The client's success envelope reserve does not apply to errors.
+        const cap = status >= 400 ? errorCap : validatedCap;
+        const body = JSON.stringify(capResponse(payload as Record<string, unknown>, cap));
         response.writeHead(status, {
           'content-type': 'application/json',
           'content-length': Buffer.byteLength(body),
@@ -957,6 +1094,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             throw error('BAD_REQUEST', 'The request body is not valid JSON.');
           }
         }
+        const requestedCap = maxCharsFor(body.maxChars);
+        if (requestedCap >= MIN_SOCKET_CHARS) errorCap = requestedCap;
         validatedCap = responseCap(body);
         if (request.method !== 'POST' || !request.url?.startsWith('/v1/'))
           return send(404, {
@@ -967,7 +1106,6 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             },
           });
         const command = request.url.slice('/v1/'.length).split('?')[0];
-        const commandBrowser = continuationBrowser(home, browser);
         const assertRequestActive = () => {
           if (requestAborted || response.destroyed)
             throw error('BROWSER_OFFLINE', 'The client closed the request.');
@@ -1070,11 +1208,22 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           } else if (parsedSince !== undefined) body.sinceMs = parsedSince;
           body.window = windowParam(body.window);
           body.active = optionalBoolean(body.active, 'active');
+          body.textOnly = optionalBoolean(body.textOnly, 'textOnly');
           const offset = integerParam(body.offset, 'offset', 0, 0);
           const limit = integerParam(body.limit, 'limit', 50, 1, 200);
-          const maxChars = responseCap(body);
-          const textCap = responseTextCap(body);
-          const result = await extensionRequest('tabs', body);
+          const maxChars = maxCharsFor(body.maxChars);
+          const budget = responseTextBudget(body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const socketCap = responseCap(body);
+          const pageCap = body.textOnly
+            ? socketCap
+            : Math.min(socketCap, maxChars - structuredOverhead);
+          const result = await extensionRequest('tabs', {});
           assertRequestActive();
           const tabs = result.tabs as TabInfo[];
           const selected = filterTabs(
@@ -1082,46 +1231,68 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             { match: body.match, sinceMs: body.sinceMs, window: body.window, active: body.active },
             result.frontWindowId,
           );
+          const continuationParams =
+            body.window === 'front' ? { ...body, window: result.frontWindowId } : body;
           const visible = selected.slice(offset, offset + limit);
-          const render = () => {
-            const end = offset + visible.length;
-            const next = end < selected.length ? tabsCommand(end, body, commandBrowser) : undefined;
-            return (
+          const render = (page: TabInfo[], params = continuationParams) => {
+            const end = offset + page.length;
+            const next = end < selected.length ? tabsCommand(end, params, browser) : undefined;
+            const text =
               [
-                ...visible.map(formatTabLine),
+                ...page.map(formatTabLine),
                 `${Math.min(end, selected.length)} of ${selected.length} tabs${result.hidden ? ` · ${result.hidden} hidden by denylist` : ''}`,
-              ].join('\n') + (next ? `\n\nmore: ${next}` : '')
-            );
-          };
-          let text = render();
-          while (visible.length && jsonTextSize(text) > textCap) {
-            visible.pop();
-            text = render();
-          }
-          if (!visible.length && offset < selected.length)
-            text = withNext(
-              'The character cap is too small to list a tab.',
-              tabsCommand(
-                offset,
-                { ...body, maxChars: continuationMaxChars(maxCharsFor(body.maxChars)) },
-                commandBrowser,
-              ),
-              textCap,
-            );
-          else text = capText(text, textCap).text;
-          const payload = capResponse(
-            {
+              ].join('\n') + (next ? `\n\nmore: ${next}` : '');
+            return {
               ok: true,
               text,
-              data: {
-                tabs: visible.map(compactTab),
-                count: selected.length,
-                hidden: result.hidden || 0,
-                total: selected.length,
-              },
-            },
-            maxChars,
-          );
+              data: body.textOnly
+                ? undefined
+                : {
+                    tabs: page.map(compactTab),
+                    count: selected.length,
+                    hidden: result.hidden || 0,
+                    total: selected.length,
+                  },
+            };
+          };
+          let payload = render(visible);
+          while (visible.length && JSON.stringify(payload).length > pageCap) {
+            visible.pop();
+            payload = render(visible);
+          }
+          if (!visible.length) {
+            if (offset < selected.length) {
+              const firstPage = render([selected[offset]], {
+                ...continuationParams,
+                maxChars: Number.MAX_SAFE_INTEGER,
+              });
+              const retryCap = Math.min(
+                Number.MAX_SAFE_INTEGER,
+                maxChars - pageCap + JSON.stringify(firstPage).length,
+              );
+              const retry = tabsCommand(
+                offset,
+                { ...continuationParams, maxChars: retryCap },
+                browser,
+              );
+              if (jsonTextSize(`\n\nnext: ${retry}`) <= budget.available) {
+                payload.text = withNext(
+                  'The character cap is too small to list a tab.',
+                  retry,
+                  budget,
+                );
+              } else {
+                const advice = `Raise maxChars to ${retryCap} and retry.`;
+                payload.text =
+                  jsonTextSize(advice) <= budget.available
+                    ? advice
+                    : capText(`Raise maxChars to ${retryCap}.`, budget.available).text;
+              }
+            } else {
+              payload.text = capText(payload.text, budget.available).text;
+            }
+            if (JSON.stringify(payload).length > pageCap) payload.data = undefined;
+          }
           await ensureActive(
             visible.map((tab) => tab.url),
             visible.map((tab) => ({
@@ -1172,7 +1343,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   snapshot = (await extensionRequest(
                     'read',
                     { id },
-                    20_000,
+                    NATIVE_READ_TIMEOUT_MS,
                   )) as LoadedSnapshot['snapshot'];
                   requireDocumentEpoch(snapshot.documentEpoch);
                 } finally {
@@ -1227,7 +1398,9 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             documentEpoch,
             reloaded,
             note,
-            rendered: render ? formatRead(tab, page, body, note, commandBrowser) : undefined,
+            rendered: render
+              ? formatRead(tab, page, documentEpoch, body, note, browser)
+              : undefined,
           };
         };
         if (command === 'read') {
@@ -1244,95 +1417,108 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             body.pageSize = integerParam(body.pageSize, 'pageSize', 1, 1);
           body.full = optionalBoolean(body.full, 'full');
           body.links = optionalBoolean(body.links, 'links');
-          const maxChars = responseCap(body);
-          const textCap = responseTextCap(body);
+          const socketCap = responseCap(body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const structuredCap = Math.min(
+            socketCap,
+            maxCharsFor(body.maxChars) - structuredOverhead,
+          );
+          const budget = responseTextBudget(body);
+          const textCap = budget.available;
           const items: Array<{
-            id: number;
-            data: Record<string, unknown>;
-            url: string;
+            tab: GuardTab;
+            sourceUrls: string[];
+            data: ReturnType<typeof pageData>;
             chars: number;
           }> = [];
-          const guardUrls: string[] = [];
-          const guardTabs: GuardTab[] = [];
           let text = '';
-          let remaining: string | undefined;
-          for (let index = 0; index < ids.length; index++) {
-            if (index > 0 && continuationCommand(text)) {
-              remaining = readCommand(ids.slice(index), body, commandBrowser);
-              break;
-            }
-            const item = await readOne(ids[index], body.full === true, true);
+          let completePrefix: { text: string; tabCount: number } | undefined;
+          for (const [index, id] of ids.entries()) {
+            const item = await readOne(id, body.full === true, true);
             const rendered = item.rendered!;
             const candidate = text ? `${text}\n\n${rendered.text}` : rendered.text;
-            if (jsonTextSize(candidate) > textCap) {
-              remaining = readCommand(ids.slice(index), body, commandBrowser);
-              break;
-            }
+            const candidateSize = jsonTextSize(candidate);
+            if (candidateSize > textCap) break;
             // Keep only response metadata after each converted page is rendered.
             items.push({
-              id: item.id,
-              data: pageData(item.page, rendered.pages),
-              url: safeUrl(item.page.url),
+              tab: { id: item.id, url: item.page.url, documentEpoch: item.documentEpoch },
+              sourceUrls: item.sourceUrls,
+              data: pageData(item.page, rendered.pages, body),
               chars: rendered.text.length,
             });
-            guardUrls.push(item.page.url, ...item.sourceUrls);
-            guardTabs.push({ id: item.id, url: item.page.url, documentEpoch: item.documentEpoch });
             text = candidate;
+            if (index + 1 < ids.length) {
+              const remaining = readCommand(ids.slice(index + 1), body, browser);
+              const suffix = remainingReadSuffix(
+                remaining,
+                rendered.nextCommand,
+                textCap - candidateSize,
+              );
+              if (suffix !== undefined)
+                completePrefix = { text: candidate + suffix, tabCount: items.length };
+            }
+            if (rendered.nextCommand) break;
           }
-          if (remaining && continuationCommand(text) !== remaining) {
-            const combined = withAdditionalNext(text, remaining, textCap);
-            const original = text.replace(/\n\n(?:next|more): [^\n]+$/, '');
-            if (combined !== undefined && combined.startsWith(original)) text = combined;
-            else
-              text = withNext(
+          if (items.length < ids.length) {
+            items.length = completePrefix?.tabCount ?? 0;
+            text =
+              completePrefix?.text ??
+              withNext(
                 '',
                 readCommand(
                   ids,
                   { ...body, maxChars: continuationMaxChars(maxCharsFor(body.maxChars)) },
-                  commandBrowser,
+                  browser,
                 ),
-                textCap,
+                budget,
               );
-          } else text = capText(text, textCap).text;
+          }
+          const guardUrls = items.flatMap(({ tab, sourceUrls }) => [tab.url, ...sourceUrls]);
+          const guardTabs = items.map(({ tab }) => tab);
           await ensureActive(guardUrls, guardTabs);
-          for (const item of items)
+          for (const { tab, chars } of items)
             await recordRead({
               time: new Date().toISOString(),
               browser,
               agent: requestAgent(request.headers['x-cobrowser-agent']),
               command: 'read',
-              tabId: item.id,
-              url: item.url,
-              chars: item.chars,
+              tabId: tab.id,
+              url: tab.url,
+              chars,
             });
           await ensureActive(guardUrls, guardTabs);
-          return send(
-            200,
-            capResponse(
-              {
-                ok: true,
-                text,
-                data:
-                  ids.length === 1
-                    ? items[0].data
-                    : items.map((item) => ({ tabId: item.id, ...item.data })),
-              },
-              maxChars,
-            ),
+          const multiple = ids.length > 1;
+          const data = boundedReadData(
+            text,
+            items.map(({ tab, data }) => (multiple ? { tabId: tab.id, ...data } : data)),
+            multiple,
+            structuredCap,
           );
+          return send(200, { ok: true, text, data });
         }
         if (command === 'find') {
           const id = numericParam(body.id, 'tab id');
           const query = (boundedText(body.query, 'query', MAX_SEARCH_CHARS) || '').trim();
           if (!query) throw error('BAD_REQUEST', 'A search phrase is required.');
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const { available: textCap, overhead } = responseTextBudget(body);
           const item = await readOne(id);
-          const matches = findInMarkdown(readBody(item.page.markdown, {}), query);
+          const { page } = item;
+          const matches = page.sheetTable
+            ? findInSheetTable(page.markdown, query)
+            : page.plainText
+              ? findInPlainText(page.markdown, query)
+              : findInMarkdown(readBody(page.markdown, {}), query);
           const text = matches.length
             ? matches
                 .map(
-                  (match, index) => `${index + 1}. [${match.section}] ${pdfSafeText(match.line)}`,
+                  (match, index) =>
+                    `${index + 1}. [${match.section}] ${stripUnsafeControls(match.line)}`,
                 )
                 .join('\n')
             : `No matches for ${JSON.stringify(query)}.`;
@@ -1346,7 +1532,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'find',
             tabId: id,
-            url: safeUrl(item.page.url),
+            url: item.page.url,
             chars: text.length,
           });
           await ensureActive(
@@ -1361,8 +1547,9 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 text: capText(
                   text,
                   textCap,
-                  findCommand(id, query, maxChars, commandBrowser),
+                  findCommand(id, query, maxChars, browser),
                   'next',
+                  overhead,
                 ).text,
                 data: { matches },
               },
@@ -1380,9 +1567,18 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const selector = boundedText(body.selector, 'selector', MAX_SELECTOR_CHARS) || '';
           if (!selector.trim()) throw error('BAD_REQUEST', 'A CSS selector is required.');
           const html = optionalBoolean(body.html, 'html') || false;
+          const textOnly = optionalBoolean(body.textOnly, 'textOnly') || false;
           const limit = integerParam(body.limit, 'limit', 20, 1, 100);
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const budget = responseTextBudget(body);
+          const socketCap = responseCap(body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const structuredCap = Math.min(socketCap, maxChars - structuredOverhead);
           const offset = integerParam(body.offset, 'offset', 0, 0);
           const tab = (await extensionRequest('tab', { id })) as TabInfo;
           const result = await extensionRequest(
@@ -1398,7 +1594,11 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           );
           assertRequestActive();
           const values = Array.isArray(result?.values)
-            ? result.values.map((value: unknown) => redactEmbeddedUrls(pdfSafeText(String(value))))
+            ? result.values.map((value: unknown) => {
+                const clean = stripUnsafeControls(String(value));
+                // The extension already parsed HTML attributes in their document context.
+                return html ? clean : redactEmbeddedUrls(clean);
+              })
             : undefined;
           const output =
             typeof result?.text === 'string'
@@ -1410,16 +1610,17 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           let text =
             output || (offset ? 'No more query text.' : 'No elements matched the selector.');
           let nextOffset: number | undefined;
-          if (hasMore || jsonTextSize(text) > textCap) {
+          let outputValues = values;
+          if (hasMore || jsonTextSize(text) > budget.available) {
             const reserve = queryCommand(
               id,
               selector,
               { ...body, html, offset: Number.MAX_SAFE_INTEGER },
               maxChars,
-              commandBrowser,
+              browser,
             );
-            const budget = textCap - jsonTextSize(`\n\nnext: ${reserve}`);
-            const fragment = capText(output, Math.max(0, budget)).text;
+            const fragmentBudget = budget.available - jsonTextSize(`\n\nnext: ${reserve}`);
+            const fragment = capText(output, Math.max(0, fragmentBudget)).text;
             if (fragment) {
               nextOffset = offset + fragment.length;
               text = withNext(
@@ -1429,9 +1630,9 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   selector,
                   { ...body, html, offset: nextOffset },
                   maxChars,
-                  commandBrowser,
+                  browser,
                 ),
-                textCap,
+                budget,
               );
             } else {
               text = withNext(
@@ -1441,10 +1642,40 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   selector,
                   { ...body, html, offset },
                   continuationMaxChars(maxChars),
-                  commandBrowser,
+                  browser,
                 ),
-                textCap,
+                budget,
               );
+            }
+          } else if (!textOnly && offset === 0 && values !== undefined) {
+            const fullSize = JSON.stringify({ ok: true, text, data: { values, offset } }).length;
+            if (fullSize > structuredCap) {
+              const retryCap = Math.min(
+                Number.MAX_SAFE_INTEGER,
+                maxChars - structuredCap + fullSize,
+              );
+              const retry = queryCommand(
+                id,
+                selector,
+                { ...body, html, offset },
+                retryCap,
+                browser,
+                true,
+              );
+              const suffix = `\n\nmore: ${retry}`;
+              const notice = 'Retry for structured values at the same offset.';
+              const preview = `${text}\n\n${notice}`;
+              if (jsonTextSize(suffix) <= budget.available) {
+                text = withContinuation(
+                  jsonTextSize(preview + suffix) <= budget.available ? preview : notice,
+                  retry,
+                  budget,
+                  'more',
+                );
+              } else {
+                text = capText(`Raise maxChars to ${retryCap} and retry.`, budget.available).text;
+              }
+              outputValues = undefined;
             }
           }
           await ensureActive(
@@ -1463,7 +1694,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'query',
             tabId: id,
-            url: safeUrl(result?.url || tab.url),
+            url: result?.url || tab.url,
             chars: text.length,
           });
           await ensureActive(
@@ -1483,19 +1714,26 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 ok: true,
                 text,
                 data: {
-                  values: nextOffset === undefined && !hasMore ? values : undefined,
+                  values: nextOffset === undefined && !hasMore ? outputValues : undefined,
                   offset,
                   nextOffset,
                 },
               },
-              responseCap(body),
+              socketCap,
             ),
           );
         }
         if (command === 'selection') {
           const id = body.id === undefined ? undefined : numericParam(body.id, 'tab id');
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const { available: textCap, overhead } = responseTextBudget(body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const structuredCap = Math.min(responseCap(body), maxChars - structuredOverhead);
           const result = await extensionRequest(
             'selection',
             id === undefined ? {} : { id },
@@ -1503,23 +1741,24 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           );
           assertRequestActive();
           const text = redactEmbeddedUrls(
-            pdfSafeText(typeof result.text === 'string' ? result.text : '(no text is selected)'),
+            stripUnsafeControls(
+              typeof result.text === 'string' ? result.text : '(no text is selected)',
+            ),
           );
-          const safeResult = {
+          const source = {
             tabId:
               typeof result.tabId === 'number' && Number.isSafeInteger(result.tabId)
                 ? result.tabId
                 : undefined,
             url: safeUrl(result.url),
-            text,
           };
           await ensureActive(
             [result.url],
-            safeResult.tabId === undefined
+            source.tabId === undefined
               ? []
               : [
                   {
-                    id: safeResult.tabId,
+                    id: source.tabId,
                     url: result.url,
                     documentEpoch: requireDocumentEpoch(result.documentEpoch),
                   },
@@ -1530,37 +1769,36 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             browser,
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'selection',
-            tabId: safeResult.tabId,
-            url: safeResult.url,
+            tabId: source.tabId,
+            url: result.url,
             chars: text.length,
           });
           await ensureActive(
             [result.url],
-            safeResult.tabId === undefined
+            source.tabId === undefined
               ? []
               : [
                   {
-                    id: safeResult.tabId,
+                    id: source.tabId,
                     url: result.url,
                     documentEpoch: requireDocumentEpoch(result.documentEpoch),
                   },
                 ],
           );
+          const payload = {
+            ok: true,
+            text: capText(
+              text,
+              textCap,
+              selectionCommand(source.tabId, maxChars, browser),
+              'next',
+              overhead,
+            ).text,
+          };
+          const full = { ...payload, data: { ...source, text } };
           return send(
             200,
-            capResponse(
-              {
-                ok: true,
-                text: capText(
-                  text,
-                  textCap,
-                  selectionCommand(safeResult.tabId, maxChars, commandBrowser),
-                  'next',
-                ).text,
-                data: safeResult,
-              },
-              responseCap(body),
-            ),
+            JSON.stringify(full).length <= structuredCap ? full : { ...payload, data: source },
           );
         }
         if (command === 'screenshot') {
@@ -1615,7 +1853,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'screenshot',
             tabId: safeResult.tabId,
-            url: safeResult.url,
+            url: result.url,
             chars: 0,
           });
           await ensureActive(
@@ -1635,44 +1873,48 @@ function createHelperServer(options: HelperServerOptions): http.Server {
         if (command === 'log') {
           const limit = integerParam(body.limit, 'limit', 20, 1, 200);
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const { available: textCap, overhead } = responseTextBudget(body);
           await extensionRequest('tabs', {});
           assertRequestActive();
-          let entries: Record<string, unknown>[] = [];
-          for (const file of [readsLog, `${readsLog}.1`]) {
-            if (entries.length >= limit) break;
-            try {
-              const lines = (await fsp.readFile(file, 'utf8')).split('\n');
-              for (let index = lines.length - 1; index >= 0 && entries.length < limit; index--) {
-                if (!lines[index]) continue;
-                try {
-                  const entry = JSON.parse(lines[index]);
-                  const normalized = safeLogEntry(entry);
-                  if (normalized) entries.push(normalized);
-                } catch {
-                  /* A partial or corrupt line should not hide older valid reads. */
+          const records = await withReadLogLock(readsLog, async () => {
+            const entries: ReadLogRecord[] = [];
+            for (const file of [readsLog, `${readsLog}.1`]) {
+              if (entries.length >= limit) break;
+              try {
+                const lines = (await fsp.readFile(file, 'utf8')).split('\n');
+                for (let index = lines.length - 1; index >= 0 && entries.length < limit; index--) {
+                  if (!lines[index]) continue;
+                  try {
+                    const entry = JSON.parse(lines[index]);
+                    const normalized = safeLogEntry(entry, browser);
+                    if (normalized) entries.push(normalized);
+                  } catch {
+                    /* A partial or corrupt line should not hide older valid reads. */
+                  }
                 }
+              } catch {
+                /* A missing or unreadable log file should not hide another valid one. */
               }
-            } catch {
-              /* A missing or unreadable log file should not hide another valid one. */
             }
-          }
+            return entries;
+          });
+          const entries = records.map(({ entry }) => entry);
           const text =
             entries
               .map(
                 (entry) =>
-                  `${oneLine(entry.time)} ${oneLine(entry.browser || browser, 80)} ${oneLine(entry.agent || 'unknown', 120)} ${oneLine(entry.command)} tab ${oneLine(entry.tabId ?? '-', 32)}${entry.url ? ` ${oneLine(entry.url)}` : ''}`,
+                  `${oneLine(entry.time)} ${entry.browser} ${oneLine(entry.agent || 'unknown', 120)} ${oneLine(entry.command)} tab ${oneLine(entry.tabId ?? '-', 32)}${entry.url ? ` ${oneLine(entry.url)}` : ''}`,
               )
               .join('\n') || 'No reads yet.';
           await ensureActive(
-            entries.flatMap((entry) => (typeof entry.url === 'string' ? [entry.url] : [])),
+            records.flatMap(({ denylistUrl }) => (denylistUrl ? [denylistUrl] : [])),
           );
           return send(
             200,
             capResponse(
               {
                 ok: true,
-                text: capText(text, textCap, logCommand(limit, maxChars, commandBrowser), 'next')
+                text: capText(text, textCap, logCommand(limit, maxChars, browser), 'next', overhead)
                   .text,
                 data: entries,
               },
@@ -1683,17 +1925,25 @@ function createHelperServer(options: HelperServerOptions): http.Server {
         throw error('BAD_REQUEST', 'Unknown cobrowser command. Use a supported cobrowser command.');
       } catch (error: any) {
         const code = normalizeErrorCode(error?.code, 'BAD_REQUEST');
-        const message = oneLine(error?.message || 'The cobrowser request failed.', 500);
-        let maxChars = MAX_CHARS;
-        try {
-          maxChars = responseCap(body);
-        } catch {
-          /* Keep the full useful error when the requested cap is itself invalid. */
+        let message = oneLine(error?.message || 'The cobrowser request failed.', 500);
+        const missingTab =
+          code === 'TAB_NOT_FOUND'
+            ? /^Tab (\d+) was not found\.(?: Run cobrowser tabs and choose an existing tab\.)?$/.exec(
+                message,
+              )
+            : null;
+        if (missingTab) {
+          const recovery = [...commandPrefix(browser), 'tabs'];
+          if (body.maxChars !== undefined) recovery.push('--max-chars', String(errorCap));
+          const problem = `Tab ${missingTab[1]} was not found`;
+          message = boundedRecoveryMessage(
+            code,
+            `${problem}, so run ${recovery.join(' ')} and choose an existing tab.`,
+            `${problem}, so choose an existing tab.`,
+            validatedCap,
+          );
         }
-        send(
-          code === 'BAD_REQUEST' ? 400 : 500,
-          capResponse({ ok: false, error: { code, message } }, maxChars),
-        );
+        send(code === 'BAD_REQUEST' ? 400 : 500, { ok: false, error: { code, message } });
       }
     });
   });
@@ -1736,10 +1986,12 @@ function unlinkOwnedSocket(socketPath: string, owned: SocketIdentity | undefined
 async function run() {
   const home = homeDir();
   const browser = browserName();
+  const logs = path.join(home, 'logs');
   await fsp.mkdir(path.join(home, 'run'), { recursive: true, mode: 0o700 });
-  await fsp.mkdir(path.join(home, 'logs'), { recursive: true, mode: 0o700 });
+  await fsp.mkdir(logs, { recursive: true, mode: 0o700 });
   await fsp.chmod(path.join(home, 'run'), 0o700);
-  await fsp.chmod(path.join(home, 'logs'), 0o700);
+  await fsp.chmod(logs, 0o700);
+  await recoverDirectoryLockWaiters(path.join(logs, READ_LOG_WAITER_PREFIX)).catch(() => undefined);
   const logger = new Logger(logFile(home, browser));
   const socketPath = path.join(home, 'run', `${browser}.sock`);
   if (Buffer.byteLength(socketPath, 'utf8') >= 104)
@@ -1748,26 +2000,37 @@ async function run() {
     );
   if (fs.existsSync(socketPath)) {
     const staleSocket = socketIdentity(socketPath);
-    const alive = await new Promise<boolean>((resolve) => {
+    type ProbeResult = 'connected' | 'refused' | 'missing' | 'unverified';
+    const probe = await new Promise<ProbeResult>((resolve) => {
       const socket = net.createConnection(socketPath);
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
-      const done = (value: boolean) => {
+      const done = (value: ProbeResult) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
         socket.destroy();
         resolve(value);
       };
-      socket.once('connect', () => done(true));
-      socket.once('error', () => done(false));
-      timer = setTimeout(() => done(false), 250);
+      socket.once('connect', () => done('connected'));
+      socket.once('error', (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ECONNREFUSED') done('refused');
+        else if (error.code === 'ENOENT') done('missing');
+        else done('unverified');
+      });
+      timer = setTimeout(() => done('unverified'), 250);
     });
-    if (alive) {
+    if (probe === 'connected') {
       logger.write('another helper is running');
       return;
     }
-    unlinkOwnedSocket(socketPath, staleSocket);
+    if (probe === 'unverified') {
+      logger.write(
+        'Could not verify the existing helper socket, so run cobrowser doctor and try again.',
+      );
+      return;
+    }
+    if (probe === 'refused') unlinkOwnedSocket(socketPath, staleSocket);
   }
   const router = new ExtensionRouter(
     extensionDiskVersion(home),
@@ -1795,20 +2058,21 @@ async function run() {
   let server: http.Server | undefined;
   let ownedSocket: SocketIdentity | undefined;
   let stopping = false;
-  const readsLog = path.join(home, 'logs', 'reads.jsonl');
+  const readsLog = path.join(logs, 'reads.jsonl');
   let readLogQueue: Promise<void> = Promise.resolve();
   const appendLog = (entry: Record<string, unknown>) => {
     readLogQueue = readLogQueue
       .catch(() => undefined)
       .then(async () => {
         try {
-          const existing = await fsp.stat(readsLog).catch(() => undefined);
-          if (existing && existing.size > MAX_READ_LOG_BYTES) {
-            await fsp.rm(`${readsLog}.1`, { force: true });
-            await fsp.rename(readsLog, `${readsLog}.1`);
-          }
-          await fsp.appendFile(readsLog, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-          await fsp.chmod(readsLog, 0o600);
+          await withReadLogLock(readsLog, async () => {
+            const existing = await fsp.stat(readsLog).catch(() => undefined);
+            if (existing && existing.size > MAX_READ_LOG_BYTES) {
+              await fsp.rename(readsLog, `${readsLog}.1`);
+            }
+            await fsp.appendFile(readsLog, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+            await fsp.chmod(readsLog, 0o600);
+          });
         } catch {
           /* logging must not break a read */
         }
@@ -1820,7 +2084,10 @@ async function run() {
       ...entry,
       time: typeof entry.time === 'string' ? entry.time : new Date().toISOString(),
     };
-    if (typeof normalized.url === 'string') normalized.url = safeUrl(normalized.url);
+    const fullUrl = typeof entry.url === 'string' ? entry.url : '';
+    const url = safeUrl(fullUrl, MAX_LOG_URL_CHARS);
+    normalized.url = url;
+    if (logPathMayBeShortened(url)) normalized.denylistUrl = logDenylistUrl(fullUrl);
     await appendLog(normalized);
     router.event('read', {
       command: normalized.command,

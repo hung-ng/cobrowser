@@ -3,7 +3,70 @@ type Container = { kind: 'quote' } | { kind: 'list'; indent: number };
 interface MarkdownLine {
   raw: string;
   content: string;
-  kind: 'prose' | 'code' | 'fence';
+  kind: 'prose' | 'code' | 'fence' | 'html-table';
+  tableCloseOffset?: number;
+}
+
+type MarkdownBlock =
+  | { raw: string; content: string; sourceIndex: number; kind: 'prose' | 'code' | 'fence' }
+  | { raw: string; content: string; sourceIndex: number; kind: 'html-table'; suffix: string };
+
+export function* htmlTags(
+  source: string,
+  start = 0,
+): Generator<{ start: number; end: number; name: string; closing: boolean }> {
+  const tag = /<!--[\s\S]*?-->|<(\/?)([a-z][\w:-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>/gi;
+  tag.lastIndex = start;
+  for (let match = tag.exec(source); match; match = tag.exec(source)) {
+    if (match[2])
+      yield {
+        start: match.index,
+        end: tag.lastIndex,
+        name: match[2].toLowerCase(),
+        closing: Boolean(match[1]),
+      };
+  }
+}
+
+function htmlTableEnd(markdown: string, start: number): number | undefined {
+  const tags = htmlTags(markdown, start);
+  const first = tags.next();
+  if (first.done || first.value.closing || first.value.start !== start) return undefined;
+  const linked = first.value.name === 'a';
+  if (linked) {
+    const table = tags.next();
+    if (
+      table.done ||
+      table.value.name !== 'table' ||
+      table.value.closing ||
+      markdown.slice(first.value.end, table.value.start).trim()
+    )
+      return undefined;
+  } else if (first.value.name !== 'table') return undefined;
+  let depth = 1;
+  for (const tag of tags) {
+    if (tag.name !== 'table') continue;
+    depth += tag.closing ? -1 : 1;
+    if (depth !== 0) continue;
+    if (!linked) return tag.end;
+    const anchor = tags.next();
+    return !anchor.done &&
+      anchor.value.name === 'a' &&
+      anchor.value.closing &&
+      !markdown.slice(tag.end, anchor.value.start).trim()
+      ? anchor.value.end
+      : undefined;
+  }
+  return undefined;
+}
+
+function tableLine(raw: string, content: string, closeOffset: number): MarkdownLine {
+  return {
+    raw,
+    content,
+    kind: 'html-table',
+    tableCloseOffset: closeOffset <= raw.length ? closeOffset : undefined,
+  };
 }
 
 function removeIndent(text: string, amount: number): string | undefined {
@@ -26,7 +89,12 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
   let containers: Container[] = [];
   let fence: { marker: string; length: number } | undefined;
   let paragraph = false;
+  let offset = 0;
+  let tableEnd = 0;
+  let unclosedTable = false;
   for (const raw of markdown.match(/[^\n]*\n|[^\n]+$/g) || []) {
+    const lineStart = offset;
+    offset += raw.length;
     const line = raw.replace(/\r?\n$/, '');
     let content = line;
     let matched = 0;
@@ -45,6 +113,10 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
       fence = undefined;
       if (line.trim()) containers = containers.slice(0, matched);
       paragraph = false;
+    }
+    if (lineStart < tableEnd) {
+      yield tableLine(raw, content, tableEnd - lineStart);
+      continue;
     }
     if (fence) {
       const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
@@ -100,8 +172,53 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
       yield { raw, content, kind: 'fence' };
       continue;
     }
+    const tableStart = /^ {0,3}<(table|a)(?=[\s>]|$)/i.exec(content)?.[1].toLowerCase();
+    if (!unclosedTable && tableStart) {
+      const start = lineStart + raw.indexOf(content.trimStart());
+      const end = htmlTableEnd(markdown, start);
+      if (end === undefined) unclosedTable = tableStart === 'table';
+      else {
+        tableEnd = end;
+        paragraph = false;
+        yield tableLine(raw, content, tableEnd - lineStart);
+        continue;
+      }
+    }
     paragraph = !/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:=+|-+)[ \t]*$|(?:[-*_][ \t]*){3,}$)/.test(content);
     yield { raw, content, kind: 'prose' };
+  }
+}
+
+export function* markdownBlocks(markdown: string): Generator<MarkdownBlock> {
+  let index = 0;
+  let tableStart = 0;
+  let raw = '';
+  let rows: string[] = [];
+  for (const line of markdownLines(markdown)) {
+    const sourceIndex = index++;
+    if (line.kind !== 'html-table') {
+      yield { raw: line.raw, content: line.content, kind: line.kind, sourceIndex };
+      continue;
+    }
+    if (!rows.length) tableStart = sourceIndex;
+    const end = line.tableCloseOffset;
+    if (end === undefined) {
+      raw += line.raw;
+      rows.push(line.content);
+      continue;
+    }
+    const suffix = line.raw.slice(end);
+    const suffixLength = suffix.replace(/\r?\n$/, '').length;
+    rows.push(line.content.slice(0, line.content.length - suffixLength));
+    yield {
+      kind: 'html-table',
+      raw: raw + line.raw.slice(0, end),
+      content: rows.join('\n'),
+      suffix,
+      sourceIndex: tableStart,
+    };
+    raw = '';
+    rows = [];
   }
 }
 

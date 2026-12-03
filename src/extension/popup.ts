@@ -1,4 +1,4 @@
-import { redactEmbeddedUrls } from '../shared/url.js';
+import { redactUrlLine } from '../shared/url.js';
 
 const status = document.querySelector<HTMLElement>('#status');
 const toggle = document.querySelector<HTMLInputElement>('#paused');
@@ -6,12 +6,7 @@ const recent = document.querySelector<HTMLElement>('#recent');
 let pauseWriteQueue: Promise<void> = Promise.resolve();
 let pauseWriteVersion = 0;
 function displayValue(value: unknown, maxLength: number): string {
-  return redactEmbeddedUrls(
-    String(value ?? '')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim(),
-  ).slice(0, maxLength);
+  return redactUrlLine(value).slice(0, maxLength);
 }
 function render(state: {
   connected?: unknown;

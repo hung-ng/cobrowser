@@ -1,23 +1,32 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
 import {
   inspectAgentRegistration,
   updateAgentRegistration,
   type AgentCommand,
 } from './agent-registration.js';
-import { readResponseBody } from './client.js';
+import { readResponseBody, shortPhysicalSocketHome, socketAddressFits } from './client.js';
 import { InstallTransaction, physicalPath } from './install-transaction.js';
 import { SETUP_LOCK_NAME, withSetupLock } from './setup-lock.js';
-import { EXTENSION_ID, PROTOCOL_VERSION, PUBLIC_KEY, VERSION } from './shared/constants.js';
+import {
+  EXTENSION_ID,
+  PROTOCOL_VERSION,
+  PUBLIC_KEY,
+  READ_LOG_LOCK_NAME,
+  VERSION,
+} from './shared/constants.js';
 import { extensionBuildRevision } from './shared/extension-build.js';
 
 const SKILL_MARKER = '.cobrowser-managed';
 const SKILL_MARKER_CONTENT = 'cobrowser\n';
+const RUN_DIRECTORY_MODE = 0o700;
+const RUNTIME_SCRIPTS = ['cli.js', 'client.js', 'helper.js'];
 export const SUPPORTED_BROWSERS = [
   'arc',
   'chrome',
@@ -45,6 +54,7 @@ export function browserHostDirectory(
   browser: SupportedBrowser,
   homeDirectory = userHome(),
   platform: NodeJS.Platform = process.platform,
+  environment = process.env,
 ): string {
   if (platform === 'darwin') {
     if (browser === 'arc')
@@ -69,25 +79,35 @@ export function browserHostDirectory(
     edge: 'microsoft-edge',
     vivaldi: 'vivaldi',
   }[browser as Exclude<SupportedBrowser, 'arc'>];
-  return path.join(homeDirectory, `.config/${configDir}/NativeMessagingHosts`);
+  const override =
+    platform === 'linux' && (browser === 'chrome' || browser === 'chromium')
+      ? [environment.CHROME_CONFIG_HOME, environment.XDG_CONFIG_HOME].find(
+          (directory) => directory && path.isAbsolute(directory),
+        )
+      : undefined;
+  return path.join(
+    override ?? path.join(homeDirectory, '.config'),
+    configDir,
+    'NativeMessagingHosts',
+  );
 }
 
 export function detectBrowsers(): SupportedBrowser[] {
   const candidates = SUPPORTED_BROWSERS.filter((browser) => {
     if (process.platform === 'darwin') {
-      const application =
-        browser === 'arc'
-          ? '/Applications/Arc.app'
-          : browser === 'chrome'
-            ? '/Applications/Google Chrome.app'
-            : browser === 'chromium'
-              ? '/Applications/Chromium.app'
-              : browser === 'brave'
-                ? '/Applications/Brave Browser.app'
-                : browser === 'edge'
-                  ? '/Applications/Microsoft Edge.app'
-                  : '/Applications/Vivaldi.app';
-      return fs.existsSync(application) || fs.existsSync(browserHostDirectory(browser));
+      const application = {
+        arc: 'Arc.app',
+        chrome: 'Google Chrome.app',
+        chromium: 'Chromium.app',
+        brave: 'Brave Browser.app',
+        edge: 'Microsoft Edge.app',
+        vivaldi: 'Vivaldi.app',
+      }[browser];
+      return (
+        fs.existsSync(path.join('/Applications', application)) ||
+        fs.existsSync(path.join(userHome(), 'Applications', application)) ||
+        fs.existsSync(browserHostDirectory(browser))
+      );
     }
     if (browser === 'arc') return false;
     const executableNames = {
@@ -105,8 +125,29 @@ export function detectBrowsers(): SupportedBrowser[] {
 function home(): string {
   return path.resolve(process.env.COBROWSER_HOME || path.join(userHome(), '.cobrowser'));
 }
+
+function socketPathsFit(root: string, browsers: Iterable<string>): boolean {
+  for (const browser of browsers)
+    if (!socketAddressFits(path.join(root, 'run', `${browser}.sock`))) return false;
+  return true;
+}
+
+function stableInstallRoot(
+  requestedRoot: string,
+  physicalRoot: string,
+  browsers: Iterable<string>,
+): string {
+  const stableRoot = shortPhysicalSocketHome(physicalRoot);
+  return socketPathsFit(stableRoot, browsers) ? stableRoot : requestedRoot;
+}
+
 function setupConfigPath(root: string): string {
   return path.join(root, 'config.json');
+}
+
+function relativeWithin(directory: string, file: string): string | undefined {
+  const relative = path.relative(directory, file);
+  return relative === '..' || relative.startsWith(`..${path.sep}`) ? undefined : relative;
 }
 
 export function isCobrowserSkill(file: string): boolean {
@@ -120,37 +161,73 @@ export function isCobrowserSkill(file: string): boolean {
   }
 }
 
-function configuredNativeHostBrowsers(root: string): Set<string> {
+function explicitNativeHostBrowsers(value: unknown): Set<string> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return new Set(
+    value
+      .filter(
+        (browser): browser is string => typeof browser === 'string' && isSimpleBrowserName(browser),
+      )
+      .map((browser) => browser.toLowerCase()),
+  );
+}
+
+function legacyNativeHostRoot({ browser, directory }: NativeHostRecord): string | undefined {
   try {
-    const parsed = JSON.parse(fs.readFileSync(setupConfigPath(root), 'utf8')) as {
-      nativeHosts?: unknown;
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(directory, 'cobrowser.json'), 'utf8'),
+    ) as { path?: unknown } | null;
+    const launcher = manifest?.path;
+    if (
+      typeof launcher !== 'string' ||
+      !path.isAbsolute(launcher) ||
+      !isNativeHostManifest(manifest, launcher)
+    )
+      return undefined;
+    const physicalLauncher = fs.realpathSync(launcher);
+    const owner = path.dirname(path.dirname(physicalLauncher));
+    if (physicalLauncher === path.join(owner, 'hosts', browser) && fs.statSync(launcher).isFile())
+      return owner;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function configuredNativeHostBrowsers(root: string): Set<string> {
+  let physicalRoot = root;
+  try {
+    physicalRoot = fs.realpathSync(root);
+    const parsed = JSON.parse(fs.readFileSync(setupConfigPath(physicalRoot), 'utf8')) as {
       configuredBrowsers?: unknown;
     };
-    const configured = new Set<string>();
-    if (Array.isArray(parsed.configuredBrowsers))
-      for (const browser of parsed.configuredBrowsers)
-        if (typeof browser === 'string' && isSimpleBrowserName(browser))
-          configured.add(browser.toLowerCase());
-    if (!Array.isArray(parsed.nativeHosts)) return configured;
-    for (const browser of parsed.nativeHosts.flatMap((value) => {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
-      const browser = (value as { browser?: unknown }).browser;
-      if (typeof browser !== 'string' || !isSimpleBrowserName(browser)) return [];
-      const normalizedBrowser = browser.toLowerCase();
-      if (!(SUPPORTED_BROWSERS as readonly string[]).includes(normalizedBrowser))
-        return [normalizedBrowser];
-      // Setup records built-in defaults too, so a custom directory identifies an explicit install.
-      const directory = (value as { directory?: unknown }).directory;
-      return typeof directory === 'string' &&
-        path.resolve(directory) !== browserHostDirectory(normalizedBrowser as SupportedBrowser)
-        ? [normalizedBrowser]
-        : [];
-    }))
-      configured.add(browser);
-    return configured;
+    const explicit = explicitNativeHostBrowsers(parsed.configuredBrowsers);
+    if (explicit) return explicit;
   } catch {
-    return new Set();
+    /* Older installs may have no registry. */
   }
+  const configured = new Set<string>();
+  for (const record of nativeHostRecords(physicalRoot)) {
+    const { browser, directory } = record;
+    const builtIn = SUPPORTED_BROWSERS.find((name) => name === browser);
+    if (!builtIn) {
+      configured.add(browser);
+      continue;
+    }
+    const owner = legacyNativeHostRoot(record);
+    if (owner !== undefined) {
+      if (owner === physicalRoot) configured.add(browser);
+      continue;
+    }
+    // Legacy registries listed default paths even for browsers setup had never registered.
+    const savedPath = path.resolve(directory);
+    if (
+      savedPath !== browserHostDirectory(builtIn) &&
+      savedPath !== browserHostDirectory(builtIn, userHome(), process.platform, {})
+    )
+      configured.add(browser);
+  }
+  return configured;
 }
 
 async function writeFileAtomic(file: string, data: string, mode: number) {
@@ -189,7 +266,9 @@ function nativeHostRecords(root: string): NativeHostRecord[] {
   try {
     const parsed = JSON.parse(fs.readFileSync(setupConfigPath(root), 'utf8')) as {
       nativeHosts?: unknown;
+      configuredBrowsers?: unknown;
     };
+    const configured = explicitNativeHostBrowsers(parsed.configuredBrowsers);
     if (Array.isArray(parsed.nativeHosts))
       for (const value of parsed.nativeHosts) {
         if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
@@ -198,6 +277,7 @@ function nativeHostRecords(root: string): NativeHostRecord[] {
         if (
           typeof browser === 'string' &&
           isSimpleBrowserName(browser) &&
+          (!configured || configured.has(browser.toLowerCase())) &&
           typeof directory === 'string' &&
           path.isAbsolute(directory)
         )
@@ -329,8 +409,34 @@ async function validateBuildFiles(directory: string, files: string[]): Promise<v
 }
 
 async function validateSourceBuild(directory: string): Promise<void> {
-  await validateBuildFiles(directory, ['cli.js', 'client.js', 'helper.js']);
+  await validateBuildFiles(directory, RUNTIME_SCRIPTS);
   await validateExtensionBuild(path.join(directory, 'extension'));
+}
+
+async function validateRuntimeScripts(directory: string): Promise<void> {
+  for (const script of RUNTIME_SCRIPTS) {
+    try {
+      const input = await fsp.open(path.join(directory, script), 'r');
+      try {
+        // Node checks the ESM syntax without executing the runtime or resolving its imports.
+        const valid = await new Promise<boolean>((resolve) => {
+          const child = spawn(process.execPath, ['--input-type=module', '--check', '-'], {
+            env: { ...process.env, NODE_OPTIONS: '' },
+            stdio: [input.fd, 'ignore', 'ignore'],
+          });
+          child.once('error', () => resolve(false));
+          child.once('close', (code) => resolve(code === 0));
+        });
+        if (!valid) throw new Error('Invalid runtime syntax.');
+      } finally {
+        await input.close();
+      }
+    } catch {
+      throw new Error(
+        `The cobrowser runtime script ${script} is invalid, so reinstall cobrowser and run setup again.`,
+      );
+    }
+  }
 }
 
 function validExtensionManifest(value: unknown): boolean {
@@ -362,17 +468,16 @@ function validExtensionManifest(value: unknown): boolean {
 }
 
 async function validateExtensionBuild(directory: string): Promise<void> {
-  await validateBuildFiles(directory, [
-    'manifest.json',
-    'service-worker.js',
-    'popup.html',
-    'popup.js',
-    'options.html',
-    'options.js',
-  ]);
+  const scripts = ['service-worker.js', 'popup.js', 'options.js'];
+  await validateBuildFiles(directory, ['manifest.json', ...scripts, 'popup.html', 'options.html']);
   try {
     const manifest = JSON.parse(await fsp.readFile(path.join(directory, 'manifest.json'), 'utf8'));
     if (!validExtensionManifest(manifest)) throw new Error('Invalid extension build.');
+    // The generated bundles are classic scripts and need browser APIs only when executed.
+    for (const script of scripts) {
+      const filename = path.join(directory, script);
+      new Script(await fsp.readFile(filename, 'utf8'), { filename });
+    }
   } catch {
     throw new Error(
       'The cobrowser extension build is invalid; reinstall cobrowser and run setup again.',
@@ -403,12 +508,20 @@ async function sameDirectoryFiles(first: string, second: string): Promise<boolea
   }
 }
 
-async function validateNativeHostDirectories(
+async function resolveNativeHostDirectories(
   root: string,
   records: NativeHostRecord[],
-): Promise<void> {
+): Promise<NativeHostRecord[]> {
   const directories = new Map<string, string>();
-  const lock = path.join(await physicalPath(root), SETUP_LOCK_NAME);
+  const physicalRoot = await physicalPath(root);
+  const lock = path.join(physicalRoot, SETUP_LOCK_NAME);
+  const logs = path.join(physicalRoot, 'logs');
+  const physicalLogs = await physicalPath(logs, 'directory').catch(() => logs);
+  const readLogLock = path.join(physicalLogs, READ_LOG_LOCK_NAME);
+  const run = path.join(physicalRoot, 'run');
+  const physicalRun = await physicalPath(run, 'directory').catch(() => run);
+  const sockets = new Set(records.map(({ browser }) => `${browser}.sock`));
+  const resolved: NativeHostRecord[] = [];
   for (const { browser, directory } of records) {
     let physical: string;
     try {
@@ -423,9 +536,19 @@ async function validateNativeHostDirectories(
         `Could not prepare the ${browser} native-host directory at ${directory}; choose a writable directory and run setup again.`,
       );
     }
-    if (physical === lock || physical.startsWith(`${lock}${path.sep}`))
+    const foldedPath = physical.toLowerCase();
+    if (relativeWithin(lock.toLowerCase(), foldedPath) !== undefined)
       throw new Error(
         `The ${browser} native-host directory overlaps the setup lock; choose a directory outside ${lock} and run setup again.`,
+      );
+    if (relativeWithin(readLogLock.toLowerCase(), foldedPath) !== undefined)
+      throw new Error(
+        `The ${browser} native-host directory overlaps the read log lock at ${readLogLock}, so run cobrowser setup --browser ${browser} with --native-hosts-dir pointing to another directory.`,
+      );
+    const runEntry = relativeWithin(physicalRun.toLowerCase(), foldedPath)?.split(path.sep, 1)[0];
+    if (runEntry && sockets.has(runEntry))
+      throw new Error(
+        `The ${browser} native-host directory overlaps the helper socket at ${path.join(physicalRun, runEntry)}, so run cobrowser setup --browser ${browser} with --native-hosts-dir pointing to another directory.`,
       );
     const otherBrowser = directories.get(physical);
     if (otherBrowser)
@@ -433,7 +556,13 @@ async function validateNativeHostDirectories(
         `The ${browser} and ${otherBrowser} native-host directories are the same; choose a separate directory for each browser and run setup again.`,
       );
     directories.set(physical, browser);
+    const relative = relativeWithin(physicalRoot, physical);
+    resolved.push({
+      browser,
+      directory: relative === undefined ? directory : path.join(root, relative),
+    });
   }
+  return resolved;
 }
 
 export async function setup(
@@ -447,15 +576,16 @@ export async function setup(
   if (options.nativeHostsDir && browsers.length !== 1)
     throw new Error('Use --native-hosts-dir with one browser.');
   const root = home();
-  return withSetupLock(root, () => installSetup(root, browsers, options));
+  return withSetupLock(root, (physicalRoot) => installSetup(root, physicalRoot, browsers, options));
 }
 
 async function installSetup(
-  root: string,
+  requestedRoot: string,
+  physicalRoot: string,
   browsers: string[],
   options: { nativeHostsDir?: string },
 ): Promise<string[]> {
-  const savedHosts = nativeHostRecords(root);
+  const savedHosts = nativeHostRecords(physicalRoot);
   const directories = new Map(savedHosts.map((record) => [record.browser, record.directory]));
   const unsupported = browsers.filter((browser) => !directories.has(browser));
   if (unsupported.length && !options.nativeHostsDir)
@@ -467,7 +597,7 @@ async function installSetup(
     throw new Error('Arc setup is supported only on macOS.');
   const nativeHostsDir = options.nativeHostsDir ? path.resolve(options.nativeHostsDir) : undefined;
   const requestedBrowsers = new Set(browsers);
-  const configuredBrowsers = configuredNativeHostBrowsers(root);
+  const configuredBrowsers = configuredNativeHostBrowsers(physicalRoot);
   for (const browser of browsers) configuredBrowsers.add(browser);
   // All configured browsers load the same extension folder, so their helpers must upgrade together.
   browsers = [
@@ -479,23 +609,22 @@ async function installSetup(
       ),
     ),
   ];
-  const longSocket = browsers.find(
-    (browser) => Buffer.byteLength(path.join(root, 'run', `${browser}.sock`), 'utf8') >= 104,
-  );
-  if (longSocket)
+  const root = stableInstallRoot(requestedRoot, physicalRoot, browsers);
+  if (!socketPathsFit(root, browsers))
     throw new Error(
       'The cobrowser home path is too long for a Unix socket. Set COBROWSER_HOME to a shorter path and try again.',
     );
   const runtimeRoot = path.join(root, 'runtime');
   const runtime = path.join(runtimeRoot, VERSION);
   const extension = path.join(root, 'extension');
-  const nativeHosts = browsers.map((browser) => ({
-    browser,
-    directory:
-      nativeHostsDir && requestedBrowsers.has(browser) ? nativeHostsDir : directories.get(browser)!,
-  }));
+  const plannedHosts = browsers.map((browser) => {
+    const directory =
+      nativeHostsDir && requestedBrowsers.has(browser) ? nativeHostsDir : directories.get(browser)!;
+    const relative = relativeWithin(requestedRoot, directory);
+    return { browser, directory: relative === undefined ? directory : path.join(root, relative) };
+  });
   await validateSourceBuild(sourceDist());
-  await validateNativeHostDirectories(root, nativeHosts);
+  const nativeHosts = await resolveNativeHostDirectories(root, plannedHosts);
   const mergedNativeHosts = new Map(savedHosts.map((record) => [record.browser, record] as const));
   for (const record of nativeHosts) mergedNativeHosts.set(record.browser, record);
   const config = setupConfigPath(root);
@@ -506,7 +635,8 @@ async function installSetup(
       { path: path.join(root, 'hosts', browser), kind: 'file' as const },
       { path: path.join(directory, 'cobrowser.json'), kind: 'file' as const },
     ]),
-    { path: config, kind: 'file' },
+    // A retry needs the saved browser directories even if this setup is interrupted.
+    { path: config, kind: 'file', keepUntilReplaced: true },
   ]);
   const messages: string[] = [];
   let reloadExtension = true;
@@ -554,8 +684,9 @@ async function installSetup(
       );
     }
     await validateSourceBuild(runtimeStaging);
+    await validateRuntimeScripts(runtimeStaging);
     await validateExtensionBuild(transaction.staged(extension));
-    await validateNativeHostDirectories(root, nativeHosts);
+    await resolveNativeHostDirectories(root, nativeHosts);
     // A helper restart can keep open options and popup tabs when the worker files match.
     reloadExtension = !(await sameDirectoryFiles(extension, transaction.staged(extension)));
     await transaction.commit();
@@ -566,13 +697,19 @@ async function installSetup(
   messages.unshift(`runtime installed at ${runtime}`);
   await installSkill(messages);
   for (const browser of browsers) messages.push(`${browser} native host installed`);
-  const revision = extensionBuildRevision(extension);
-  for (const browser of browsers) {
-    const status = !reloadExtension && revision ? await helperStatus(root, browser) : undefined;
-    const needsReload =
-      reloadExtension || !status?.connected || status.extensionRevision !== revision;
-    if (await restartHelper(root, browser, needsReload))
-      messages.push(`${browser} helper restart requested`);
+  if (await prepareRunDirectory(path.join(root, 'run'), messages)) {
+    const revision = extensionBuildRevision(extension);
+    for (const browser of browsers) {
+      const status = !reloadExtension && revision ? await helperStatus(root, browser) : undefined;
+      const needsReload =
+        reloadExtension || !status?.connected || status.extensionRevision !== revision;
+      const restart = await restartHelper(root, browser, needsReload);
+      if (restart === 'requested') messages.push(`${browser} helper restart requested`);
+      else if (restart === 'unconfirmed')
+        messages.push(
+          `Could not confirm the ${browser} helper restart, so run cobrowser doctor to check its status.`,
+        );
+    }
   }
   await registerMcp('claude', runtime, messages);
   await registerMcp('codex', runtime, messages);
@@ -607,17 +744,69 @@ async function copyToClipboard(value: string): Promise<boolean> {
   });
 }
 
+type RunDirectoryState = 'absent' | 'ready' | 'permissions' | 'invalid';
+
+async function helperLogsAvailable(directory: string): Promise<boolean> {
+  const entry = await fsp.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!entry)
+    return fsp.access(path.dirname(directory), fs.constants.W_OK | fs.constants.X_OK).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
+    );
+  const stat = entry.isSymbolicLink() ? await fsp.stat(directory) : entry;
+  const uid = process.geteuid?.();
+  if (!stat.isDirectory() || (uid !== 0 && stat.uid !== uid)) return false;
+  // The helper can chmod an owned directory when access fails with EACCES.
+  return fsp.access(directory, fs.constants.W_OK).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => error.code === 'EACCES',
+  );
+}
+
+async function inspectRunDirectory(directory: string): Promise<RunDirectoryState> {
+  const entry = await fsp.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!entry) return 'absent';
+  const linked = entry.isSymbolicLink();
+  const stat = linked ? await fsp.stat(directory).catch(() => undefined) : entry;
+  if (!stat?.isDirectory() || stat.uid !== process.geteuid?.()) return 'invalid';
+  if ((stat.mode & 0o7777) === RUN_DIRECTORY_MODE) return 'ready';
+  // An existing alias can be used when its target is already safe to use.
+  return linked ? 'invalid' : 'permissions';
+}
+
+async function prepareRunDirectory(directory: string, messages: string[]): Promise<boolean> {
+  try {
+    const state = await inspectRunDirectory(directory);
+    if (state === 'permissions') await fsp.chmod(directory, RUN_DIRECTORY_MODE);
+    if (state !== 'invalid') return state !== 'absent';
+  } catch {
+    /* A failed inspection or repair also leaves restarts unavailable. */
+  }
+  messages.push(
+    `Could not prepare the helper run directory at ${directory}, so check its ownership and permissions and run setup again.`,
+  );
+  return false;
+}
+
+type HelperRestart = 'offline' | 'requested' | 'unconfirmed';
+
 async function restartHelper(
   root: string,
   browser: string,
   reloadExtension: boolean,
-): Promise<boolean> {
+): Promise<HelperRestart> {
   const socketPath = path.join(root, 'run', `${browser}.sock`);
-  if (!fs.existsSync(socketPath)) return false;
+  if (!fs.existsSync(socketPath)) return 'offline';
   return new Promise((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (value: boolean) => {
+    const finish = (value: HelperRestart) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
@@ -627,16 +816,20 @@ async function restartHelper(
       { socketPath, path: '/v1/restart', method: 'POST' },
       (response) => {
         response.resume();
-        response.once('end', () => finish(response.statusCode === 200));
-        response.once('aborted', () => finish(false));
-        response.once('error', () => finish(false));
+        response.once('end', () =>
+          finish(response.statusCode === 200 ? 'requested' : 'unconfirmed'),
+        );
+        response.once('aborted', () => finish('unconfirmed'));
+        response.once('error', () => finish('unconfirmed'));
       },
     );
     timer = setTimeout(() => {
+      finish('unconfirmed');
       request.destroy();
-      finish(false);
     }, 2_000);
-    request.once('error', () => finish(false));
+    request.once('error', (error: NodeJS.ErrnoException) =>
+      finish(error.code === 'ENOENT' || error.code === 'ECONNREFUSED' ? 'offline' : 'unconfirmed'),
+    );
     request.end(JSON.stringify({ reloadExtension }));
   });
 }
@@ -726,8 +919,8 @@ async function installSkill(messages: string[]) {
   const bundledSource = path.join(sourceDist(), 'skills', 'cobrowser');
   const source = fs.existsSync(packagedSource) ? packagedSource : bundledSource;
   if (!fs.existsSync(source)) return;
-  const canonicalRoot = path.join(userHome(), '.agents', 'skills');
-  const canonical = path.join(canonicalRoot, 'cobrowser');
+  const { canonical, claude, codex } = skillDirectories();
+  const canonicalRoot = path.dirname(canonical);
   try {
     await fsp.mkdir(canonicalRoot, { recursive: true });
     let existing: fs.Stats | undefined;
@@ -736,37 +929,32 @@ async function installSkill(messages: string[]) {
     } catch {
       existing = undefined;
     }
-    let managed = false;
-    if (existing?.isDirectory() && !existing.isSymbolicLink()) {
-      try {
-        managed =
-          (await fsp.readFile(path.join(canonical, SKILL_MARKER), 'utf8')) === SKILL_MARKER_CONTENT;
-      } catch {
-        managed = false;
-      }
-    }
-    if (existing && !managed) {
+    if (existing && !(await isManagedSkill(canonical, existing))) {
       messages.push(`left the existing skill at ${canonical}`);
     } else {
       const staging = path.join(canonicalRoot, `.cobrowser-staging-${VERSION}-${process.pid}`);
       await fsp.rm(staging, { recursive: true, force: true });
       try {
         await fsp.cp(source, staging, { recursive: true, force: true });
-        await writeFileAtomic(path.join(staging, SKILL_MARKER), SKILL_MARKER_CONTENT, 0o600);
-        await replaceDirectory(staging, canonical);
+        if (isCobrowserSkill(path.join(staging, 'SKILL.md'))) {
+          await writeFileAtomic(path.join(staging, SKILL_MARKER), SKILL_MARKER_CONTENT, 0o600);
+          await replaceDirectory(staging, canonical);
+          messages.push(`cobrowser skill installed in ${canonicalRoot}`);
+        } else {
+          messages.push(
+            `The packaged cobrowser agent skill at ${source} is invalid, so reinstall cobrowser and run setup again.`,
+          );
+          if (!isCobrowserSkill(path.join(canonical, 'SKILL.md'))) return;
+        }
       } finally {
         await fsp.rm(staging, { recursive: true, force: true });
       }
-      messages.push(`cobrowser skill installed in ${canonicalRoot}`);
     }
   } catch {
     return;
   }
-  for (const agentRoot of [
-    path.join(userHome(), '.claude', 'skills'),
-    path.join(userHome(), '.codex', 'skills'),
-  ]) {
-    const target = path.join(agentRoot, 'cobrowser');
+  for (const target of [claude, codex]) {
+    const agentRoot = path.dirname(target);
     try {
       await fsp.mkdir(agentRoot, { recursive: true });
       let existing: fs.Stats | undefined;
@@ -776,7 +964,10 @@ async function installSkill(messages: string[]) {
         existing = undefined;
       }
       if (existing) {
-        if (existing.isSymbolicLink() && (await fsp.realpath(target)) === canonical)
+        if (
+          existing.isSymbolicLink() &&
+          (await fsp.realpath(target).catch(() => undefined)) === canonical
+        )
           messages.push(`cobrowser skill already linked in ${agentRoot}`);
         else messages.push(`left the existing skill at ${target}`);
         continue;
@@ -789,6 +980,41 @@ async function installSkill(messages: string[]) {
   }
 }
 
+function skillDirectories() {
+  const home = userHome();
+  return {
+    canonical: path.join(home, '.agents/skills/cobrowser'),
+    claude: path.join(home, '.claude/skills/cobrowser'),
+    codex: path.join(home, '.codex/skills/cobrowser'),
+  };
+}
+
+async function isManagedSkill(directory: string, existing: fs.Stats): Promise<boolean> {
+  return (
+    existing.isDirectory() &&
+    (await fsp.readFile(path.join(directory, SKILL_MARKER), 'utf8').catch(() => undefined)) ===
+      SKILL_MARKER_CONTENT
+  );
+}
+
+async function skillRepair(
+  directory: string,
+  kind: 'canonical' | 'claude',
+  setupCommand: string,
+): Promise<string> {
+  const action = kind === 'canonical' ? 'install the agent skill' : 'link the Claude agent skill';
+  const repair = `run ${setupCommand} to ${action}`;
+  try {
+    const existing = await fsp.lstat(directory);
+    if (kind !== 'canonical' || !(await isManagedSkill(directory, existing)))
+      return `fix move the existing skill at ${directory} aside, then ${repair}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      return `fix check access to the skill at ${directory}`;
+  }
+  return `fix ${repair}`;
+}
+
 async function registerMcp(command: AgentCommand, runtime: string, messages: string[]) {
   await updateAgentRegistration(command, runtime, messages);
 }
@@ -797,6 +1023,90 @@ export interface DoctorResult {
   ok: boolean;
   lines: string[];
 }
+
+async function doctorInstallRoot(requestedRoot: string): Promise<string> {
+  const physicalRoot = await fsp.realpath(requestedRoot).catch(() => requestedRoot);
+  const browsers = configuredNativeHostBrowsers(physicalRoot);
+  const stableRoot = stableInstallRoot(requestedRoot, physicalRoot, browsers);
+  let aliasRoot: string | undefined;
+  for (const { browser, directory } of nativeHostRecords(physicalRoot)) {
+    try {
+      const manifest = JSON.parse(
+        await fsp.readFile(path.join(directory, 'cobrowser.json'), 'utf8'),
+      ) as { path?: unknown } | null;
+      const launcher = manifest?.path;
+      if (
+        typeof launcher !== 'string' ||
+        !path.isAbsolute(launcher) ||
+        !isNativeHostManifest(manifest, launcher)
+      )
+        continue;
+      const registeredRoot = path.dirname(path.dirname(launcher));
+      if (launcher !== path.join(registeredRoot, 'hosts', browser)) continue;
+      if (registeredRoot === stableRoot) return stableRoot;
+      if (registeredRoot === requestedRoot) aliasRoot = requestedRoot;
+      else if (
+        !aliasRoot &&
+        (await fsp.realpath(registeredRoot)) === physicalRoot &&
+        (await fsp.realpath(launcher)) === path.join(physicalRoot, 'hosts', browser)
+      )
+        aliasRoot = registeredRoot;
+    } catch {
+      // Doctor reports missing and invalid manifests below.
+    }
+  }
+  return aliasRoot ?? stableRoot;
+}
+
+function diagnoseNativeHosts(root: string, runtime: string) {
+  const configured = configuredNativeHostBrowsers(root);
+  const browsers: string[] = [];
+  const lines: string[] = [];
+  let ok = true;
+  for (const { browser, directory } of nativeHostRecords(root)) {
+    const manifest = path.join(directory, 'cobrowser.json');
+    const launcher = path.join(root, 'hosts', browser);
+    let belongsToRoot = configured.has(browser) || fs.existsSync(launcher);
+    if (!fs.existsSync(manifest)) {
+      if (!belongsToRoot) continue;
+      browsers.push(browser);
+      lines.push(
+        `fix reinstall the ${browser} native host with cobrowser setup --browser ${browser}`,
+      );
+      ok = false;
+      continue;
+    }
+    let valid = false;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8')) as { path?: unknown } | null;
+      belongsToRoot ||= parsed?.path === launcher;
+      if (isNativeHostManifest(parsed, launcher) && fs.statSync(launcher).isFile()) {
+        fs.accessSync(launcher, fs.constants.X_OK);
+        const launcherSource = fs.readFileSync(launcher, 'utf8');
+        const nodePath = launcherNodePath(launcherSource, runtime, browser);
+        if (nodePath) {
+          fs.accessSync(nodePath, fs.constants.X_OK);
+          valid = fs.statSync(nodePath).isFile();
+        }
+      }
+    } catch {
+      valid = false;
+    }
+    if (!belongsToRoot) continue;
+    browsers.push(browser);
+    if (valid) lines.push(`ok ${browser} native host is installed`);
+    else {
+      lines.push(`fix recreate the ${browser} launcher with cobrowser setup --browser ${browser}`);
+      ok = false;
+    }
+  }
+  if (!browsers.length) {
+    lines.push('fix run cobrowser setup --browser <browser> to install a native host');
+    ok = false;
+  }
+  return { ok, lines, browsers };
+}
+
 export async function doctor(): Promise<DoctorResult> {
   const lines: string[] = [];
   let ok = true;
@@ -806,12 +1116,18 @@ export async function doctor(): Promise<DoctorResult> {
     lines.push(`fix Node 20 or newer is required, found ${process.versions.node}`);
     ok = false;
   }
-  const root = home();
+  const root = await doctorInstallRoot(home());
   const runtime = path.join(root, 'runtime', VERSION);
+  const nativeHosts = diagnoseNativeHosts(root, runtime);
+  const repairBrowsers = nativeHosts.browsers
+    .filter((browser) => browser !== 'arc' || process.platform === 'darwin')
+    .sort();
+  const setupCommand = `cobrowser setup --browser ${repairBrowsers.join(',') || '<browser>'}`;
   let runtimeReady = false;
   try {
     await validateBuildFiles(runtime, ['package.json']);
     await validateSourceBuild(runtime);
+    await validateRuntimeScripts(runtime);
     const metadata = JSON.parse(fs.readFileSync(path.join(runtime, 'package.json'), 'utf8'));
     runtimeReady = metadata?.type === 'module' && metadata.version === VERSION;
   } catch {
@@ -819,50 +1135,11 @@ export async function doctor(): Promise<DoctorResult> {
   }
   if (runtimeReady) lines.push(`ok runtime ${VERSION} is installed`);
   else {
-    lines.push(`fix run cobrowser setup to install runtime ${VERSION}`);
+    lines.push(`fix run ${setupCommand} to install runtime ${VERSION}`);
     ok = false;
   }
-  let nativeHostFound = false;
-  const configuredBrowsers = configuredNativeHostBrowsers(root);
-  for (const { browser, directory } of nativeHostRecords(root)) {
-    const manifest = path.join(directory, 'cobrowser.json');
-    const launcher = path.join(root, 'hosts', browser);
-    if (!fs.existsSync(manifest)) {
-      if (!fs.existsSync(launcher) && !configuredBrowsers.has(browser)) continue;
-      nativeHostFound = true;
-      lines.push(
-        `fix reinstall the ${browser} native host with cobrowser setup --browser ${browser}`,
-      );
-      ok = false;
-      continue;
-    }
-    nativeHostFound = true;
-    let valid = false;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8')) as unknown;
-      const launcherStat = fs.statSync(launcher);
-      const launcherSource = fs.readFileSync(launcher, 'utf8');
-      const nodePath = launcherNodePath(launcherSource, runtime, browser);
-      if (nodePath) fs.accessSync(nodePath, fs.constants.X_OK);
-      valid =
-        isNativeHostManifest(parsed, launcher) &&
-        launcherStat.isFile() &&
-        (launcherStat.mode & 0o111) !== 0 &&
-        nodePath !== undefined &&
-        fs.statSync(nodePath).isFile();
-    } catch {
-      valid = false;
-    }
-    if (valid) lines.push(`ok ${browser} native host is installed`);
-    else {
-      lines.push(`fix recreate the ${browser} launcher with cobrowser setup --browser ${browser}`);
-      ok = false;
-    }
-  }
-  if (!nativeHostFound) {
-    lines.push('fix run cobrowser setup --browser <browser> to install a native host');
-    ok = false;
-  }
+  lines.push(...nativeHosts.lines);
+  if (!nativeHosts.ok) ok = false;
   const extension = path.join(root, 'extension', 'manifest.json');
   let extensionReady = false;
   try {
@@ -886,40 +1163,77 @@ export async function doctor(): Promise<DoctorResult> {
   }
   if (extensionReady) lines.push(`ok extension build is present at ${path.dirname(extension)}`);
   else if (extensionVersion && extensionVersion !== VERSION) {
-    lines.push(`fix run cobrowser setup to update the extension to version ${VERSION}`);
+    lines.push(`fix run ${setupCommand} to update the extension to version ${VERSION}`);
     ok = false;
   } else if (extensionKey && extensionKey !== PUBLIC_KEY) {
-    lines.push('fix run cobrowser setup and reload the extension with its stable key');
+    lines.push(`fix run ${setupCommand} and reload the extension with its stable key`);
     ok = false;
   } else {
-    lines.push('fix run cobrowser setup to restore the extension files');
+    lines.push(`fix run ${setupCommand} to restore the extension files`);
     ok = false;
   }
-  const skill = path.join(userHome(), '.agents', 'skills', 'cobrowser', 'SKILL.md');
-  if (isCobrowserSkill(skill)) lines.push('ok cobrowser agent skill is installed');
-  else {
-    lines.push('fix run cobrowser setup to install the agent skill');
+  const { canonical, claude } = skillDirectories();
+  if (!isCobrowserSkill(path.join(canonical, 'SKILL.md'))) {
+    lines.push(await skillRepair(canonical, 'canonical', setupCommand));
+    ok = false;
+  } else {
+    lines.push('ok cobrowser agent skill is installed');
+    if (!isCobrowserSkill(path.join(claude, 'SKILL.md'))) {
+      lines.push(await skillRepair(claude, 'claude', setupCommand));
+      ok = false;
+    }
+  }
+  if (!(await inspectAgentRegistration('claude', runtime, setupCommand, lines))) ok = false;
+  if (!(await inspectAgentRegistration('codex', runtime, setupCommand, lines))) ok = false;
+  const logs = path.join(root, 'logs');
+  const logsAvailable = await helperLogsAvailable(logs).catch(() => false);
+  if (!logsAvailable) {
+    lines.push(`fix restore a directory you own at ${logs} so browser helpers can start`);
     ok = false;
   }
-  if (!(await checkMcpRegistration('claude', runtime, lines))) ok = false;
-  if (!(await checkMcpRegistration('codex', runtime, lines))) ok = false;
+  const installedRevision = extensionReady
+    ? extensionBuildRevision(path.dirname(extension))
+    : undefined;
   const run = path.join(root, 'run');
   try {
-    const sockets = (await fsp.readdir(run)).filter(
-      (file) => file.endsWith('.sock') && isSimpleBrowserName(file.slice(0, -5)),
-    );
-    if (!sockets.length) lines.push('info no helper is running, open a configured browser');
-    else {
+    const state = await inspectRunDirectory(run);
+    if (state === 'invalid') {
+      lines.push(`fix use a directory you own with permissions 700 at ${run} for browser helpers`);
+      return { ok: false, lines };
+    }
+    if (state === 'permissions') {
+      lines.push(`fix run ${setupCommand} to restore the helper run directory permissions to 700`);
+      return { ok: false, lines };
+    }
+    const sockets =
+      state === 'absent'
+        ? []
+        : (await fsp.readdir(run)).filter(
+            (file) => file.endsWith('.sock') && isSimpleBrowserName(file.slice(0, -5)),
+          );
+    if (!sockets.length) {
+      if (logsAvailable) lines.push('info no helper is running, open a configured browser');
+    } else {
       for (const socket of sockets) {
         const browser = socket.slice(0, -5);
+        const socketPath = path.join(run, socket);
+        let stat: fs.Stats;
         try {
-          const mode = fs.statSync(path.join(run, socket)).mode & 0o777;
-          if (mode !== 0o600) {
-            lines.push(`fix restrict ${browser} socket permissions to 600`);
-            ok = false;
-          }
+          stat = fs.lstatSync(socketPath);
         } catch {
           lines.push(`fix ${browser} helper socket could not be inspected`);
+          ok = false;
+          continue;
+        }
+        if (!stat.isSocket()) {
+          lines.push(
+            `fix move the entry at ${socketPath} aside so the ${browser} helper can create its socket`,
+          );
+          ok = false;
+          continue;
+        }
+        if ((stat.mode & 0o777) !== 0o600) {
+          lines.push(`fix restrict ${browser} socket permissions to 600`);
           ok = false;
         }
         const status = await helperStatus(root, browser);
@@ -927,25 +1241,30 @@ export async function doctor(): Promise<DoctorResult> {
           lines.push(`fix ${browser} helper did not answer a status check`);
           ok = false;
         } else if (status.version !== VERSION || status.protocol !== PROTOCOL_VERSION) {
-          lines.push(`fix run cobrowser setup to update the ${browser} helper`);
+          lines.push(
+            `fix run cobrowser setup --browser ${browser} to update the ${browser} helper`,
+          );
           ok = false;
-        } else if (status.connected) lines.push(`ok ${browser} helper and extension are connected`);
-        else {
+        } else if (
+          installedRevision &&
+          status.extensionRevision &&
+          installedRevision !== status.extensionRevision
+        ) {
+          lines.push(`fix run cobrowser setup --browser ${browser} to reload the stale extension`);
+          ok = false;
+        } else if (!status.connected) {
           lines.push(`fix open ${browser} and check the extension connection in its popup`);
           ok = false;
-        }
+        } else lines.push(`ok ${browser} helper and extension are connected`);
       }
     }
-  } catch {
-    lines.push('info no helper is running, open a configured browser');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (logsAvailable) lines.push('info no helper is running, open a configured browser');
+    } else {
+      lines.push(`fix check access to the helper run directory at ${run}`);
+      ok = false;
+    }
   }
   return { ok, lines };
-}
-
-async function checkMcpRegistration(
-  command: AgentCommand,
-  runtime: string,
-  lines: string[],
-): Promise<boolean> {
-  return inspectAgentRegistration(command, runtime, lines);
 }

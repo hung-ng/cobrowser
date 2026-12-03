@@ -3,6 +3,16 @@ const characterCount: TextSize = (text) => text.length;
 
 export const jsonTextSize: TextSize = (text) => JSON.stringify(text).length - 2;
 
+export function remainingReadSuffix(
+  remaining: string,
+  next: string | undefined,
+  availableChars: number,
+): string | undefined {
+  if (remaining === next) return '';
+  const suffix = `\n\n${next ? 'also' : 'next'}: ${remaining}`;
+  return jsonTextSize(suffix) <= availableChars ? suffix : undefined;
+}
+
 function boundedPrefix(text: string, limit: number, size: TextSize): string {
   let length = 0;
   let used = 0;
@@ -42,32 +52,37 @@ export function capText(
   nextCommand?: string,
   label = 'more',
   size = characterCount,
+  responseOverhead = 0,
 ): { text: string; truncated: boolean } {
   if (size(text) <= maxChars) return { text, truncated: false };
   const suffix = nextCommand ? `\n\n${label}: ${nextCommand}` : '';
-  if (size(suffix) > maxChars)
+  const suffixLength = size(suffix);
+  if (suffixLength > maxChars) {
+    const minimumCap = suffixLength + responseOverhead;
+    const retryCap = Math.min(Number.MAX_SAFE_INTEGER, minimumCap + 128);
+    const advice =
+      minimumCap > Number.MAX_SAFE_INTEGER
+        ? 'Reduce responseOverhead and retry.'
+        : `Raise maxChars to ${retryCap} and retry.`;
     return {
-      text: boundedPrefix(
-        `Raise maxChars to ${size(suffix) + 128} and retry.`,
-        Math.max(0, maxChars),
-        size,
-      ),
+      text: boundedPrefix(advice, Math.max(0, maxChars), size),
       truncated: true,
     };
-  const take = Math.max(0, maxChars - size(suffix));
+  }
+  const take = Math.max(0, maxChars - suffixLength);
   return { text: `${boundedPrefix(text, take, size)}${suffix}`, truncated: true };
 }
 
-export function capContinuationText(text: string, maxChars: number): string {
-  const continuation = /\n\n(next|more): ([^\n]+)$/.exec(text);
-  if (!continuation) return boundedPrefix(text, maxChars, characterCount);
-  const prefix = text.slice(0, continuation.index);
-  return capText(
-    prefix + `\n\n${continuation[1]}: ${continuation[2]}`,
-    maxChars,
-    continuation[2],
-    continuation[1],
-  ).text;
+export function capContinuationText(
+  text: string,
+  maxChars: number,
+  size = characterCount,
+  responseOverhead = 0,
+): string {
+  if (size(text) <= maxChars) return text;
+  const continuation = /\n\n(next|more): ([^\n]+(?:\n\nalso: [^\n]+)?)$/.exec(text);
+  if (!continuation) return boundedPrefix(text, maxChars, size);
+  return capText(text, maxChars, continuation[2], continuation[1], size, responseOverhead).text;
 }
 
 /** Keep structured responses within the same cap as their human-readable text. */
@@ -105,21 +120,12 @@ export function capResponse(
   ) {
     const error = withoutData.error as Record<string, unknown>;
     const message = typeof error.message === 'string' ? error.message : '';
-    let low = 0;
-    let high = message.length;
-    let best: Record<string, unknown> | undefined;
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2);
-      const candidate = {
-        ...withoutData,
-        error: { ...error, message: message.slice(0, middle) },
-      };
-      if (fits(candidate)) {
-        best = candidate;
-        low = middle + 1;
-      } else high = middle - 1;
+    const candidate = { ...withoutData, error: { ...error, message: '' } };
+    const budget = maxChars - JSON.stringify(candidate).length;
+    if (budget >= 0) {
+      candidate.error.message = boundedPrefix(message, budget, jsonTextSize);
+      return candidate;
     }
-    if (best) return best;
   }
 
   const minimal: Record<string, unknown> = {};

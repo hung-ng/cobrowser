@@ -24,6 +24,24 @@ let hits: Array<{ host: string; url: string; method: string; accept: string; coo
 const url = (host: string, pathname: string) => `http://${host}:${port}${pathname}`;
 const pdf = (text: string) =>
   `%PDF-1.4\n1 0 obj\n<<>>\nendobj\nstream\nBT (${text}) Tj ET\nendstream\n%%EOF`;
+const publishedPages = new Map([
+  [
+    '/document/d/e/2PACX-doc-fixture/pub',
+    {
+      heading: 'Published guide',
+      body: '<p>Open study materials</p>',
+      text: 'Open study materials',
+    },
+  ],
+  [
+    '/spreadsheets/d/e/2PACX-sheet-fixture/pubhtml',
+    {
+      heading: 'Published inventory',
+      body: '<table><tr><th>Status</th></tr><tr><td>Inventory is available</td></tr></table>',
+      text: 'Inventory is available',
+    },
+  ],
+]);
 
 async function worker() {
   await expect
@@ -197,6 +215,18 @@ test.describe.serial('document redirect provenance', () => {
         accept: request.headers.accept || '',
         cookie: request.headers.cookie || '',
       });
+      if (host === 'docs.google.com') {
+        const page = publishedPages.get(pathname);
+        if (!page) {
+          response.writeHead(404).end();
+          return;
+        }
+        response.setHeader('content-type', 'text/html');
+        response.end(
+          `<html><head><title>${page.heading}</title></head><body><h1>${page.heading}</h1>${page.body}</body></html>`,
+        );
+        return;
+      }
       if (
         request.headers['sec-fetch-dest'] === 'document' ||
         request.headers.accept?.includes('text/html')
@@ -308,7 +338,7 @@ test.describe.serial('document redirect provenance', () => {
         `--disable-extensions-except=${extension}`,
         `--load-extension=${extension}`,
         '--ignore-certificate-errors',
-        '--host-resolver-rules=MAP *.test 127.0.0.1',
+        `--host-resolver-rules=MAP docs.google.com 127.0.0.1:${tlsPort},MAP *.test 127.0.0.1`,
       ],
     });
     await context.pages()[0]!.goto(url('article.test', '/article'));
@@ -357,6 +387,34 @@ test.describe.serial('document redirect provenance', () => {
     await Promise.all(
       [home, profile].filter(Boolean).map((item) => rm(item, { recursive: true, force: true })),
     );
+  });
+
+  test('reads published Google Docs and Sheets from their HTML pages', async () => {
+    for (const [pathname, { heading, text }] of publishedPages) {
+      const target = new URL(pathname, 'https://docs.google.com');
+      if (pathname.endsWith('/pubhtml')) target.searchParams.set('gid', '42');
+      const page = await context.newPage();
+      try {
+        await page.goto(target.href);
+        const id = await tabId(page);
+        await unchanged(async () => {
+          const result = await socket('read', { id });
+          expect.soft(result).toMatchObject({
+            ok: true,
+            text: expect.stringContaining(`# ${heading}`),
+            data: { url: target.href },
+          });
+          if (result.ok) {
+            expect(result.text).toContain(text);
+            expect((await cli('read', String(id))).stdout).toContain(text);
+            expect(JSON.stringify(await mcpRead(id))).toContain(text);
+          }
+          expect.soft(hits.filter(({ accept }) => accept.includes('application/x-'))).toEqual([]);
+        });
+      } finally {
+        await page.close();
+      }
+    }
   });
 
   test('blocks a denied middle hop before returning document text through socket, CLI and MCP', async () => {

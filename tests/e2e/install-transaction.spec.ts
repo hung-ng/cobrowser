@@ -1,7 +1,9 @@
-import { test, expect } from '@playwright/test';
+import { chromium, test, expect, type Worker } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import http from 'node:http';
+import { createConnection } from 'node:net';
 import {
   cp,
   lstat,
@@ -15,6 +17,8 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { CobrowserClient } from '../../src/client.js';
+import { extensionBuildRevision } from '../../src/shared/extension-build.js';
 
 const exec = promisify(execFile);
 const project = path.resolve(import.meta.dirname, '../..');
@@ -51,15 +55,18 @@ test.afterAll(async () => {
   if (sources) await rm(sources, { recursive: true, force: true });
 });
 
+interface CommandResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
 interface Install {
   root: string;
   home: string;
   operaHosts: string;
-  run: (
-    source: string,
-    args: string[],
-    preload?: string,
-  ) => Promise<{ code: number; stdout: string; stderr: string }>;
+  run: (source: string, args: string[], preload?: string) => Promise<CommandResult>;
+  runInstalled: (version: string, args: string[]) => Promise<CommandResult>;
 }
 
 async function withInstall(check: (install: Install) => Promise<void>) {
@@ -77,11 +84,11 @@ async function withInstall(check: (install: Install) => Promise<void>) {
     FORCE_COLOR: undefined,
     NO_COLOR: undefined,
   };
-  const run: Install['run'] = async (source, args, preload) => {
+  const runCli = async (file: string, args: string[], preload?: string): Promise<CommandResult> => {
     try {
       const result = await exec(
         process.execPath,
-        [...(preload ? ['--import', preload] : []), path.join(source, 'dist/cli.js'), ...args],
+        [...(preload ? ['--import', preload] : []), file, ...args],
         { env, cwd: root, timeout: 15_000 },
       );
       return { ...result, code: 0 };
@@ -90,6 +97,10 @@ async function withInstall(check: (install: Install) => Promise<void>) {
       return { code: error.code, stdout: error.stdout || '', stderr: error.stderr || '' };
     }
   };
+  const run: Install['run'] = (source, args, preload) =>
+    runCli(path.join(source, 'dist/cli.js'), args, preload);
+  const runInstalled: Install['runInstalled'] = (version, args) =>
+    runCli(path.join(home, 'runtime', version, 'cli.js'), args);
   try {
     const installed = await run(previousSource, [
       'setup',
@@ -100,7 +111,7 @@ async function withInstall(check: (install: Install) => Promise<void>) {
     ]);
     expect(installed.code, installed.stderr).toBe(0);
     expect(JSON.parse((await run(previousSource, ['doctor', '--json'])).stdout).ok).toBe(true);
-    await check({ root, home, operaHosts, run });
+    await check({ root, home, operaHosts, run, runInstalled });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -232,10 +243,54 @@ test('a late config replacement failure rolls back all browser files', async () 
   });
 });
 
-test('failed rollback retains the previous file and reports recovery instructions', async () => {
+test('setup retries an interrupted registry replacement without losing custom browsers', async () => {
   await withInstall(async ({ root, home, run }) => {
-    const original = await readFile(path.join(home, 'config.json'), 'utf8');
-    const preload = await installFault(root, path.join(home, 'config.json'), true);
+    const otherHosts = path.join(root, 'other native hosts');
+    const installed = await run(previousSource, [
+      'setup',
+      '--browser',
+      'other',
+      '--native-hosts-dir',
+      otherHosts,
+    ]);
+    expect(installed.code, installed.stderr).toBe(0);
+
+    const configFile = path.join(home, 'config.json');
+    const fault = path.join(root, 'interrupt-registry-replacement.mjs');
+    await writeFile(
+      fault,
+      `import fs from 'node:fs/promises';
+import path from 'node:path';
+const rename = fs.rename;
+fs.rename = async (from, to) => {
+  if (to === ${JSON.stringify(configFile)} && path.basename(from) === 'staged')
+    process.kill(process.pid, 'SIGKILL');
+  return rename(from, to);
+};`,
+    );
+    await expect(run(currentSource, ['setup', '--browser', 'opera'], fault)).rejects.toMatchObject({
+      signal: 'SIGKILL',
+    });
+
+    const retried = await run(currentSource, ['setup', '--browser', 'opera']);
+    expect(retried.code, retried.stderr).toBe(0);
+    const config = JSON.parse(await readFile(configFile, 'utf8'));
+    expect(config.configuredBrowsers).toEqual(['opera', 'other']);
+    expect(config.nativeHosts).toContainEqual({ browser: 'other', directory: otherHosts });
+    for (const browser of ['opera', 'other'])
+      expect(await readFile(path.join(home, 'hosts', browser), 'utf8')).toContain(
+        `/runtime/${currentVersion}/helper.js`,
+      );
+    const doctor = await run(currentSource, ['doctor', '--json']);
+    expect(doctor.code, doctor.stdout).toBe(0);
+  });
+});
+
+test('failed rollback retains the previous file and reports recovery instructions', async () => {
+  await withInstall(async ({ root, home, operaHosts, run }) => {
+    const manifest = path.join(operaHosts, 'cobrowser.json');
+    const original = await readFile(manifest, 'utf8');
+    const preload = await installFault(root, manifest, true);
     const result = await run(currentSource, ['setup', '--browser', 'opera'], preload);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('restore');
@@ -246,10 +301,8 @@ test('failed rollback retains the previous file and reports recovery instruction
     const recoveryFile = path.join(home, recovery!);
     expect(result.stderr).toContain(recoveryFile);
     const journal = JSON.parse(await readFile(recoveryFile, 'utf8'));
-    const config = journal.files.find((file: { target: string }) =>
-      file.target.endsWith('/config.json'),
-    );
-    expect(await readFile(config.backup, 'utf8')).toBe(original);
+    const saved = journal.files.find((file: { target: string }) => file.target === manifest);
+    expect(await readFile(saved.backup, 'utf8')).toBe(original);
     expect(
       JSON.parse(await readFile(path.join(home, 'extension/manifest.json'), 'utf8')).version,
     ).toBe(previousVersion);
@@ -368,5 +421,222 @@ test('a successful upgrade updates every configured browser and keeps ESM metada
     expect(JSON.parse((await run(currentSource, ['doctor', '--json'])).stdout).ok).toBe(true);
     expect(await lstat(path.join(home, 'runtime', previousVersion))).toBeDefined();
     expect(Object.keys(await filesUnder(home)).some((file) => file.includes('.cb-'))).toBe(false);
+  });
+});
+
+test('setup upgrades a running installed extension and keeps its rules and pause setting', async () => {
+  await withInstall(async ({ root, home, run, runInstalled }) => {
+    const profile = path.join(root, 'chromium-profile');
+    const install = await run(previousSource, [
+      'setup',
+      '--browser',
+      'chromium',
+      '--native-hosts-dir',
+      path.join(profile, 'NativeMessagingHosts'),
+    ]);
+    expect(install.code, install.stderr).toBe(0);
+    const extension = path.join(home, 'extension');
+    const launch = () =>
+      chromium.launchPersistentContext(profile, {
+        channel: 'chromium',
+        headless: process.env.HEADED !== '1',
+        args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+      });
+    const client = new CobrowserClient({
+      home,
+      browser: 'chromium',
+      timeoutMs: 500,
+      responseTimeoutMs: 500,
+    });
+    const priorRevision = extensionBuildRevision(path.join(previousSource, 'dist/extension'));
+    const nextRevision = extensionBuildRevision(path.join(currentSource, 'dist/extension'));
+    expect(priorRevision).toBeTruthy();
+    expect(nextRevision).toBeTruthy();
+    expect(nextRevision).not.toBe(priorRevision);
+    async function expectConnected(version: string, revision: string | undefined) {
+      await expect
+        .poll(() => client.request('status').catch(() => undefined), { timeout: 10_000 })
+        .toMatchObject({
+          ok: true,
+          data: { connected: true, version, extensionRevision: revision },
+        });
+    }
+    const socketPath = path.join(home, 'run/chromium.sock');
+    async function expectSocketRemoved() {
+      await expect.poll(() => lstat(socketPath).catch(() => undefined)).toBeUndefined();
+    }
+    const read = (version: string, id: number) =>
+      runInstalled(version, ['--browser', 'chromium', 'read', String(id), '--json']);
+    const setPaused = (worker: Worker, paused: boolean) =>
+      worker.evaluate((value) => chrome.storage.local.set({ paused: value }), paused);
+    async function expectBlocked(version: string, id: number, code: 'DENIED' | 'PAUSED') {
+      const result = await read(version, id);
+      expect(result.code, result.stderr).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code } });
+    }
+    const privateUrl = 'http://upgrade.test/private';
+    const denylist = ['upgrade.test/private'];
+    let continuation: string[] = [];
+    const context = await launch();
+    try {
+      const extensions = await context.newPage();
+      await extensions.goto('chrome://extensions');
+      const developerMode = extensions.locator('#devMode');
+      if (!(await developerMode.evaluate((toggle: any) => toggle.checked)))
+        await developerMode.click();
+      await extensions.close();
+
+      await expectConnected(previousVersion, priorRevision);
+      const beforeWorker = context
+        .serviceWorkers()
+        .find((worker) => worker.url().endsWith('/service-worker.js'))!;
+      expect(beforeWorker).toBeDefined();
+
+      await context.route('http://upgrade.test/**', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: '<title>Upgrade fixture</title><body style="min-height:2000px"><p>Installed background content.</p></body>',
+        }),
+      );
+      const background = context.pages()[0] ?? (await context.newPage());
+      const foreground = await context.newPage();
+      await background.goto('http://upgrade.test/article');
+      await foreground.goto(privateUrl);
+      await background.evaluate(() => window.scrollTo(0, 125));
+      await foreground.evaluate(() => window.scrollTo(0, 250));
+      await foreground.bringToFront();
+      await beforeWorker.evaluate((denylist) => chrome.storage.local.set({ denylist }), denylist);
+
+      const state = async (worker: Worker) => {
+        const browser = await worker.evaluate(async () => ({
+          tabs: (await chrome.tabs.query({}))
+            .map(({ id, windowId, active, highlighted, url }) => ({
+              id,
+              windowId,
+              active,
+              highlighted,
+              url,
+            }))
+            .sort((left, right) => left.id! - right.id!),
+          focused: (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id,
+        }));
+        const scroll = await Promise.all(
+          [background, foreground].map((page) => page.evaluate(() => scrollY)),
+        );
+        return { ...browser, scroll };
+      };
+      const before = await state(beforeWorker);
+      expect(before.scroll).toEqual([125, 250]);
+      const privateTab = before.tabs.find((tab) => tab.url === foreground.url());
+      const articleTab = before.tabs.find((tab) => tab.url === background.url());
+      expect(privateTab).toMatchObject({ active: true });
+      expect(articleTab).toMatchObject({ active: false });
+      await expectBlocked(previousVersion, privateTab!.id!, 'DENIED');
+      await setPaused(beforeWorker, true);
+      await expectBlocked(previousVersion, articleTab!.id!, 'PAUSED');
+      expect(await state(beforeWorker)).toEqual(before);
+
+      const upgrade = await run(currentSource, ['setup', '--browser', 'chromium']);
+      expect(upgrade.code, upgrade.stderr).toBe(0);
+      expect(upgrade.stdout).toContain('chromium helper restart requested');
+      await expectConnected(currentVersion, nextRevision);
+      const afterWorker = context
+        .serviceWorkers()
+        .find((worker) => worker !== beforeWorker && worker.url().endsWith('/service-worker.js'))!;
+      expect(afterWorker).toBeDefined();
+      expect(await state(afterWorker)).toEqual(before);
+      await expectBlocked(currentVersion, articleTab!.id!, 'PAUSED');
+      await setPaused(afterWorker, false);
+      await expectBlocked(currentVersion, privateTab!.id!, 'DENIED');
+      const allowed = await read(currentVersion, articleTab!.id!);
+      expect(allowed.code, allowed.stderr).toBe(0);
+      expect(JSON.parse(allowed.stdout).text).toContain('Installed background content.');
+      const paged = await runInstalled(currentVersion, [
+        '--browser',
+        'chromium',
+        'read',
+        String(articleTab!.id),
+        '--full',
+        '--page-size',
+        '10',
+        '--json',
+      ]);
+      expect(paged.code, paged.stderr).toBe(0);
+      const next = /\n\nnext: cobrowser (.+)$/.exec(JSON.parse(paged.stdout).text)?.[1];
+      expect(next).toBeDefined();
+      continuation = next!.split(' ');
+      expect(await state(afterWorker)).toEqual(before);
+
+      const options = await context.newPage();
+      await options.goto(new URL('options.html', afterWorker.url()).href);
+      await options.bringToFront();
+      await setPaused(afterWorker, true);
+      const beforeRerun = await state(afterWorker);
+      expect(beforeRerun.tabs).toContainEqual(
+        expect.objectContaining({ url: options.url(), active: true }),
+      );
+      const oldSocket = createConnection(socketPath);
+      try {
+        await once(oldSocket, 'connect');
+        oldSocket.resume();
+        const rerun = await run(currentSource, ['setup', '--browser', 'chromium']);
+        expect(rerun.code, rerun.stderr).toBe(0);
+        expect(rerun.stdout).toContain('chromium helper restart requested');
+        await expect.poll(() => oldSocket.destroyed).toBe(true);
+      } finally {
+        oldSocket.destroy();
+      }
+      await expectConnected(currentVersion, nextRevision);
+      expect(context.serviceWorkers()).toContain(afterWorker);
+      expect(await options.title()).toBe('cobrowser options');
+      await expectBlocked(currentVersion, articleTab!.id!, 'PAUSED');
+      expect(await state(afterWorker)).toEqual(beforeRerun);
+    } finally {
+      await context.close();
+    }
+    await expectSocketRemoved();
+
+    let alternateConnections = 0;
+    const alternate = http.createServer((_request, response) => {
+      response.end(JSON.stringify({ ok: true, text: 'Alternate browser content' }));
+    });
+    alternate.on('connection', () => alternateConnections++);
+    await new Promise<void>((resolve) =>
+      alternate.listen(path.join(home, 'run/other.sock'), resolve),
+    );
+    try {
+      const offline = await runInstalled(currentVersion, [...continuation, '--json']);
+      expect(offline.code, offline.stdout).toBe(1);
+      expect(JSON.parse(offline.stdout)).toMatchObject({
+        ok: false,
+        error: { code: 'BROWSER_OFFLINE' },
+      });
+      expect(alternateConnections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => alternate.close(() => resolve()));
+    }
+
+    const reopened = await launch();
+    try {
+      await expectConnected(currentVersion, nextRevision);
+      const worker = reopened
+        .serviceWorkers()
+        .find((candidate) => candidate.url().endsWith('/service-worker.js'))!;
+      expect(worker).toBeDefined();
+      const privatePage = await reopened.newPage();
+      await privatePage.route(privateUrl, (route) => route.fulfill({ body: 'Private fixture' }));
+      await privatePage.goto(privateUrl);
+      const tabId = await worker.evaluate(
+        async (url) => (await chrome.tabs.query({ url }))[0]?.id,
+        privateUrl,
+      );
+      expect(tabId).toBeDefined();
+      await expectBlocked(currentVersion, tabId!, 'PAUSED');
+      await setPaused(worker, false);
+      await expectBlocked(currentVersion, tabId!, 'DENIED');
+    } finally {
+      await reopened.close();
+    }
+    await expectSocketRemoved();
   });
 });

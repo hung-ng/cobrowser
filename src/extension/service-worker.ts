@@ -5,11 +5,13 @@ import {
   NATIVE_HOST,
   normalizeErrorCode,
   PROTOCOL_VERSION,
+  SPECIAL_FETCH_TIMEOUT_MS,
+  TAB_LOAD_TIMEOUT_MS,
   VERSION,
 } from '../shared/constants.js';
 import { googleExportUrl, specialKind } from '../shared/special.js';
 import { normalizeOpenTimes, type OpenTimes } from '../shared/open-times.js';
-import { redactEmbeddedUrls } from '../shared/url.js';
+import { redactUrlLine, URL_CREDENTIAL_REDACTION } from '../shared/url.js';
 import {
   DocumentFetchTracker,
   documentFetchError,
@@ -17,6 +19,7 @@ import {
 } from './document-fetch-tracker.js';
 import { documentPageFetch, type DocumentPageResult } from './document-page-fetch.js';
 import { registerOptionsSettings } from './options-settings.js';
+import { extractPage } from './page-extraction.js';
 
 registerOptionsSettings();
 
@@ -30,7 +33,7 @@ let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let reconnectDelay = 1000;
 let openTimes: OpenTimes = {};
 let openTimesLoaded = false;
-const pendingOpenTimes = new Map<string, number | undefined>();
+const pendingOpenTimeChanges: Array<(times: OpenTimes) => void> = [];
 let openTimesReady = Promise.resolve();
 let openTimesSaveQueue: Promise<void> = Promise.resolve();
 let inFlight = 0;
@@ -122,14 +125,7 @@ async function assertNotPaused(expected: string) {
 
 const storageSession = () => (chrome.storage as any).session as chrome.storage.StorageArea;
 function cleanErrorMessage(value: unknown, fallback: string): string {
-  return (
-    redactEmbeddedUrls(
-      String(value ?? fallback)
-        .replace(/[\u0000-\u001f\u007f]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    ).slice(0, 500) || fallback
-  );
+  return redactUrlLine(value ?? fallback).slice(0, 500) || fallback;
 }
 function setConnectionState(connected: boolean, connectionError?: string) {
   const safeError = connectionError
@@ -159,12 +155,9 @@ async function loadOpenTimes() {
   } catch {
     /* Session storage is optional on older Chromium builds. */
   }
-  openTimes = { ...persisted };
-  for (const [tabId, openedAt] of pendingOpenTimes) {
-    if (openedAt === undefined) delete openTimes[tabId];
-    else openTimes[tabId] = openedAt;
-  }
-  pendingOpenTimes.clear();
+  openTimes = persisted;
+  for (const change of pendingOpenTimeChanges) change(openTimes);
+  pendingOpenTimeChanges.length = 0;
   openTimesLoaded = true;
   await saveOpenTimes().catch(() => undefined);
 }
@@ -181,6 +174,16 @@ async function saveOpenTimes() {
     });
   await openTimesSaveQueue;
 }
+
+function changeOpenTimes(change: (times: OpenTimes) => void) {
+  if (!openTimesLoaded) {
+    pendingOpenTimeChanges.push(change);
+    return;
+  }
+  change(openTimes);
+  void saveOpenTimes();
+}
+
 async function denyPatterns(): Promise<string[]> {
   const result = await chrome.storage.local.get({ denylist: DEFAULT_DENYLIST });
   return normalizeDenylist(result.denylist);
@@ -252,10 +255,7 @@ function disconnectForProtocol(port: chrome.runtime.Port, message: string) {
 }
 
 function tabNotFound(tabId: number): Error {
-  return Object.assign(
-    new Error(`Tab ${tabId} was not found. Run cobrowser tabs and choose an existing tab.`),
-    { code: 'TAB_NOT_FOUND' },
-  );
+  return Object.assign(new Error(`Tab ${tabId} was not found.`), { code: 'TAB_NOT_FOUND' });
 }
 
 async function getTab(tabId: number): Promise<chrome.tabs.Tab> {
@@ -658,57 +658,60 @@ async function tabInfo(tabId: number) {
   };
 }
 
-function waitForLoaded(
-  tabId: number,
-  acceptAlreadyComplete = false,
-): { promise: Promise<void>; cancel: () => void } {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let listener: ((changedId: number, changeInfo: { status?: string }) => void) | undefined;
-  let removedListener: ((removedId: number) => void) | undefined;
-  const cleanup = () => {
-    if (timer) clearTimeout(timer);
-    if (listener) chrome.tabs.onUpdated.removeListener(listener);
-    if (removedListener) chrome.tabs.onRemoved.removeListener(removedListener);
-    timer = undefined;
-    listener = undefined;
-    removedListener = undefined;
-  };
-  const promise = new Promise<void>((resolve, reject) => {
-    timer = setTimeout(() => {
+function waitForLoaded(tabId: number, reload: boolean): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let loaded = false;
+    let reloadPending = reload;
+    let finished = false;
+    const cleanup = () => {
+      finished = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      chrome.tabs.onRemoved.removeListener(removedListener);
+    };
+    const finish = () => {
+      if (finished || !loaded || reloadPending) return;
       cleanup();
-      reject(
+      resolve();
+    };
+    const fail = (error: unknown) => {
+      if (finished) return;
+      cleanup();
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      fail(
         Object.assign(new Error('The tab did not finish loading. Check the page and try again.'), {
           code: 'TIMEOUT',
         }),
       );
-    }, 15_000);
-    listener = (changedId: number, changeInfo: { status?: string }) => {
+    }, TAB_LOAD_TIMEOUT_MS);
+    const listener = (changedId: number, changeInfo: { status?: string }) => {
       if (changedId === tabId && changeInfo.status === 'complete') {
-        cleanup();
-        resolve();
+        loaded = true;
+        finish();
       }
     };
-    removedListener = (removedId: number) => {
-      if (removedId !== tabId) return;
-      cleanup();
-      reject(tabNotFound(tabId));
+    const removedListener = (removedId: number) => {
+      if (removedId === tabId) fail(tabNotFound(tabId));
     };
     chrome.tabs.onUpdated.addListener(listener);
     chrome.tabs.onRemoved.addListener(removedListener);
     void chrome.tabs.get(tabId).then(
       (tab) => {
-        if (acceptAlreadyComplete && tab.status === 'complete') {
-          cleanup();
-          resolve();
+        if (!reload && tab.status === 'complete') {
+          loaded = true;
+          finish();
         }
       },
-      () => {
-        cleanup();
-        reject(tabNotFound(tabId));
-      },
+      () => fail(tabNotFound(tabId)),
     );
+    if (reload)
+      void reloadTab(tabId).then(() => {
+        reloadPending = false;
+        finish();
+      }, fail);
   });
-  return { promise, cancel: cleanup };
 }
 
 async function reloadTab(tabId: number): Promise<void> {
@@ -738,7 +741,7 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 const MAX_SPECIAL_TEXT_BYTES = 32 * 1024 * 1024;
 const MAX_SPECIAL_FRAME_BYTES = 48 * 1024 * 1024;
-const SPECIAL_FETCH_TIMEOUT_MS = 15_000;
+const HTML_EXPORT_TYPES = ['text/html', 'application/xhtml+xml'];
 const MAX_SELECTION_CHARS = 4 * 1024 * 1024;
 const MAX_QUERY_VALUE_CHARS = 50_000;
 
@@ -802,6 +805,7 @@ interface SpecialFetchChecks {
   deadline: number;
   tabId: number;
   tabUrl: string;
+  excludedContentTypes?: string[];
   check: () => void;
   allowed: (url: string) => void;
   finish: (
@@ -838,6 +842,7 @@ async function fetchSpecial(
   const expectedPolicy = policyEpoch();
   await fetchWithinDeadline(assertNotPaused(expectedPause), deadline);
   const patterns = await fetchWithinDeadline(denyPatterns(), deadline);
+  const exportInfo = googleExportUrl(url);
   const check = () => {
     assertPolicyEpoch(expectedPolicy);
     assertDocumentEpoch(tabId, expectedDocument);
@@ -848,6 +853,7 @@ async function fetchSpecial(
     deadline,
     tabId,
     tabUrl: url,
+    excludedContentTypes: kind !== 'pdf' || exportInfo ? HTML_EXPORT_TYPES : undefined,
     check,
     allowed: (value) => assertTabAllowed({ url: value }, patterns),
     finish: (attempt, resultUrl, mode = 'body') =>
@@ -862,7 +868,6 @@ async function fetchSpecial(
       ),
   };
   check();
-  const exportInfo = googleExportUrl(url);
   const target = kind === 'pdf' ? url : exportInfo?.url;
   if (!target)
     throw Object.assign(new Error('This Google file URL is not an exportable document.'), {
@@ -874,11 +879,15 @@ async function fetchSpecial(
       new Error('Local files are unavailable; turn on file URL access for cobrowser and retry.'),
       { code: 'UNREADABLE' },
     );
-  const targets =
-    kind === 'google-doc' ? [target, target.replace('format=md', 'format=txt')] : [target];
+  const textFallback =
+    kind === 'google-doc' ? target.replace('format=md', 'format=txt') : undefined;
+  const targets = textFallback ? [target, textFallback] : [target];
   let lastStatus = 0;
-  let emptyGoogleDoc: { kind: 'google-doc'; text: string; sourceUrls: string[] } | undefined;
+  let unexpectedExport = false;
+  let emptyGoogleDoc:
+    { kind: 'google-doc'; text: string; plainText: boolean; sourceUrls: string[] } | undefined;
   for (const requestUrl of targets) {
+    const plainText = kind === 'google-slide' || requestUrl === textFallback;
     check();
     if (Date.now() >= deadline) throw documentFetchError();
     checks.allowed(requestUrl);
@@ -888,8 +897,12 @@ async function fetchSpecial(
         return { kind, base64: pageResult.base64 || '', sourceUrls: pageResult.sourceUrls };
       const text = pageResult.text || '';
       if (kind !== 'google-doc' || text.trim())
-        return { kind, text, sourceUrls: pageResult.sourceUrls };
-      emptyGoogleDoc = { kind, text: '', sourceUrls: pageResult.sourceUrls };
+        return { kind, text, plainText, sourceUrls: pageResult.sourceUrls };
+      emptyGoogleDoc = { kind, text: '', plainText, sourceUrls: pageResult.sourceUrls };
+      continue;
+    }
+    if (pageResult?.unexpectedContentType) {
+      unexpectedExport = true;
       continue;
     }
     if (pageResult?.status) lastStatus = pageResult.status;
@@ -925,6 +938,17 @@ async function fetchSpecial(
         await checks.finish(attempt, response.url, 'diagnostic');
         continue;
       }
+      const contentType = response.headers
+        .get('content-type')
+        ?.split(';', 1)[0]
+        .trim()
+        .toLowerCase();
+      if (checks.excludedContentTypes?.includes(contentType ?? '')) {
+        unexpectedExport = true;
+        await response.body?.cancel().catch(() => undefined);
+        await checks.finish(attempt, response.url, 'diagnostic');
+        continue;
+      }
       const result = await attempt.race(
         readResponseBytes(response, kind === 'pdf' ? 45 * 1024 * 1024 : MAX_SPECIAL_TEXT_BYTES),
       );
@@ -945,8 +969,8 @@ async function fetchSpecial(
         lastStatus = 413;
         break;
       }
-      if (kind !== 'google-doc' || text.trim()) return { kind, text, sourceUrls };
-      emptyGoogleDoc = { kind, text: '', sourceUrls };
+      if (kind !== 'google-doc' || text.trim()) return { kind, text, plainText, sourceUrls };
+      emptyGoogleDoc = { kind, text: '', plainText, sourceUrls };
     } finally {
       attempt.controller.abort();
       attempt.dispose();
@@ -957,6 +981,7 @@ async function fetchSpecial(
       new Error('The document is too large to return; open a smaller document and retry.'),
       { code: 'BAD_REQUEST' },
     );
+  if (emptyGoogleDoc) return emptyGoogleDoc;
   if (lastStatus)
     throw Object.assign(
       new Error(
@@ -964,7 +989,13 @@ async function fetchSpecial(
       ),
       { code: 'UNREADABLE' },
     );
-  if (emptyGoogleDoc) return emptyGoogleDoc;
+  if (unexpectedExport)
+    throw Object.assign(
+      new Error(
+        'The export returned a web page, so open the document in the browser and try again.',
+      ),
+      { code: 'UNREADABLE' },
+    );
   throw Object.assign(
     new Error('The document could not be fetched; check that it opens in the browser and retry.'),
     { code: 'UNREADABLE' },
@@ -1060,6 +1091,7 @@ async function fetchSpecialInPage(
             key,
             url,
             kind,
+            excludedContentTypes: checks.excludedContentTypes,
             accept: file ? undefined : attempt.accept,
             deadline: checks.deadline,
           },
@@ -1126,24 +1158,9 @@ async function snapshot(tabId: number) {
     throw Object.assign(new Error('This tab is hidden by the denylist. Choose a different tab.'), {
       code: 'DENIED',
     });
-  let reloaded = false;
-  if (tab.discarded || !tab.url || tab.status === 'unloaded') {
-    const loaded = waitForLoaded(tabId);
-    try {
-      await reloadTab(tabId);
-      await loaded.promise;
-    } finally {
-      loaded.cancel();
-    }
-    tab = await getTab(tabId);
-    reloaded = true;
-  } else if (tab.status === 'loading') {
-    const loaded = waitForLoaded(tabId, true);
-    try {
-      await loaded.promise;
-    } finally {
-      loaded.cancel();
-    }
+  const reloaded = tab.discarded || !tab.url || tab.status === 'unloaded';
+  if (reloaded || tab.status === 'loading') {
+    await waitForLoaded(tabId, reloaded);
     tab = await getTab(tabId);
   }
   assertTabAllowed(tab, await denyPatterns());
@@ -1180,26 +1197,12 @@ async function snapshot(tabId: number) {
   try {
     const executions = await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => {
-        const html = document.documentElement?.outerHTML || '';
-        const tooLarge =
-          html.length > 32 * 1024 * 1024 ||
-          new TextEncoder().encode(JSON.stringify({ html })).byteLength > 48 * 1024 * 1024;
-        return {
-          url: location.href,
-          title: document.title,
-          html: tooLarge ? '' : html,
-          tooLarge,
-          contentType: document.contentType,
-          scrollHeight: document.documentElement?.scrollHeight || 0,
-          clientHeight: document.documentElement?.clientHeight || 0,
-          feed: Boolean(document.querySelector('[role="feed"]')),
-          canvas: Boolean(document.querySelector('canvas')),
-        };
-      },
+      func: extractPage,
+      args: [{ kind: 'read', credentialRedaction: URL_CREDENTIAL_REDACTION }],
     });
     const result = executions[0]?.result;
-    if (!result) throw new Error('The page returned no content. Check the page and try again.');
+    if (!result || result.html === undefined)
+      throw new Error('The page returned no content. Check the page and try again.');
     if (result.tooLarge)
       throw Object.assign(
         new Error('The page is too large to read. Use a narrower query or a screenshot instead.'),
@@ -1223,6 +1226,7 @@ async function snapshot(tabId: number) {
     return { ...result, reloaded, tabId, documentEpoch: expectedDocument };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await getTab(tabId);
     throw Object.assign(
       new Error(
         'The page could not be injected. Turn on file URL access if this is a file, then try again.',
@@ -1245,13 +1249,7 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
     throw Object.assign(new Error('A CSS selector is required.'), { code: 'BAD_REQUEST' });
   const needsReload = tab.discarded || tab.status === 'unloaded';
   if (needsReload || tab.status === 'loading') {
-    const loaded = waitForLoaded(tabId, !needsReload && tab.status === 'loading');
-    try {
-      if (needsReload) await reloadTab(tabId);
-      await loaded.promise;
-    } finally {
-      loaded.cancel();
-    }
+    await waitForLoaded(tabId, needsReload);
     tab = await tabInfo(tabId);
     if (!pageIsReadable(tab.url))
       throw Object.assign(
@@ -1263,77 +1261,21 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
   try {
     const executions = await chrome.scripting.executeScript({
       target: { tabId },
-      func: (value: {
-        selector: string;
-        html: boolean;
-        limit: number;
-        maxValueChars: number;
-        offset: number;
-      }) => {
-        const nodes = document.querySelectorAll(value.selector);
-        const count = Math.min(nodes.length, value.limit);
-        const values: string[] = [];
-        let position = 0;
-        let output = '';
-        let hasMore = false;
-        for (let index = 0; index < count; index++) {
-          const node = nodes[index];
-          const raw = value.html
-            ? node.outerHTML
-            : typeof (node as HTMLElement).innerText === 'string'
-              ? (node as HTMLElement).innerText
-              : node.textContent || '';
-          // Redact the whole element before a chunk can split a URL or its credentials.
-          const text = raw
-            .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-            .replace(/(https?:\/\/|(?<!:)\/\/)[^/\s?#<>]*@/gi, '$1')
-            .replace(/https?:\/\/[^\s<>"']+/gi, (candidate) => {
-              try {
-                const parsed = new URL(candidate);
-                if (!parsed.username && !parsed.password) return candidate;
-                parsed.username = '';
-                parsed.password = '';
-                return parsed.toString();
-              } catch {
-                return candidate;
-              }
-            });
-          const numbered = `${index ? '\n\n' : ''}${index + 1}. ${text}`;
-          const end = position + numbered.length;
-          if (value.offset < end) {
-            const start = Math.max(0, value.offset - position);
-            let take = Math.min(numbered.length - start, value.maxValueChars - output.length);
-            const last = numbered.charCodeAt(start + take - 1);
-            if (last >= 0xd800 && last <= 0xdbff && start + take < numbered.length) take--;
-            output += numbered.slice(start, start + take);
-            hasMore = start + take < numbered.length || index + 1 < count;
-            if (hasMore && output.length >= value.maxValueChars - 1) break;
-          }
-          if (value.offset === 0 && end <= value.maxValueChars) values.push(text);
-          position = end;
-        }
-        return {
-          url: location.href,
-          text: output,
-          hasMore,
-          values: value.offset === 0 && !hasMore ? values : undefined,
-          outOfRange: !output && value.offset > position,
-        };
-      },
+      func: extractPage,
       args: [
         {
+          kind: 'query',
           selector,
           html,
           limit: Math.max(1, Math.min(100, limit)),
           maxValueChars: MAX_QUERY_VALUE_CHARS,
           offset,
+          credentialRedaction: URL_CREDENTIAL_REDACTION,
         },
       ],
     });
-    const result = executions[0]?.result as
-      | { url?: string; values?: string[]; text?: string; hasMore?: boolean; outOfRange?: boolean }
-      | undefined;
-    if (!result)
+    const result = executions[0]?.result;
+    if (!result || result.text === undefined)
       throw Object.assign(new Error('The page returned no query results.'), { code: 'UNREADABLE' });
     assertTabAllowed(result || {}, await denyPatterns());
     await verifyReadTab(tabId, result.url || tab.url);
@@ -1351,6 +1293,7 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
     };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await getTab(tabId);
     throw Object.assign(new Error('The CSS selector could not be run on this page.'), {
       code: 'BAD_REQUEST',
     });
@@ -1375,13 +1318,7 @@ async function selection(tabId?: number) {
     throw Object.assign(new Error('This page has no readable selection.'), { code: 'UNREADABLE' });
   const needsReload = tab.discarded || tab.status === 'unloaded';
   if (needsReload || tab.status === 'loading') {
-    const loaded = waitForLoaded(id, !needsReload && tab.status === 'loading');
-    try {
-      if (needsReload) await reloadTab(id);
-      await loaded.promise;
-    } finally {
-      loaded.cancel();
-    }
+    await waitForLoaded(id, needsReload);
     tab = await tabInfo(id);
     if (!pageIsReadable(tab.url))
       throw Object.assign(new Error('This page has no readable selection.'), {
@@ -1453,7 +1390,12 @@ async function selection(tabId?: number) {
         )
           text = active.value.slice(active.selectionStart || 0, active.selectionEnd || 0);
         else text = selected?.toString() || '';
-        if (text.length > maxChars) text = `${text.slice(0, maxChars)}…`;
+        if (text.length > maxChars) {
+          let end = maxChars - 1;
+          const last = text.charCodeAt(end - 1);
+          if (last >= 0xd800 && last <= 0xdbff) end--;
+          text = `${text.slice(0, end)}…`;
+        }
         return { url: location.href, text };
       },
       args: [MAX_SELECTION_CHARS],
@@ -1477,37 +1419,45 @@ async function selection(tabId?: number) {
     };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await getTab(id);
     throw Object.assign(new Error('The page selection could not be read.'), { code: 'UNREADABLE' });
   }
 }
 
-async function screenshot(windowId?: number) {
-  const window =
+async function screenshotWindowId(windowId?: number): Promise<number> {
+  const window = await (
     windowId === undefined
-      ? await chrome.windows.getLastFocused({ windowTypes: ['normal'] })
-      : await chrome.windows.get(windowId);
-  if (window.id === undefined)
-    throw Object.assign(new Error('No browser window was found.'), { code: 'TAB_NOT_FOUND' });
-  const expectedActivation = activationVersions.get(window.id) ?? 0;
-  const active = await chrome.tabs.query({ windowId: window.id, active: true });
-  const tab = active[0];
-  if (!tab?.id)
-    throw Object.assign(new Error('The browser window has no visible tab.'), {
-      code: 'TAB_NOT_FOUND',
-    });
-  const patterns = await denyPatterns();
-  if (tab.incognito)
-    throw Object.assign(new Error('Incognito tabs cannot be captured. Choose a normal tab.'), {
-      code: 'DENIED',
-    });
-  if (matchesDenylist(tab.url || '', patterns))
+      ? chrome.windows.getLastFocused({ windowTypes: ['normal'] })
+      : chrome.windows.get(windowId)
+  ).catch(() => undefined);
+  if (window?.id === undefined)
     throw Object.assign(
-      new Error('The visible tab is hidden by the denylist. Choose a different window.'),
-      { code: 'DENIED' },
+      new Error('The browser window was not found, so choose an open window and try again.'),
+      { code: 'TAB_NOT_FOUND' },
     );
-  const expectedDocument = documentEpoch(tab.id);
+  return window.id;
+}
+
+async function screenshot(targetWindowId: number) {
+  const expectedActivation = activationVersions.get(targetWindowId) ?? 0;
   try {
-    const dataUrl = await chrome.tabs.captureVisibleTab(window.id, { format: 'png' });
+    const [tab] = await chrome.tabs.query({ windowId: targetWindowId, active: true });
+    if (!tab?.id)
+      throw Object.assign(new Error('The browser window has no visible tab.'), {
+        code: 'TAB_NOT_FOUND',
+      });
+    const patterns = await denyPatterns();
+    if (tab.incognito)
+      throw Object.assign(new Error('Incognito tabs cannot be captured. Choose a normal tab.'), {
+        code: 'DENIED',
+      });
+    if (matchesDenylist(tab.url || '', patterns))
+      throw Object.assign(
+        new Error('The visible tab is hidden by the denylist. Choose a different window.'),
+        { code: 'DENIED' },
+      );
+    const expectedDocument = documentEpoch(tab.id);
+    const dataUrl = await chrome.tabs.captureVisibleTab(targetWindowId, { format: 'png' });
     if (dataUrl.length > 60 * 1024 * 1024)
       throw Object.assign(
         new Error(
@@ -1515,13 +1465,13 @@ async function screenshot(windowId?: number) {
         ),
         { code: 'BAD_REQUEST' },
       );
-    const after = (await chrome.tabs.query({ windowId: window.id, active: true }))[0];
+    const [after] = await chrome.tabs.query({ windowId: targetWindowId, active: true });
     const currentPatterns = await denyPatterns();
     if (
       !after?.id ||
       after.id !== tab.id ||
       after.url !== tab.url ||
-      (activationVersions.get(window.id) ?? 0) !== expectedActivation
+      (activationVersions.get(targetWindowId) ?? 0) !== expectedActivation
     )
       throw Object.assign(
         new Error('The visible tab changed while capturing. Try the screenshot again.'),
@@ -1529,7 +1479,7 @@ async function screenshot(windowId?: number) {
       );
     assertTabAllowed(after, currentPatterns);
     return {
-      windowId: window.id,
+      windowId: targetWindowId,
       tabId: after.id,
       documentEpoch: expectedDocument,
       title: after.title || '',
@@ -1538,6 +1488,7 @@ async function screenshot(windowId?: number) {
     };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) throw error;
+    await screenshotWindowId(targetWindowId);
     throw Object.assign(
       new Error('The visible tab could not be captured. Check browser screen capture permissions.'),
       { code: 'UNREADABLE' },
@@ -1548,6 +1499,7 @@ async function screenshot(windowId?: number) {
 async function handleRequest(message: RequestMessage, port: chrome.runtime.Port) {
   if (!isNativeRequest(message)) return;
   const expectedPauseEpoch = message.params?.pauseEpoch ?? pauseEpoch();
+  let captureWindowId: number | undefined;
   inFlight++;
   setBusy(true);
   try {
@@ -1581,11 +1533,12 @@ async function handleRequest(message: RequestMessage, port: chrome.runtime.Port)
       result = await selection(
         message.params?.id === undefined ? undefined : Number(message.params.id),
       );
-    else if (message.method === 'screenshot')
-      result = await screenshot(
+    else if (message.method === 'screenshot') {
+      captureWindowId = await screenshotWindowId(
         message.params?.windowId === undefined ? undefined : Number(message.params.windowId),
       );
-    else if (message.method === 'guard') {
+      result = await screenshot(captureWindowId);
+    } else if (message.method === 'guard') {
       const access = await assertGuardAllowed(message.params);
       result = { pauseEpoch: expectedPauseEpoch, access };
     } else
@@ -1601,6 +1554,11 @@ async function handleRequest(message: RequestMessage, port: chrome.runtime.Port)
     if (message.method === 'guard') assertGuardAccess(result.access);
     send({ id: message.id, ok: true, result }, port);
   } catch (error: any) {
+    if (captureWindowId !== undefined && error?.code === 'TIMEOUT') {
+      await screenshotWindowId(captureWindowId).catch((missing) => {
+        error = missing;
+      });
+    }
     errorResponse(
       message.id,
       error?.code || 'BAD_REQUEST',
@@ -1617,9 +1575,9 @@ chrome.tabs.onCreated.addListener((tab) => {
   if (tab.id !== undefined) {
     const tabId = String(tab.id);
     const openedAt = Date.now();
-    openTimes[tabId] = openedAt;
-    if (openTimesLoaded) void saveOpenTimes();
-    else pendingOpenTimes.set(tabId, openedAt);
+    changeOpenTimes((times) => {
+      times[tabId] = openedAt;
+    });
     send({ event: 'tab_created', data: { tabId: tab.id } });
   }
 });
@@ -1630,31 +1588,20 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   const oldKey = String(removedTabId);
   const newKey = String(addedTabId);
-  const openedAt = openTimes[oldKey];
-  delete openTimes[oldKey];
-  if (openedAt === undefined) {
-    delete openTimes[newKey];
-    if (openTimesLoaded) void saveOpenTimes();
-    else {
-      pendingOpenTimes.set(oldKey, undefined);
-      pendingOpenTimes.set(newKey, undefined);
-    }
-  } else {
-    openTimes[newKey] = openedAt;
-    if (openTimesLoaded) void saveOpenTimes();
-    else {
-      pendingOpenTimes.set(oldKey, undefined);
-      pendingOpenTimes.set(newKey, openedAt);
-    }
-  }
+  changeOpenTimes((times) => {
+    const openedAt = times[oldKey];
+    delete times[oldKey];
+    if (openedAt === undefined) delete times[newKey];
+    else times[newKey] = openedAt;
+  });
   send({ event: 'tab_closed', data: { tabId: removedTabId } });
   send({ event: 'tab_changed', data: { tabId: addedTabId } });
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   const key = String(tabId);
-  delete openTimes[key];
-  if (openTimesLoaded) void saveOpenTimes();
-  else pendingOpenTimes.set(key, undefined);
+  changeOpenTimes((times) => {
+    delete times[key];
+  });
   send({ event: 'tab_closed', data: { tabId } });
 });
 chrome.runtime.onStartup.addListener(() => void connect());

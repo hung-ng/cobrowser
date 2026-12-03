@@ -1,8 +1,11 @@
 import { test, expect } from '@playwright/test';
 import { execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
+  access,
   chmod,
+  constants,
   cp,
   lstat,
   mkdir,
@@ -14,8 +17,11 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { READ_LOG_LOCK_NAME } from '../../src/shared/constants.js';
+import { browserHostDirectory, type SupportedBrowser } from '../../src/setup.js';
 
 const exec = promisify(execFile);
 const project = path.resolve(import.meta.dirname, '../..');
@@ -91,6 +97,8 @@ async function withInstall(check: (install: Install) => Promise<void>) {
     COBROWSER_HOME: home,
     CLAUDE_CONFIG_DIR: path.join(root, 'claude'),
     CODEX_HOME: path.join(root, 'codex'),
+    CHROME_CONFIG_HOME: undefined,
+    XDG_CONFIG_HOME: undefined,
     PATH: bin,
     NODE_OPTIONS: '',
     FORCE_COLOR: undefined,
@@ -443,11 +451,496 @@ test('physical home aliases wait on the same setup lock', async () => {
     for (const result of await Promise.all([first.done, second.done]))
       expect(result.code, result.stderr).toBe(0);
     await assertRegistrations(install, ['original', 'alpha', 'beta'], nextVersion);
-    expect(
-      JSON.parse(
-        (await install.run(['doctor', '--json'], { source: nextSource, home: alias })).stdout,
-      ).ok,
-    ).toBe(true);
+    const manifest = JSON.parse(
+      await readFile(path.join(install.root, 'beta hosts/cobrowser.json'), 'utf8'),
+    );
+    expect(manifest.path).toBe(path.join(install.home, 'hosts/beta'));
+    const installed = await second.done;
+    expect(installed.stdout).toContain(path.join(install.home, 'runtime', nextVersion, 'cli.js'));
+    expect(installed.stdout).toContain(`"COBROWSER_HOME": "${install.home}"`);
+    for (const home of [install.home, alias])
+      expect((await install.run(['doctor', '--json'], { source: nextSource, home })).code).toBe(0);
+    await rm(alias);
+    expect((await install.run(['doctor', '--json'], { source: nextSource })).code).toBe(0);
+    expect(await exists(manifest.path)).toBe(true);
+  });
+});
+
+test('doctor recognizes and setup repairs an older registration through an alias', async () => {
+  await withInstall(async (install) => {
+    const alias = path.join(install.root, 'old-alias');
+    await symlink(install.home, alias, 'dir');
+    const manifestFile = path.join(install.hosts, 'cobrowser.json');
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+    const launcher = manifest.path;
+    await writeFile(
+      manifestFile,
+      JSON.stringify({ ...manifest, path: path.join(alias, 'hosts/original') }),
+    );
+    await writeFile(launcher, (await readFile(launcher, 'utf8')).replaceAll(install.home, alias));
+    for (const home of [alias, install.home]) {
+      const doctor = await install.run(['doctor', '--json'], { home });
+      expect(doctor.code, doctor.stdout).toBe(0);
+    }
+
+    const repaired = await install.run(['setup', '--browser', 'original'], { home: alias });
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(JSON.parse(await readFile(manifestFile, 'utf8')).path).toBe(launcher);
+    await rm(alias);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+test('doctor recognizes a built-in alias registration without a saved browser registry', async () => {
+  await withInstall(async (install) => {
+    const alias = path.join(install.root, 'legacy-chrome');
+    await symlink(install.home, alias, 'dir');
+    const setup = await install.run(['setup', '--browser', 'chrome']);
+    expect(setup.code, setup.stderr).toBe(0);
+    const hostDirectory =
+      process.platform === 'darwin'
+        ? 'Library/Application Support/Google/Chrome/NativeMessagingHosts'
+        : '.config/google-chrome/NativeMessagingHosts';
+    const manifestFile = path.join(install.root, 'user', hostDirectory, 'cobrowser.json');
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+    await writeFile(
+      manifestFile,
+      JSON.stringify({ ...manifest, path: path.join(alias, 'hosts/chrome') }),
+    );
+    const launcher = path.join(install.home, 'hosts/chrome');
+    await writeFile(launcher, (await readFile(launcher, 'utf8')).replaceAll(install.home, alias));
+    await rm(path.join(install.home, 'config.json'));
+
+    const doctor = await install.run(['doctor', '--json'], { home: alias });
+    expect(doctor.code, doctor.stdout).toBe(0);
+    expect(doctor.stdout).toContain('ok chrome native host is installed');
+  });
+});
+
+for (const hasRegistry of [true, false]) {
+  const legacy = hasRegistry ? 'a legacy registry' : 'no browser registry';
+  test(`targeted setup refreshes its built-in browsers with ${legacy}`, async () => {
+    await withInstall(async (install) => {
+      const manifestFile = (browser: SupportedBrowser) =>
+        path.join(
+          browserHostDirectory(browser, path.join(install.root, 'user'), process.platform, {}),
+          'cobrowser.json',
+        );
+      const foreignRoot = path.join(install.root, 'other install');
+      const foreign = await install.run(['setup', '--browser', 'brave'], { home: foreignRoot });
+      expect(foreign.code, foreign.stderr).toBe(0);
+      const foreignManifest = await readFile(manifestFile('brave'), 'utf8');
+
+      const setup = await install.run(['setup', '--browser', 'chrome,chromium']);
+      expect(setup.code, setup.stderr).toBe(0);
+      const configFile = path.join(install.home, 'config.json');
+      const saved = JSON.parse(await readFile(configFile, 'utf8'));
+      if (hasRegistry)
+        await writeFile(
+          configFile,
+          JSON.stringify({ version: saved.version, nativeHosts: saved.nativeHosts }),
+        );
+      else await rm(configFile);
+
+      const alias = path.join(install.root, 'legacy install');
+      await symlink(install.home, alias, 'dir');
+      const legacyVersion = `${currentVersion}-legacy`;
+      const runtimeRoot = path.join(install.home, 'runtime');
+      await cp(path.join(runtimeRoot, currentVersion), path.join(runtimeRoot, legacyVersion), {
+        recursive: true,
+      });
+      for (const browser of ['chrome', 'chromium'] as const) {
+        const launcher = path.join(install.home, 'hosts', browser);
+        const original = await readFile(launcher, 'utf8');
+        await writeFile(
+          launcher,
+          original.replace(`/runtime/${currentVersion}/`, `/runtime/${legacyVersion}/`),
+        );
+      }
+      const chromiumManifest = JSON.parse(await readFile(manifestFile('chromium'), 'utf8'));
+      await writeFile(
+        manifestFile('chromium'),
+        JSON.stringify({ ...chromiumManifest, path: path.join(alias, 'hosts/chromium') }),
+      );
+
+      const upgraded = await install.run(['setup', '--browser', 'chrome']);
+      expect(upgraded.code, upgraded.stderr).toBe(0);
+      const config = JSON.parse(await readFile(configFile, 'utf8'));
+      expect(config.configuredBrowsers).toEqual(
+        hasRegistry ? ['chrome', 'chromium', 'original'] : ['chrome', 'chromium'],
+      );
+      for (const browser of ['chrome', 'chromium'])
+        expect(await readFile(path.join(install.home, 'hosts', browser), 'utf8')).toContain(
+          `/runtime/${currentVersion}/helper.js`,
+        );
+      expect(await readFile(manifestFile('brave'), 'utf8')).toBe(foreignManifest);
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(0);
+    });
+  });
+}
+
+for (const separateAlias of [false, true]) {
+  const aliasKind = separateAlias ? 'a separate alias' : 'the install alias';
+  test(`setup keeps a custom host directory after removing ${aliasKind}`, async () => {
+    await withInstall(async (install) => {
+      const alias = path.join(install.root, 'alias');
+      const hostAlias = separateAlias ? path.join(install.root, 'host-alias') : alias;
+      await symlink(install.home, alias, 'dir');
+      if (separateAlias) await symlink(install.home, hostAlias, 'dir');
+      const hostDirectory = 'profile/NativeMessagingHosts';
+      const setup = await install.run(
+        [
+          'setup',
+          '--browser',
+          'profile',
+          '--native-hosts-dir',
+          path.join(hostAlias, hostDirectory),
+        ],
+        { home: alias },
+      );
+      expect(setup.code, setup.stderr).toBe(0);
+      await rm(alias);
+      if (separateAlias) await rm(hostAlias);
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(0);
+      const manifest = path.join(install.home, hostDirectory, 'cobrowser.json');
+      await rm(manifest);
+      const repaired = await install.run(['setup', '--browser', 'profile']);
+      expect(repaired.code, repaired.stderr).toBe(0);
+      expect(JSON.parse(await readFile(manifest, 'utf8')).path).toBe(
+        path.join(install.home, 'hosts/profile'),
+      );
+      expect(await exists(hostAlias)).toBe(false);
+    });
+  });
+}
+
+for (const previousOverride of [false, true]) {
+  const legacyRoot = previousOverride ? 'a former XDG override' : 'the original Linux default';
+  test(`legacy setup preserves a foreign browser registered in ${legacyRoot}`, async () => {
+    await withInstall(async (install) => {
+      const user = path.join(install.root, 'user');
+      const oldConfig = path.join(install.root, 'old-config');
+      const setXdg = (directory: string) =>
+        preload(
+          install.root,
+          `Object.defineProperty(process, 'platform', { value: 'linux' });
+process.env.XDG_CONFIG_HOME = ${JSON.stringify(directory)};`,
+        );
+      const oldEnvironment = { preload: await setXdg(previousOverride ? oldConfig : '') };
+      const newEnvironment = { preload: await setXdg(path.join(install.root, 'new-config')) };
+      const foreign = await install.run(['setup', '--browser', 'chrome'], {
+        ...oldEnvironment,
+        home: path.join(install.root, 'foreign-install'),
+      });
+      expect(foreign.code, foreign.stderr).toBe(0);
+      const oldDefault = previousOverride ? oldConfig : path.join(user, '.config');
+      const chrome = path.join(oldDefault, 'google-chrome/NativeMessagingHosts/cobrowser.json');
+      const oldChrome = await readFile(chrome, 'utf8');
+
+      if (previousOverride) {
+        const chromium = await install.run(['setup', '--browser', 'chromium'], oldEnvironment);
+        expect(chromium.code, chromium.stderr).toBe(0);
+      }
+      const edge = await install.run(setupArgs(install.root, 'edge'), oldEnvironment);
+      expect(edge.code, edge.stderr).toBe(0);
+      const edgeManifest = path.join(install.root, 'edge hosts/cobrowser.json');
+      await rm(edgeManifest);
+      const registry = path.join(install.home, 'config.json');
+      const { version, nativeHosts } = JSON.parse(await readFile(registry, 'utf8'));
+      await writeFile(registry, JSON.stringify({ version, nativeHosts }));
+
+      const diagnosis = await install.run(['doctor', '--json'], newEnvironment);
+      const upgraded = await install.run(['setup', '--browser', 'original'], {
+        ...newEnvironment,
+        source: nextSource,
+      });
+      expect(upgraded.code, upgraded.stderr).toBe(0);
+      expect(await readFile(chrome, 'utf8')).toBe(oldChrome);
+      expect(await exists(path.join(install.home, 'hosts/chrome'))).toBe(false);
+      const owned = previousOverride ? ['chromium', 'edge', 'original'] : ['edge', 'original'];
+      expect(JSON.parse(await readFile(registry, 'utf8')).configuredBrowsers).toEqual(owned);
+      for (const browser of owned)
+        expect(await readFile(path.join(install.home, 'hosts', browser), 'utf8')).toContain(
+          `/runtime/${nextVersion}/helper.js`,
+        );
+      expect(await exists(edgeManifest)).toBe(true);
+      expect(diagnosis.code).toBe(1);
+      expect(diagnosis.stdout).not.toContain('cobrowser setup --browser chrome');
+      expect(diagnosis.stdout).toContain('fix reinstall the edge native host');
+      const doctor = await install.run(['doctor', '--json'], {
+        ...newEnvironment,
+        source: nextSource,
+      });
+      expect(doctor.code, doctor.stdout).toBe(0);
+    });
+  });
+}
+
+test('setup keeps a short alias when the physical socket path is too long', async () => {
+  await withInstall(async (install) => {
+    const alias = path.join(install.root, 'short');
+    const alternate = path.join(install.root, 'alternate');
+    const physicalHome = path.join(install.root, 'deep'.repeat(30));
+    await mkdir(physicalHome);
+    await symlink(physicalHome, alias, 'dir');
+    await symlink(physicalHome, alternate, 'dir');
+    const result = await install.run(setupArgs(install.root, 'short'), { home: alias });
+    expect(result.code, result.stderr).toBe(0);
+    const manifest = JSON.parse(
+      await readFile(path.join(install.root, 'short hosts/cobrowser.json'), 'utf8'),
+    );
+    expect(manifest.path).toBe(path.join(alias, 'hosts/short'));
+    const claude = path.join(install.root, 'claude');
+    await mkdir(claude);
+    await writeFile(path.join(install.root, 'bin/claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await writeFile(
+      path.join(claude, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          cobrowser: {
+            type: 'stdio',
+            command: process.execPath,
+            args: [path.join(alias, 'runtime', currentVersion, 'cli.js'), 'mcp'],
+            env: { COBROWSER_HOME: alias },
+          },
+        },
+      }),
+    );
+    for (const home of [alias, alternate]) {
+      const doctor = await install.run(['doctor', '--json'], { home });
+      expect(doctor.code, doctor.stdout).toBe(0);
+      expect(JSON.parse(doctor.stdout).lines).toContain('ok claude MCP registration is current');
+    }
+  });
+});
+
+test('setup and clients use the short physical root for an overlong alias', async () => {
+  await withInstall(async (install) => {
+    const directory = path.join(install.root, 'long'.repeat(32));
+    const alias = path.join(directory, 'alias');
+    await mkdir(directory);
+    await symlink(install.home, alias, 'dir');
+    const viaAlias = { home: alias };
+    const result = await install.run(['setup', '--browser', 'original'], viaAlias);
+    expect(result.code, result.stderr).toBe(0);
+    const manifest = JSON.parse(await readFile(path.join(install.hosts, 'cobrowser.json'), 'utf8'));
+    expect(manifest.path).toBe(path.join(install.home, 'hosts/original'));
+
+    const socketPath = path.join(install.home, 'run/original.sock');
+    await mkdir(path.dirname(socketPath), { mode: 0o700 });
+    const server = createServer((request, response) => {
+      request.resume();
+      request.on('end', () => {
+        const payload =
+          request.url === '/v1/status'
+            ? { ok: true, data: { version: currentVersion, protocol: 1, connected: true } }
+            : { ok: true, text: 'Private fixture tabs.' };
+        response.end(JSON.stringify(payload));
+      });
+    });
+    try {
+      server.listen(socketPath);
+      await once(server, 'listening');
+      await chmod(socketPath, 0o600);
+
+      const doctor = await install.run(['doctor', '--json'], viaAlias);
+      expect(doctor.code, doctor.stdout).toBe(0);
+      const browsers = await install.run(['browsers', '--json'], viaAlias);
+      expect(JSON.parse(browsers.stdout)).toEqual([
+        { browser: 'original', running: true, connected: true },
+      ]);
+      for (const args of [[], ['--browser', 'original']]) {
+        const tabs = await install.run(['tabs', '--json', ...args], viaAlias);
+        expect(tabs.code, tabs.stderr).toBe(0);
+        expect(JSON.parse(tabs.stdout)).toEqual({ ok: true, text: 'Private fixture tabs.' });
+      }
+    } finally {
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
+    }
+  });
+});
+
+for (const legacy of [false, true]) {
+  const registry = legacy ? 'without a registry' : 'with a registry';
+  test(`doctor repair advice keeps the native host registered to another install ${registry}`, async () => {
+    await withInstall(async (install) => {
+      const foreignHome = path.join(install.root, 'foreign install');
+      const chrome = await install.run(['setup', '--browser', 'chrome']);
+      expect(chrome.code, chrome.stderr).toBe(0);
+      const brave = await install.run(['setup', '--browser', 'brave'], { home: foreignHome });
+      expect(brave.code, brave.stderr).toBe(0);
+      const user = path.join(install.root, 'user');
+      const manifest = (browser: SupportedBrowser) =>
+        path.join(browserHostDirectory(browser, user, process.platform, {}), 'cobrowser.json');
+      const foreignManifest = manifest('brave');
+      const before = await readFile(foreignManifest, 'utf8');
+      const preloadFile = await preload(
+        install.root,
+        `import syncFs from 'node:fs';
+const exists = syncFs.existsSync;
+syncFs.existsSync = (file) => typeof file === 'string' && file.startsWith('/Applications/') ? false : exists(file);`,
+      );
+      const damaged = [
+        path.join(install.home, 'runtime', currentVersion, 'client.js'),
+        path.join(install.home, 'extension/options.js'),
+        path.join(user, '.agents/skills/cobrowser/SKILL.md'),
+      ];
+      if (legacy) damaged.push(path.join(install.home, 'config.json'), manifest('chrome'));
+      await Promise.all(damaged.map((file) => rm(file)));
+
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(1);
+      const fixes = (JSON.parse(doctor.stdout).lines as string[]).filter((line) =>
+        line.startsWith('fix '),
+      );
+      const extensionFix = fixes.find((line) => line.endsWith('to restore the extension files'));
+      const suggestedArgs =
+        /^fix run cobrowser (setup(?: --browser [a-z0-9.,_-]+)?) to restore the extension files$/.exec(
+          extensionFix ?? '',
+        )?.[1];
+      expect(suggestedArgs).toBeDefined();
+      const repaired = await install.run(suggestedArgs!.split(' '), { preload: preloadFile });
+      expect(repaired.code, repaired.stderr).toBe(0);
+
+      expect(await readFile(foreignManifest, 'utf8')).toBe(before);
+      const setup = `cobrowser setup --browser ${legacy ? 'chrome' : 'chrome,original'}`;
+      expect(fixes).toEqual([
+        `fix run ${setup} to install runtime ${currentVersion}`,
+        ...(legacy
+          ? ['fix reinstall the chrome native host with cobrowser setup --browser chrome']
+          : []),
+        `fix run ${setup} to restore the extension files`,
+        `fix run ${setup} to install the agent skill`,
+      ]);
+      for (const home of [install.home, foreignHome]) {
+        const check = await install.run(['doctor', '--json'], { home });
+        expect(check.code, check.stdout).toBe(0);
+      }
+    });
+  });
+}
+
+test('doctor asks for a browser when the install owns no native hosts', async () => {
+  await withInstall(async (install) => {
+    const check = await install.run(['doctor', '--json'], {
+      home: path.join(install.root, 'unconfigured'),
+    });
+    expect(check.code).toBe(1);
+    expect(JSON.parse(check.stdout).lines).toEqual(
+      expect.arrayContaining([
+        `fix run cobrowser setup --browser <browser> to install runtime ${currentVersion}`,
+        'fix run cobrowser setup --browser <browser> to install a native host',
+        'fix run cobrowser setup --browser <browser> to restore the extension files',
+      ]),
+    );
+  });
+});
+
+test('doctor detects when the native host launcher is not executable by the owner', async () => {
+  test.skip(process.getuid?.() === 0, 'Root can execute files without the owner execute bit.');
+  await withInstall(async (install) => {
+    const launcher = path.join(install.home, 'hosts/original');
+    await chmod(launcher, 0o655);
+    await expect(access(launcher, constants.X_OK)).rejects.toMatchObject({ code: 'EACCES' });
+
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(JSON.parse(doctor.stdout).lines).toContain(
+      'fix recreate the original launcher with cobrowser setup --browser original',
+    );
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    await access(launcher, constants.X_OK);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+test('setup leaves a helper run directory owned by another user alone', async () => {
+  await withInstall(async (install) => {
+    const directory = path.join(install.home, 'run');
+    await mkdir(directory);
+    await chmod(directory, 0o750);
+    const otherOwner = await preload(
+      install.root,
+      `const lstat = fs.lstat;
+fs.lstat = async (file, ...args) => {
+  const result = await lstat(file, ...args);
+  if (file === ${JSON.stringify(directory)}) result.uid = process.geteuid() + 1;
+  return result;
+};`,
+    );
+    const setup = await install.run(['setup', '--browser', 'original'], { preload: otherOwner });
+    expect(setup.code, setup.stderr).toBe(0);
+    expect(setup.stdout).toContain('Could not prepare the helper run directory');
+    expect((await lstat(directory)).mode & 0o777).toBe(0o750);
+  });
+});
+
+test('setup reports unacknowledged helper restarts after installing the runtime', async () => {
+  await withInstall(async (install) => {
+    const socket = path.join(install.home, 'run/original.sock');
+    const staleSocket = path.join(install.root, 'stale-helper.sock');
+    await mkdir(path.dirname(socket), { mode: 0o700 });
+    const restarts: string[] = [];
+    let acknowledgement: 'reject' | 'disconnect' | 'accept' = 'reject';
+    const server = createServer((request, response) => {
+      request.resume();
+      request.on('end', () => {
+        if (request.url === '/v1/status') {
+          response.end(JSON.stringify({ ok: true, data: { connected: true } }));
+          return;
+        }
+        if (request.url !== '/v1/restart') {
+          response.writeHead(404).end();
+          return;
+        }
+        restarts.push(acknowledgement);
+        if (acknowledgement === 'disconnect') request.socket.destroy();
+        else response.writeHead(acknowledgement === 'reject' ? 503 : 200).end('{}');
+      });
+    });
+    const warning = 'Could not confirm the original helper restart';
+    const success = 'original helper restart requested';
+    const upgrade = () => install.run(['setup', '--browser', 'original'], { source: nextSource });
+    try {
+      server.listen(socket);
+      await once(server, 'listening');
+      await chmod(socket, 0o600);
+      for (const outcome of ['reject', 'disconnect', 'accept'] as const) {
+        acknowledgement = outcome;
+        const result = await upgrade();
+        expect(result.code, result.stderr).toBe(0);
+        if (outcome === 'accept') {
+          expect(result.stdout).toContain(success);
+          expect(result.stdout).not.toContain(warning);
+        } else {
+          expect(result.stdout).toContain(warning);
+          expect(result.stdout).not.toContain(success);
+        }
+        await assertRegistrations(install, ['original'], nextVersion);
+      }
+      expect(restarts).toEqual(['reject', 'disconnect', 'accept']);
+      await rename(socket, staleSocket);
+    } finally {
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
+    }
+    const offline = await upgrade();
+    expect(offline.code, offline.stderr).toBe(0);
+    expect(offline.stdout).not.toContain(warning);
+    expect(offline.stdout).not.toContain(success);
+
+    await rename(staleSocket, socket);
+    const stale = await upgrade();
+    expect(stale.code, stale.stderr).toBe(0);
+    expect(stale.stdout).not.toContain(warning);
+    expect(stale.stdout).not.toContain(success);
   });
 });
 
@@ -467,7 +960,7 @@ async function filesUnder(directory: string): Promise<Record<string, string>> {
   return files;
 }
 
-for (const kind of ['lock directory', 'lock descendant', 'lock symlink']) {
+for (const kind of ['lock directory', 'lock descendant', 'lock symlink', 'lock case variant']) {
   test(`setup rejects a native-host destination in the ${kind}`, async () => {
     await withInstall(async (install) => {
       const lock = path.join(install.home, lockName);
@@ -476,6 +969,7 @@ for (const kind of ['lock directory', 'lock descendant', 'lock symlink']) {
         directory = path.join(install.root, 'lock-alias');
         await symlink(lock, directory, 'dir');
       }
+      if (kind === 'lock case variant') directory = path.join(install.home, lockName.toUpperCase());
       const before = await filesUnder(install.home);
       const result = await install.run([
         'setup',
@@ -492,6 +986,157 @@ for (const kind of ['lock directory', 'lock descendant', 'lock symlink']) {
     });
   });
 }
+
+test('setup rejects native-host destinations in the read log lock', async () => {
+  await withInstall(async (install) => {
+    const logs = path.join(install.root, 'logs');
+    const alias = path.join(install.home, 'logs');
+    const lock = path.join(logs, READ_LOG_LOCK_NAME);
+    await mkdir(logs);
+    await symlink(logs, alias, 'dir');
+    const before = await filesUnder(install.home);
+    const setup = (directory: string) =>
+      install.run(['setup', '--browser', 'alpha', '--native-hosts-dir', directory]);
+
+    for (const directory of [
+      lock,
+      path.join(alias, READ_LOG_LOCK_NAME, 'hosts'),
+      path.join(logs, READ_LOG_LOCK_NAME.toUpperCase()),
+    ]) {
+      const result = await setup(directory);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('native-host directory overlaps the read log lock');
+      expect(result.stderr).toContain('cobrowser setup --browser alpha with --native-hosts-dir');
+      expect(await filesUnder(install.home)).toEqual(before);
+      expect(await exists(lock)).toBe(false);
+    }
+
+    const otherDirectory = path.join(alias, 'native hosts');
+    const result = await setup(otherDirectory);
+    expect(result.code, result.stderr).toBe(0);
+    expect(await exists(path.join(otherDirectory, 'cobrowser.json'))).toBe(true);
+    expect(JSON.parse((await install.run(['doctor', '--json'])).stdout).ok).toBe(true);
+  });
+});
+
+test('setup rejects native-host destinations in planned helper socket paths', async () => {
+  await withInstall(async (install) => {
+    const run = path.join(install.root, 'helper run');
+    const alias = path.join(install.home, 'run');
+    await mkdir(run, { mode: 0o700 });
+    await symlink(run, alias, 'dir');
+    const before = await filesUnder(install.home);
+    const setup = (directory: string) =>
+      install.run(['setup', '--browser', 'alpha', '--native-hosts-dir', directory]);
+
+    for (const directory of [
+      path.join(run, 'alpha.sock'),
+      path.join(alias, 'alpha.sock', 'NativeMessagingHosts'),
+      path.join(alias, 'original.sock', 'NativeMessagingHosts'),
+    ]) {
+      const result = await setup(directory);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('native-host directory overlaps the helper socket');
+      expect(result.stderr).toContain('cobrowser setup --browser alpha with --native-hosts-dir');
+      expect(await filesUnder(install.home)).toEqual(before);
+      expect(await readdir(run)).toEqual([]);
+    }
+
+    const otherDirectory = path.join(alias, 'native hosts');
+    const result = await setup(otherDirectory);
+    expect(result.code, result.stderr).toBe(0);
+    expect(await exists(path.join(otherDirectory, 'cobrowser.json'))).toBe(true);
+    expect((await lstat(alias)).isSymbolicLink()).toBe(true);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+test('doctor reports non-socket entries at helper socket paths', async () => {
+  await withInstall(async (install) => {
+    const run = path.join(install.home, 'run');
+    const obstructed = path.join(run, 'original.sock');
+    const dangling = path.join(run, 'dangling.sock');
+    await mkdir(run, { mode: 0o700 });
+    await mkdir(obstructed, { mode: 0o700 });
+    await writeFile(path.join(obstructed, 'user-file'), 'Keep this file.');
+    await symlink(path.join(run, 'missing'), dangling);
+
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    const { lines } = JSON.parse(doctor.stdout);
+    for (const [file, browser] of [
+      [obstructed, 'original'],
+      [dangling, 'dangling'],
+    ])
+      expect(lines).toContain(
+        `fix move the entry at ${file} aside so the ${browser} helper can create its socket`,
+      );
+    expect(doctor.stdout).not.toContain('socket permissions');
+    expect(doctor.stdout).not.toContain('did not answer a status check');
+    expect(await readFile(path.join(obstructed, 'user-file'), 'utf8')).toBe('Keep this file.');
+    expect((await lstat(dangling)).isSymbolicLink()).toBe(true);
+  });
+});
+
+test('doctor diagnoses when the log path prevents the installed helper from starting', async () => {
+  await withInstall(async (install) => {
+    const logs = path.join(install.home, 'logs');
+    const archive = path.join(install.root, 'archive', 'logs');
+    const launch = () => {
+      const helper = exec(path.join(install.home, 'hosts/original'), [], {
+        cwd: install.root,
+        env: { ...process.env, HOME: path.join(install.root, 'user'), NODE_OPTIONS: '' },
+        timeout: 5_000,
+      });
+      helper.child.stdin?.end();
+      return helper;
+    };
+    const assertObstruction = async () => {
+      await expect(launch()).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining(logs),
+      });
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(1);
+      expect(JSON.parse(doctor.stdout).lines).toContain(
+        `fix restore a directory you own at ${logs} so browser helpers can start`,
+      );
+      expect(doctor.stdout).not.toContain('open a configured browser');
+    };
+
+    expect(await exists(logs)).toBe(false);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+
+    if (process.getuid?.() !== 0) {
+      await mkdir(path.join(install.home, 'run'), { mode: 0o700 });
+      await chmod(install.home, 0o500);
+      try {
+        await assertObstruction();
+      } finally {
+        await chmod(install.home, 0o700);
+      }
+      expect(await exists(logs)).toBe(false);
+    }
+
+    await symlink(archive, logs, 'dir');
+    await assertObstruction();
+    expect((await lstat(logs)).isSymbolicLink()).toBe(true);
+    expect(await exists(archive)).toBe(false);
+
+    await mkdir(archive, { recursive: true, mode: 0o700 });
+    await chmod(archive, 0);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+    await expect(launch()).resolves.toMatchObject({ stdout: '' });
+    expect(await readFile(path.join(archive, 'helper-original.log'), 'utf8')).toContain(
+      'listening on',
+    );
+
+    await rm(logs);
+    await writeFile(logs, 'Keep this file.');
+    await assertObstruction();
+    expect(await readFile(logs, 'utf8')).toBe('Keep this file.');
+  });
+});
 
 const corruptions: [string, (manifest: any) => void][] = [
   [
@@ -596,6 +1241,151 @@ for (const [name, corrupt] of corruptions) {
   });
 }
 
+test('setup keeps the working runtime when the source helper has a syntax error', async () => {
+  await withInstall(async (install) => {
+    const helper = path.join(install.home, 'runtime', currentVersion, 'helper.js');
+    const original = await readFile(helper, 'utf8');
+    const truncated = 'import {\n';
+    const broken = path.join(install.root, 'broken-source');
+    await cp(currentSource, broken, { recursive: true });
+    await writeFile(path.join(broken, 'dist/helper.js'), truncated);
+
+    const before = await filesUnder(install.home);
+    const rejected = await install.run(['setup', '--browser', 'original'], { source: broken });
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain('runtime script helper.js is invalid');
+    expect(await filesUnder(install.home)).toEqual(before);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+
+    await writeFile(helper, truncated);
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(doctor.stdout).toContain(
+      `fix run cobrowser setup --browser original to install runtime ${currentVersion}`,
+    );
+    expect(doctor.stdout).not.toContain(`ok runtime ${currentVersion} is installed`);
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(await readFile(helper, 'utf8')).toBe(original);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+test('setup keeps the working extension when the source worker has a syntax error', async () => {
+  await withInstall(async (install) => {
+    const worker = path.join(install.home, 'extension/service-worker.js');
+    const original = await readFile(worker, 'utf8');
+    const [revision] = original.split('\n', 1);
+    expect(revision).toMatch(/^\/\/ cobrowser-extension-build: [a-f0-9]{64}$/);
+    const truncated = `${revision}\n(() => {\n`;
+    const broken = path.join(install.root, 'broken-source');
+    await cp(currentSource, broken, { recursive: true });
+    await writeFile(path.join(broken, 'dist/extension/service-worker.js'), truncated);
+
+    const before = await filesUnder(install.home);
+    const rejected = await install.run(['setup', '--browser', 'original'], { source: broken });
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain('extension build is invalid');
+    expect(await filesUnder(install.home)).toEqual(before);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+
+    await writeFile(worker, truncated);
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(doctor.stdout).toContain(
+      'fix run cobrowser setup --browser original to restore the extension files',
+    );
+    expect(doctor.stdout).not.toContain('ok extension build is present');
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(await readFile(worker, 'utf8')).toBe(original);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+for (const ownership of ['managed', 'user-owned']) {
+  test(`setup keeps the ${ownership} skill when the packaged skill is invalid`, async () => {
+    await withInstall(async (install) => {
+      const user = path.join(install.root, 'user');
+      const skill = path.join(user, '.agents/skills/cobrowser');
+      if (ownership === 'user-owned') {
+        await rm(path.join(skill, '.cobrowser-managed'));
+        await writeFile(path.join(skill, 'SKILL.md'), '---\nname: cobrowser\n---\nUser skill.\n');
+      }
+      const before = await filesUnder(skill);
+      const broken = path.join(install.root, 'broken-source');
+      await cp(currentSource, broken, { recursive: true });
+      await writeFile(
+        path.join(broken, 'skills/cobrowser/SKILL.md'),
+        '---\nname: wrong-skill\n---\n',
+      );
+      const claudeLink = path.join(user, '.claude/skills/cobrowser');
+      await rm(claudeLink);
+
+      const result = await install.run(setupArgs(install.root, 'second'), { source: broken });
+      expect(result.code, result.stderr).toBe(0);
+      expect(await filesUnder(skill)).toEqual(before);
+      expect(result.stdout).toContain(
+        ownership === 'managed' ? 'packaged cobrowser agent skill' : 'left the existing skill',
+      );
+      expect(result.stdout).not.toContain('cobrowser skill installed');
+      expect((await lstat(claudeLink)).isSymbolicLink()).toBe(true);
+      await assertRegistrations(install, ['original', 'second'], currentVersion);
+      expect((await install.run(['doctor', '--json'])).code).toBe(0);
+    });
+  });
+}
+
+test('doctor reports a missing Claude skill link and setup restores it', async () => {
+  await withInstall(async (install) => {
+    const link = path.join(install.root, 'user/.claude/skills/cobrowser');
+    await rm(link);
+
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(JSON.parse(doctor.stdout).lines).toContain(
+      'fix run cobrowser setup --browser original to link the Claude agent skill',
+    );
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+for (const [agentRoot, repair] of [
+  ['.agents', 'install the agent skill'],
+  ['.claude', 'link the Claude agent skill'],
+]) {
+  test(`doctor reports a user-owned skill blocking setup in ${agentRoot}`, async () => {
+    await withInstall(async (install) => {
+      const skill = path.join(install.root, 'user', agentRoot, 'skills/cobrowser');
+      await rm(skill, { recursive: true });
+      await mkdir(skill);
+      const metadata = path.join(skill, 'SKILL.md');
+      const otherSkill = '---\nname: other-skill\n---\nUser skill.\n';
+      await writeFile(metadata, otherSkill);
+
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code).toBe(1);
+      expect(JSON.parse(doctor.stdout).lines).toContain(
+        `fix move the existing skill at ${skill} aside, then run cobrowser setup --browser original to ${repair}`,
+      );
+
+      const setup = await install.run(['setup', '--browser', 'original']);
+      expect(setup.code, setup.stderr).toBe(0);
+      expect(setup.stdout).toContain(`left the existing skill at ${skill}`);
+      expect(await readFile(metadata, 'utf8')).toBe(otherSkill);
+
+      await writeFile(metadata, otherSkill.replace('other-skill', 'cobrowser'));
+      expect((await install.run(['doctor', '--json'])).code).toBe(0);
+    });
+  });
+}
+
 test('staged manifest validation rejects corruption before core replacement', async () => {
   await withInstall(async (install) => {
     const before = await filesUnder(install.home);
@@ -637,7 +1427,7 @@ test('doctor rejects empty required installed runtime files', async () => {
       const result = await install.run(['doctor', '--json']);
       expect(result.code, name).toBe(1);
       expect(result.stdout).toContain(
-        `fix run cobrowser setup to install runtime ${currentVersion}`,
+        `fix run cobrowser setup --browser original to install runtime ${currentVersion}`,
       );
       expect(result.stdout).not.toContain(`ok runtime ${currentVersion} is installed`);
       await writeFile(file, original);
@@ -661,7 +1451,9 @@ test('doctor rejects empty required installed extension files', async () => {
       await writeFile(file, '');
       const result = await install.run(['doctor', '--json']);
       expect(result.code, name).toBe(1);
-      expect(result.stdout).toContain('fix run cobrowser setup to restore the extension files');
+      expect(result.stdout).toContain(
+        'fix run cobrowser setup --browser original to restore the extension files',
+      );
       expect(result.stdout).not.toContain('ok extension build is present');
       await writeFile(file, original);
     }
@@ -709,7 +1501,9 @@ test('doctor checks the manifest in the copied runtime too', async () => {
     await writeFile(file, JSON.stringify(manifest));
     const result = await install.run(['doctor', '--json']);
     expect(result.code).toBe(1);
-    expect(result.stdout).toContain(`fix run cobrowser setup to install runtime ${currentVersion}`);
+    expect(result.stdout).toContain(
+      `fix run cobrowser setup --browser original to install runtime ${currentVersion}`,
+    );
     expect(result.stdout).toContain('ok extension build is present');
   });
 });

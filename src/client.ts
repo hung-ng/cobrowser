@@ -3,8 +3,8 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeErrorCode } from './shared/constants.js';
-import { redactEmbeddedUrls } from './shared/url.js';
+import { normalizeErrorCode, READ_RESPONSE_TIMEOUT_MS } from './shared/constants.js';
+import { redactUrlLine } from './shared/url.js';
 
 export interface ClientOptions {
   home?: string;
@@ -31,10 +31,11 @@ function cancelledRequest(): Error {
   });
 }
 
-const SIMPLE_NAME = /^[a-z0-9][a-z0-9._-]*$/i;
+export const BROWSER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_CLIENT_REQUEST_BYTES = 1_000_000;
 const MAX_CLIENT_RESPONSE_BYTES = 80 * 1024 * 1024;
 const MAX_TIMER_MS = 2_147_483_647;
+const DEFAULT_RESPONSE_TIMEOUT_MS = 30_000;
 
 export function serializeClientRequest(value: unknown): string {
   let serialized: string | undefined;
@@ -113,12 +114,20 @@ export function readResponseBody(
   });
 }
 
-function validateBrowserName(value: string): string {
-  if (!SIMPLE_NAME.test(value))
+export function validateBrowserName(value: string): string {
+  if (!BROWSER_NAME_PATTERN.test(value))
     throw Object.assign(new Error('Use a simple browser name such as chrome or arc.'), {
       code: 'BAD_REQUEST',
     });
   return value.toLowerCase();
+}
+
+export class AmbiguousBrowserError extends Error {
+  readonly code = 'BAD_REQUEST';
+
+  constructor(readonly browsers: string[]) {
+    super(`Several browser helpers are running: ${browsers.join(', ')}. Use --browser <name>.`);
+  }
 }
 
 function cleanAgent(value: unknown): string {
@@ -134,12 +143,8 @@ function cleanAgent(value: unknown): string {
 
 function cleanErrorMessage(value: unknown): string {
   return (
-    redactEmbeddedUrls(
-      String(value ?? 'The browser helper returned an error. Try again.')
-        .replace(/[\u0000-\u001f\u007f]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    ).slice(0, 500) || 'The browser helper returned an error. Try again.'
+    redactUrlLine(value ?? 'The browser helper returned an error. Try again.').slice(0, 500) ||
+    'The browser helper returned an error. Try again.'
   );
 }
 
@@ -184,6 +189,29 @@ export function parseClientResponse(value: unknown): ClientResponse {
 export function cobrowserHome(): string {
   return path.resolve(process.env.COBROWSER_HOME || path.join(os.homedir(), '.cobrowser'));
 }
+
+export function socketAddressFits(address: string): boolean {
+  return Buffer.byteLength(address, 'utf8') < 104;
+}
+
+export function shortPhysicalSocketHome(physicalHome: string): string {
+  return process.platform === 'darwin'
+    ? physicalHome.replace(/^\/private(?=\/(?:tmp|var)(?:\/|$))/, '')
+    : physicalHome;
+}
+
+function browserSocketPath(home: string, browser: string): string | undefined {
+  const file = path.join('run', `${browser}.sock`);
+  const requested = path.join(home, file);
+  if (socketAddressFits(requested)) return requested;
+  try {
+    const physical = path.join(shortPhysicalSocketHome(fs.realpathSync(home)), file);
+    return socketAddressFits(physical) ? physical : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function socketIsLive(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.createConnection(socketPath);
@@ -208,14 +236,15 @@ export async function liveBrowsers(home = cobrowserHome()): Promise<string[]> {
       .readdirSync(path.join(home, 'run'))
       .filter((name) => name.endsWith('.sock'))
       .map((name) => name.slice(0, -5))
-      .filter((name) => SIMPLE_NAME.test(name));
+      .filter((name) => BROWSER_NAME_PATTERN.test(name));
   } catch {
     return [];
   }
   const live = await Promise.all(
-    names.map(async (name) =>
-      (await socketIsLive(path.join(home, 'run', `${name}.sock`))) ? name : undefined,
-    ),
+    names.map(async (name) => {
+      const address = browserSocketPath(home, name);
+      return address && (await socketIsLive(address)) ? name : undefined;
+    }),
   );
   return live.filter((name): name is string => name !== undefined);
 }
@@ -228,7 +257,7 @@ export async function browserStatuses(
   try {
     for (const name of fs
       .readdirSync(path.join(home, 'hosts'))
-      .filter((name) => !name.startsWith('.') && SIMPLE_NAME.test(name)))
+      .filter((name) => !name.startsWith('.') && BROWSER_NAME_PATTERN.test(name)))
       configured.add(name);
   } catch {
     /* setup has not run yet */
@@ -239,7 +268,8 @@ export async function browserStatuses(
     };
     if (Array.isArray(parsed.configuredBrowsers))
       for (const name of parsed.configuredBrowsers)
-        if (typeof name === 'string' && SIMPLE_NAME.test(name)) configured.add(name.toLowerCase());
+        if (typeof name === 'string' && BROWSER_NAME_PATTERN.test(name))
+          configured.add(name.toLowerCase());
   } catch {
     /* Older setups do not have a browser registry. */
   }
@@ -247,7 +277,8 @@ export async function browserStatuses(
   const names = [...new Set([...configured, ...live])].sort();
   const statuses = await Promise.all(
     names.map(async (browser) => {
-      if (!live.includes(browser)) return { browser, running: false };
+      const socketPath = live.includes(browser) ? browserSocketPath(home, browser) : undefined;
+      if (!socketPath) return { browser, running: false };
       return new Promise<{ browser: string; running: boolean; connected?: boolean }>((resolve) => {
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -259,7 +290,7 @@ export async function browserStatuses(
         };
         const request = http.request(
           {
-            socketPath: path.join(home, 'run', `${browser}.sock`),
+            socketPath,
             path: '/v1/status',
             method: 'POST',
           },
@@ -301,32 +332,31 @@ export class CobrowserClient {
   private readonly browser?: string;
   private readonly agent: string;
   private readonly connectTimeoutMs: number;
-  private readonly responseTimeoutMs: number;
+  private readonly responseTimeoutMs?: number;
   constructor(options: ClientOptions = {}) {
     this.home = path.resolve(options.home || cobrowserHome());
     this.browser = options.browser === undefined ? undefined : validateBrowserName(options.browser);
     this.agent = cleanAgent(options.agent || process.env.COBROWSER_AGENT || guessAgent());
     this.connectTimeoutMs = timeoutValue(options.timeoutMs, 2_000, 'timeoutMs');
-    this.responseTimeoutMs = timeoutValue(options.responseTimeoutMs, 30_000, 'responseTimeoutMs');
+    if (options.responseTimeoutMs !== undefined)
+      this.responseTimeoutMs = timeoutValue(
+        options.responseTimeoutMs,
+        DEFAULT_RESPONSE_TIMEOUT_MS,
+        'responseTimeoutMs',
+      );
   }
   private async socketPath(): Promise<string> {
-    const browsers = await liveBrowsers(this.home);
-    const browser = this.browser || (browsers.length === 1 ? browsers[0] : undefined);
-    if (!browser) {
+    const browsers = this.browser ? [this.browser] : await liveBrowsers(this.home);
+    if (browsers.length !== 1) {
       if (!browsers.length)
         throw Object.assign(
           new Error('No browser helper is running. Open your browser and try again.'),
           { code: 'BROWSER_OFFLINE' },
         );
-      throw Object.assign(
-        new Error(
-          `Several browser helpers are running: ${browsers.join(', ')}. Use --browser <name>.`,
-        ),
-        { code: 'BAD_REQUEST' },
-      );
+      throw new AmbiguousBrowserError(browsers);
     }
-    const socketPath = path.join(this.home, 'run', `${browser}.sock`);
-    if (Buffer.byteLength(socketPath, 'utf8') >= 104)
+    const socketPath = browserSocketPath(this.home, browsers[0]);
+    if (!socketPath)
       throw Object.assign(
         new Error(
           'The cobrowser home path is too long for a Unix socket. Set COBROWSER_HOME to a shorter path and try again.',
@@ -345,8 +375,16 @@ export class CobrowserClient {
     if (!/^[a-z][a-z0-9-]*$/i.test(command))
       throw Object.assign(new Error('Use a supported cobrowser command.'), { code: 'BAD_REQUEST' });
     const serializedBody = serializeClientRequest(body);
-    const socketPath = await this.socketPath();
+    const socketPath = await this.socketPath().catch((error: unknown) => {
+      if (signal?.aborted) throw cancelledRequest();
+      throw error;
+    });
     if (signal?.aborted) throw cancelledRequest();
+    const responseTimeoutMs =
+      this.responseTimeoutMs ??
+      (command === 'read' || command === 'find'
+        ? READ_RESPONSE_TIMEOUT_MS
+        : DEFAULT_RESPONSE_TIMEOUT_MS);
     return new Promise((resolve, reject) => {
       let connectTimer: NodeJS.Timeout | undefined;
       let responseTimer: NodeJS.Timeout | undefined;
@@ -417,8 +455,8 @@ export class CobrowserClient {
         const connectedOnce = () => {
           if (connectTimer) clearTimeout(connectTimer);
           connectTimer = undefined;
-          responseTimer = setTimeout(() => request.destroy(timeoutError()), this.responseTimeoutMs);
-          request.setTimeout(this.responseTimeoutMs, () => {
+          responseTimer = setTimeout(() => request.destroy(timeoutError()), responseTimeoutMs);
+          request.setTimeout(responseTimeoutMs, () => {
             request.destroy(timeoutError());
           });
         };

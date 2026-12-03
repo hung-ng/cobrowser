@@ -22,10 +22,18 @@ import {
   normalizeDenylist,
   normalizeDenylistPattern,
 } from '../src/shared/denylist.js';
-import { filterTabs } from '../src/shared/filters.js';
+import { type TabInfo, filterTabs } from '../src/shared/filters.js';
+import { parseDuration } from '../src/shared/duration.js';
 import { shellCommandArg } from '../src/shared/command.js';
 import { NativeFrameDecoder, encodeFrame } from '../src/shared/native.js';
-import { capResponse, capText, jsonTextSize, splitPages } from '../src/shared/paging.js';
+import {
+  capContinuationText,
+  capResponse,
+  capText,
+  jsonTextSize,
+  remainingReadSuffix,
+  splitPages,
+} from '../src/shared/paging.js';
 import { convertSnapshot, convertSpecialSnapshot } from '../src/shared/read.js';
 import {
   buildSectionTree,
@@ -36,7 +44,12 @@ import {
 import { findInMarkdown } from '../src/shared/search.js';
 import { googleExportUrl, isPdfUrl, specialKind } from '../src/shared/special.js';
 import { normalizeOpenTimes } from '../src/shared/open-times.js';
-import { redactEmbeddedUrls, redactUrl } from '../src/shared/url.js';
+import {
+  redactEmbeddedUrls,
+  redactMarkdownUrls,
+  redactUrl,
+  redactUrlLine,
+} from '../src/shared/url.js';
 import {
   browserHostDirectory,
   isSimpleBrowserName,
@@ -86,10 +99,39 @@ describe('filters', () => {
     expect(result.map((tab) => tab.id)).toEqual([1]);
   });
 
+  it('matches credential-free metadata without changing the original tab', () => {
+    const tab: TabInfo = {
+      id: 42,
+      windowId: 1,
+      active: true,
+      title: 'Public report',
+      url: 'https://url-user:fixture@site.test/public-path',
+    };
+    for (const prefix of ['https://', 'https:/', 'https:', 'https:\\', 'https:/\\']) {
+      const title = `Public report ${prefix}title-user:fixture@example.test/report`;
+      const candidate = { ...tab, title };
+      expect(filterTabs([candidate], { match: 'title-user' }), prefix).toEqual([]);
+      expect(filterTabs([candidate], { match: 'url-user' }), prefix).toEqual([]);
+      expect(
+        filterTabs([candidate], { match: 'public report site.test public-path' }),
+        prefix,
+      ).toEqual([candidate]);
+      expect(candidate.title).toBe(title);
+      expect(candidate.url).toBe(tab.url);
+    }
+  });
+
   it('treats tabs without open times as older than a since filter', () => {
     const result = filterTabs(tabs, { sinceMs: 15, now: 30 });
 
     expect(result.map((tab) => tab.id)).toEqual([3]);
+  });
+
+  it('round-trips the full range of socket millisecond filters as durations', () => {
+    expect(parseDuration('0ms')).toBe(0);
+    expect(parseDuration(`${Number.MAX_SAFE_INTEGER}ms`)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() => parseDuration(`${Number.MAX_SAFE_INTEGER + 1}ms`)).toThrow();
+    expect(() => parseDuration('0.5ms')).toThrow();
   });
 
   it('filters the front window and active tabs', () => {
@@ -109,6 +151,18 @@ describe('filters', () => {
     );
 
     expect(result.slice(1, 3).map((tab) => tab.id)).toEqual([2, 1]);
+  });
+
+  it('breaks simultaneous tab opens by last access and tab id', () => {
+    const simultaneous = [
+      { ...tabs[0], openedAt: 25, lastAccessed: 35 },
+      { ...tabs[1], openedAt: 25, lastAccessed: 35 },
+      tabs[2],
+      { ...tabs[1], id: 4, lastAccessed: 80 },
+    ];
+    for (const input of [simultaneous, [...simultaneous].reverse()]) {
+      expect(filterTabs(input, {}).map((tab) => tab.id)).toEqual([2, 1, 3, 4]);
+    }
   });
 });
 
@@ -179,6 +233,16 @@ describe('sections', () => {
 });
 
 describe('paging', () => {
+  it('keeps a complete remaining-tab suffix only when its escaped size fits', () => {
+    const remaining = 'cobrowser --browser fixture read 43';
+    const next = `\n\nnext: ${remaining}`;
+    const also = `\n\nalso: ${remaining}`;
+    expect(remainingReadSuffix(remaining, undefined, jsonTextSize(next))).toBe(next);
+    expect(remainingReadSuffix(remaining, 'read 42', jsonTextSize(also))).toBe(also);
+    expect(remainingReadSuffix(remaining, 'read 42', jsonTextSize(also) - 1)).toBeUndefined();
+    expect(remainingReadSuffix(remaining, remaining, 0)).toBe('');
+  });
+
   it('splits at paragraph breaks', () => {
     const source = 'aaaa\n\nbbbb';
     const pages = splitPages(source, 4);
@@ -213,6 +277,17 @@ describe('paging', () => {
     const capped = capText(source, 24, 'next', 'more', jsonTextSize);
     expect(jsonTextSize(capped.text)).toBeLessThanOrEqual(24);
     expect(capped.text).toContain('more: next');
+  });
+
+  it('keeps both read commands within a JSON text budget', () => {
+    const commands = '\n\nnext: cobrowser read 1 --page 2\n\nalso: cobrowser read 2';
+    const text = `a😀body${commands}`;
+    expect(capContinuationText(text, jsonTextSize(commands) + 2, jsonTextSize)).toBe(
+      `a${commands}`,
+    );
+    expect(capContinuationText(text, jsonTextSize(commands) - 1, jsonTextSize)).toMatch(
+      /^Raise maxChars/,
+    );
   });
 
   it('caps structured responses after dropping oversized metadata', () => {
@@ -311,6 +386,36 @@ describe('denylist', () => {
     expect(matchesDenylist('https://icloud.com/mail/inbox', ['icloud.com/mail'])).toBe(true);
     expect(matchesDenylist('https://icloud.com/mail%2Finbox', ['icloud.com/mail'])).toBe(true);
     expect(matchesDenylist('https://icloud.com/photos', ['icloud.com/mail'])).toBe(false);
+  });
+
+  it('normalizes browser hosts and preserves periods in the path', () => {
+    const patterns = normalizeDenylist([
+      '*.CAFÉ.TEST./private.',
+      '[0:0:0:0:0:0:0:1]/private.',
+      '127.1/private.',
+    ]);
+    expect(patterns).toEqual(['xn--caf-dma.test/private.', '[::1]/private.', '127.0.0.1/private.']);
+    expect(normalizeDenylist(patterns)).toEqual(patterns);
+    expect(matchesDenylist('https://sub.café.test/private./notes', patterns)).toBe(true);
+    expect(matchesDenylist('http://[::1]/private.', patterns)).toBe(true);
+    expect(matchesDenylist('http://127.0.0.1/private.', patterns)).toBe(true);
+    expect(matchesDenylist('https://café.test/private/notes', patterns)).toBe(false);
+    for (const pattern of ['user@bank.test', 'bank.test:80', 'ba%6ek.test', 'bank.test\\other'])
+      expect(normalizeDenylistPattern(pattern)).toBeUndefined();
+  });
+
+  it('resolves whole dot segments like the browser does', () => {
+    const patterns = normalizeDenylist([
+      'bank.test/private/.',
+      'example.test/.',
+      'article.test/other/.%2E/private.',
+    ]);
+    expect(patterns).toEqual(['bank.test/private', 'example.test', 'article.test/private.']);
+    expect(matchesDenylist('https://bank.test/private/note', patterns)).toBe(true);
+    expect(matchesDenylist('https://example.test/notes', patterns)).toBe(true);
+    expect(matchesDenylist('https://article.test/private./notes', patterns)).toBe(true);
+    expect(normalizeDenylistPattern('bank.test/path?query/../private')).toBeUndefined();
+    expect(normalizeDenylistPattern('bank.test/path#fragment/../private')).toBeUndefined();
   });
 
   it('compares encoded paths without changing stored patterns', () => {
@@ -684,6 +789,36 @@ describe('search and special documents', () => {
     expect(specialKind('https://example.test/viewer', 'application/pdf')).toBe('pdf');
   });
 
+  it('recognizes Google PDF export paths without changing ordinary editor URLs', () => {
+    for (const url of [
+      'https://docs.google.com/document/d/abc/export?format=pdf',
+      'https://docs.google.com/spreadsheets/u/1/d/abc/export?gid=42&format=pdf',
+      'https://docs.google.com/presentation/d/abc/export/pdf',
+    ])
+      expect(specialKind(url)).toBe('pdf');
+    expect(specialKind('https://docs.google.com/document/d/abc/edit?format=pdf')).toBe(
+      'google-doc',
+    );
+    expect(specialKind('https://docs.google.com/document/d/abc/export?format=md')).toBe(
+      'google-doc',
+    );
+    expect(isPdfUrl('https://example.test/document/d/abc/export?format=pdf')).toBe(false);
+  });
+
+  it('uses ordinary HTML reads for published Google Docs and Sheets pages', () => {
+    for (const url of [
+      'https://docs.google.com/document/d/e/2PACX-doc-fixture/pub?embedded=true',
+      'https://docs.google.com/spreadsheets/d/e/2PACX-sheet-fixture/pubhtml?gid=42',
+    ]) {
+      expect(googleExportUrl(url)).toBeUndefined();
+      expect(specialKind(url, 'text/html')).toBeUndefined();
+    }
+    expect(specialKind('https://docs.google.com/document/d/e/edit')).toBe('google-doc');
+    expect(specialKind('https://docs.google.com/spreadsheets/d/e/edit?gid=42')).toBe(
+      'google-sheet',
+    );
+  });
+
   it('extracts simple PDF text and turns CSV exports into a table', () => {
     const pdf = Buffer.from(
       'BT (Hello PDF) Tj (Oct\\101) Tj (Line\\\nBreak) Tj (Nested (PDF)) Tj <4> Tj [<FEFF00480069>] TJ ET',
@@ -848,6 +983,37 @@ describe('search and special documents', () => {
       }),
     ).not.toThrow();
   });
+
+  it('converts and pages a large Sheets export without losing the final row', () => {
+    const result = convertSpecialSnapshot({
+      url: 'https://docs.google.com/spreadsheets/d/fixture/edit',
+      title: 'Long sheet',
+      html: '',
+      special: { kind: 'google-sheet', text: `Name\n${'x\n'.repeat(150_000)}Final,Note` },
+    });
+    expect(result.markdown).toMatch(/^\| Name \|  \|\n\| --- \| --- \|/);
+    expect(result.pages.length).toBeGreaterThan(1);
+    expect(result.pages.at(-1)).toContain('| Final | Note |');
+  });
+
+  it('keeps sparse Sheets rows compact and preserves populated column positions', () => {
+    const width = 256;
+    const narrow = 'Narrow,,\n'.repeat(512);
+    const wide = `${','.repeat(width - 1)}Far right`;
+    const result = convertSpecialSnapshot({
+      url: 'https://docs.google.com/spreadsheets/d/fixture/edit',
+      title: 'Sparse sheet',
+      html: '',
+      special: { kind: 'google-sheet', text: `Name\n${narrow}${wide}\nLeft,,Center,,` },
+    });
+    expect(result.pages).toHaveLength(1);
+    const lines = result.markdown.split('\n');
+    expect(lines[0].split('|')).toHaveLength(width + 2);
+    expect(lines[1].split('|')).toHaveLength(width + 2);
+    expect(lines.slice(2, -2)).toEqual(Array(512).fill('| Narrow |'));
+    expect(lines.at(-2)?.split('|')[width]).toBe(' Far right ');
+    expect(lines.at(-1)).toBe('| Left |  | Center |');
+  });
 });
 
 describe('setup files', () => {
@@ -885,6 +1051,27 @@ describe('setup files', () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('uses the Chromium configuration root on Linux when one is set', () => {
+    const environment = { CHROME_CONFIG_HOME: '/chrome-config', XDG_CONFIG_HOME: '/xdg-config' };
+    expect(browserHostDirectory('chrome', '/home/test', 'linux', environment)).toBe(
+      '/chrome-config/google-chrome/NativeMessagingHosts',
+    );
+    expect(
+      browserHostDirectory('chromium', '/home/test', 'linux', {
+        ...environment,
+        CHROME_CONFIG_HOME: '',
+      }),
+    ).toBe('/xdg-config/chromium/NativeMessagingHosts');
+    expect(
+      browserHostDirectory('chrome', '/home/test', 'linux', {
+        XDG_CONFIG_HOME: 'relative-config',
+      }),
+    ).toBe('/home/test/.config/google-chrome/NativeMessagingHosts');
+    expect(browserHostDirectory('chrome', '/home/test', 'darwin', environment)).toBe(
+      '/home/test/Library/Application Support/Google/Chrome/NativeMessagingHosts',
+    );
   });
 
   it('generates stable native host files for both desktop layouts', () => {
@@ -956,6 +1143,73 @@ describe('URL redaction', () => {
         'See https://user:pass@example.test/private and https://example.test/public.',
       ),
     ).toBe('See https://example.test/private and https://example.test/public.');
+  });
+
+  it('redacts URL credentials while keeping authority delimiters and URL paths', () => {
+    for (const prefix of ['https:', 'https:\\', 'https:/\\']) {
+      expect(redactEmbeddedUrls(`See ${prefix}user:fixture@example.test/page.`)).toBe(
+        `See ${prefix}example.test/page.`,
+      );
+    }
+    expect(redactEmbeddedUrls('Contact user@example.test.')).toBe('Contact user@example.test.');
+    const opaque = 'web+https:user@example.test';
+    const path = String.raw`https:/\example.test\user@example.test/path`;
+    expect(redactEmbeddedUrls(opaque)).toBe(opaque);
+    expect(redactEmbeddedUrls(path)).toBe(path);
+    expect(redactEmbeddedUrls('See https:user:fixture\t@example.test/path')).toBe(
+      'See https:example.test/path',
+    );
+    expect(redactUrlLine('See https:user:fixture\t@example.test/path')).toBe(
+      'See https:example.test/path',
+    );
+    expect(redactUrlLine('See https:user:fixture @example.test/path')).toBe(
+      'See https:example.test/path',
+    );
+    expect(redactUrlLine('See https:user:fix ture@example.test/path')).toBe(
+      'See https:example.test/path',
+    );
+    expect(redactUrlLine('See https://example.test @author')).toBe(
+      'See https://example.test @author',
+    );
+    for (const text of [
+      'See https://example.test:8080 @author',
+      'https://example.test:8080 editor@example.test',
+      'https://docs.example\neditor@example.test',
+      'https://intranet\neditor@example.test',
+      'https://café.example\neditor@example.test',
+      'https://docs.example\nweb+https:ordinary@example.test',
+    ]) {
+      expect(redactEmbeddedUrls(text)).toBe(text);
+      expect(redactMarkdownUrls(text)).toBe(text);
+    }
+    for (const separator of ['\n', ',']) {
+      const adjacent = `https://docs.example${separator}https://user:fixture@example.test/page`;
+      const expected = `https://docs.example${separator}https://example.test/page`;
+      expect(redactEmbeddedUrls(adjacent)).toBe(expected);
+      expect(redactMarkdownUrls(adjacent)).toBe(expected);
+    }
+    for (const control of ['\t', '\r', '\n']) {
+      const middle = `https://fixture:fi${control}xture@example.test/page`;
+      const trailing = `https://fixture:123${control}@example.test/page`;
+      const dottedUser = `https://fixture.test${control}:fixture@example.test/page`;
+      expect(redactEmbeddedUrls(middle)).toBe('https://example.test/page');
+      expect(redactMarkdownUrls(middle)).toBe('https://example.test/page');
+      expect(redactEmbeddedUrls(trailing)).toBe('https://example.test/page');
+      expect(redactEmbeddedUrls(dottedUser)).toBe('https://example.test/page');
+    }
+    const bareAfterSpace = 'https://public.example https:fixture:secret@example.test/page';
+    expect(redactEmbeddedUrls(bareAfterSpace)).toBe(
+      'https://public.example https:example.test/page',
+    );
+    expect(redactMarkdownUrls(bareAfterSpace)).toBe(
+      'https://public.example https:example.test/page',
+    );
+    expect(
+      redactMarkdownUrls(String.raw`[Link](https://user:part@escaped\)@example.test/page)`),
+    ).toBe('[Link](https://example.test/page)');
+    expect(redactEmbeddedUrls(String.raw`See https:\example.test\user@example.test`)).toBe(
+      String.raw`See https:\example.test\user@example.test`,
+    );
   });
 
   it('removes credentials from protocol-relative links and quoted passwords', () => {

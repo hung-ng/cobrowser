@@ -5,6 +5,7 @@ export interface DocumentPageRequest {
   accept?: string;
   deadline?: number;
   kind?: string;
+  excludedContentTypes?: string[];
 }
 
 export interface DocumentPageResult {
@@ -13,6 +14,7 @@ export interface DocumentPageResult {
   origin?: string;
   ok?: boolean;
   status?: number;
+  unexpectedContentType?: boolean;
   text?: string;
   base64?: string;
 }
@@ -66,13 +68,17 @@ export async function documentPageFetch(request: DocumentPageRequest): Promise<D
     } catch {
       return { outcome: item.controller.signal.aborted ? 'cancelled' : 'network' };
     }
+    const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+    const unexpectedContentType =
+      response.ok && request.excludedContentTypes?.includes(contentType ?? '') === true;
     const metadata = {
       outcome: 'response' as const,
       url: response.url,
       status: response.status,
-      ok: response.ok,
+      ok: response.ok && !unexpectedContentType,
+      unexpectedContentType,
     };
-    if (!response.ok) {
+    if (!metadata.ok) {
       await response.body?.cancel().catch(() => undefined);
       return metadata;
     }

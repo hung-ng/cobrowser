@@ -21,6 +21,15 @@ let articleVersion = 1;
 const pdf = (text: string) =>
   `%PDF-1.4\n1 0 obj\n<<>>\nendobj\nstream\nBT (${text}) Tj ET\nendstream\n%%EOF`;
 const url = (host: string, pathname: string) => `http://${host}:${port}${pathname}`;
+const passwordMarkup =
+  '<form id="credential-markup"><label>Password <input id="password" type="PASSWORD" value="synthetic-direct"></label>' +
+  '<input type="text" value="ordinary-value" x-on:click="keep" @change="keep"><input type="password" placeholder="empty password">' +
+  '<template id="credential-template"><template><input type="password" value="synthetic-template">' +
+  '<a href="https://synthetic-user:split-&#9;value@native-link.test/path">Template link</a>' +
+  '<a href="//synthetic-user:relative-&#9;value@native-relative.test/path">Relative template link</a>' +
+  '<noscript><p>Template & fallback text.</p></noscript></template></template>' +
+  '<noscript id="script-disabled"><p>Keep & raw fallback text.</p></noscript>' +
+  '<snapshot-probe>Keep custom content.</snapshot-probe></form>';
 
 async function worker() {
   await expect
@@ -119,7 +128,7 @@ async function privatePage(pathname: string) {
 // A private native proxy holds guards after the browser has already sent a snapshot.
 const proxySource = `
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 const [helper, home] = process.argv.slice(2);
@@ -127,6 +136,7 @@ const child = spawn(process.execPath, [helper, '--browser', 'chromium'], { stdio
 const arm = path.join(home, 'privacy-arm');
 const held = path.join(home, 'privacy-held');
 const release = path.join(home, 'privacy-release');
+const snapshot = path.join(home, 'privacy-snapshot');
 let readId;
 let fence;
 let ready = false;
@@ -165,6 +175,8 @@ child.stdout.on('data', frames((message, frame) => {
 }));
 process.stdin.on('data', frames((message, frame) => {
   if (message.id === readId && message.ok) ready = true;
+  if (message.ok && typeof message.result?.html === 'string' && existsSync(snapshot))
+    writeFileSync(snapshot, message.result.html);
   child.stdin.write(frame);
 }));
 process.stdin.on('end', () => child.stdin.end());
@@ -214,6 +226,10 @@ test.describe.serial('browser privacy', () => {
         );
         return;
       }
+      if (pathname === '/password-markup') {
+        response.end(`<html><body><p>Public article.</p>${passwordMarkup}</body></html>`);
+        return;
+      }
       response.end(
         '<html><head><title>Privacy fixture</title></head><body><h1>Privacy fixture</h1><p>Public article.</p></body></html>',
       );
@@ -251,7 +267,7 @@ test.describe.serial('browser privacy', () => {
       args: [
         `--disable-extensions-except=${extension}`,
         `--load-extension=${extension}`,
-        '--host-resolver-rules=MAP article.test 127.0.0.1,MAP private.test 127.0.0.1',
+        '--host-resolver-rules=MAP article.test 127.0.0.1,MAP private.test 127.0.0.1,MAP xn--caf-dma.test 127.0.0.1',
       ],
     });
     await (
@@ -289,7 +305,7 @@ test.describe.serial('browser privacy', () => {
     await writeFile(path.join(home, 'privacy-release'), 'release');
     await setPrivacy({ denylist: [], paused: false });
     await Promise.all(
-      ['privacy-arm', 'privacy-held', 'privacy-release'].map((name) =>
+      ['privacy-arm', 'privacy-held', 'privacy-release', 'privacy-snapshot'].map((name) =>
         rm(path.join(home, name), { force: true }),
       ),
     );
@@ -437,6 +453,137 @@ test.describe.serial('browser privacy', () => {
     } finally {
       await page.close();
       await options.close();
+    }
+  });
+
+  test('redacts password value attributes before sending HTML', async () => {
+    const { page, id } = await privatePage('/password-markup');
+    try {
+      const scopedRegistry = await page.evaluate(() => {
+        const base = document.createElement('base');
+        base.href = 'https:synthetic-base:synthetic-value@native-base.test/base/';
+        document.head.append(base);
+        const body = document.body;
+        const uppercase = document.createElementNS('http://www.w3.org/1999/xhtml', 'INPUT');
+        uppercase.setAttributeNS(null, 'TYPE', 'PASSWORD');
+        uppercase.setAttributeNS(null, 'VALUE', 'synthetic-uppercase');
+        document.querySelector('#credential-markup')!.append(uppercase);
+        const noscriptInput = document.createElement('input');
+        noscriptInput.type = 'password';
+        noscriptInput.defaultValue = 'synthetic-noscript';
+        document.querySelector('#script-disabled')!.append(noscriptInput);
+        const unrendered = document.createElement('noscript');
+        unrendered.textContent = 'HTML void elements omit these children.';
+        document.querySelector('#password')!.append(unrendered);
+        customElements.define(
+          'snapshot-probe',
+          class extends HTMLElement {
+            constructor() {
+              super();
+              body.dataset.constructions = String(Number(body.dataset.constructions || 0) + 1);
+            }
+          },
+        );
+        if (!('customElementRegistry' in ShadowRoot.prototype)) return false;
+        const registry = new CustomElementRegistry();
+        registry.define(
+          'shadow-probe',
+          class extends HTMLElement {
+            constructor() {
+              super();
+              body.dataset.scopedConstructions = String(
+                Number(body.dataset.scopedConstructions || 0) + 1,
+              );
+            }
+          },
+        );
+        const host = document.querySelector('snapshot-probe')!;
+        const options = { mode: 'open' as const, clonable: true, customElementRegistry: registry };
+        host.attachShadow(options).innerHTML = '<shadow-probe></shadow-probe>';
+        return true;
+      });
+      const before = await page.evaluate(() => {
+        const form = document.querySelector<HTMLElement>('#credential-markup')!;
+        return {
+          html: document.documentElement.outerHTML,
+          form: form.outerHTML,
+          template: form.querySelector('#credential-template')!.outerHTML,
+          text: form.innerText,
+        };
+      });
+      expect(before.html).toContain('data-constructions="1"');
+      if (scopedRegistry) expect(before.html).toContain('data-scoped-constructions="1"');
+      const privateHref = 'https://synthetic-user:split-\tvalue@native-link.test/path';
+      const privateRelativeHref = '//synthetic-user:relative-\tvalue@native-relative.test/path';
+      expect(before.template).toContain(privateHref);
+      expect(before.template).toContain(privateRelativeHref);
+      const redacted = (html: string) =>
+        html
+          .replaceAll(/ value="synthetic-(?:direct|template|noscript|uppercase)"/gi, '')
+          .replaceAll(privateHref, 'https://native-link.test/path')
+          .replaceAll(privateRelativeHref, '//native-relative.test/path')
+          .replaceAll(
+            'https:synthetic-base:synthetic-value@native-base.test/base/',
+            'https://native-base.test/base/',
+          );
+      const snapshot = path.join(home, 'privacy-snapshot');
+      await writeFile(snapshot, '');
+      await unchanged(async () => {
+        expect(await socket('read', { id, full: true })).toMatchObject({ ok: true });
+        const html = await socket('query', { id, selector: '#credential-markup', html: true });
+        const direct = await socket('query', { id, selector: '#password', html: true });
+        const template = await socket('query', {
+          id,
+          selector: '#credential-template',
+          html: true,
+        });
+        const numberedTemplate = `1. ${redacted(before.template)}`;
+        const offset = numberedTemplate.indexOf('native-link.test');
+        expect(offset).toBeGreaterThan(0);
+        const continued = await socket('query', {
+          id,
+          selector: '#credential-template',
+          html: true,
+          offset,
+        });
+        const text = await socket('query', { id, selector: '#credential-markup' });
+        expect.soft(await readFile(snapshot, 'utf8')).toBe(redacted(before.html));
+        expect.soft(continued.text).toBe(numberedTemplate.slice(offset));
+        expect.soft(html.data.values).toEqual([redacted(before.form)]);
+        expect.soft(direct.data.values).toEqual(['<input id="password" type="PASSWORD">']);
+        expect.soft(template.data.values).toEqual([redacted(before.template)]);
+        expect(text.data.values).toEqual([before.text]);
+        expect(await page.evaluate(() => document.documentElement.outerHTML)).toBe(before.html);
+      });
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('saves dotted denylist paths and international host names', async () => {
+    const { page, id } = await privatePage('/private./note');
+    const international = await context.newPage();
+    const { page: allowed, id: allowedId } = await privatePage('/private/note');
+    const options = await context.newPage();
+    try {
+      await international.goto(url('xn--caf-dma.test', '/note'));
+      const internationalId = await tabId(international);
+      await options.goto(`chrome-extension://${extensionId}/options.html`);
+      await options.locator('#denylist').fill('article.test./private.\ncafé.test');
+      await options.locator('#save').click();
+      await expect(options.locator('#denylist')).toHaveValue(
+        'article.test/private.\nxn--caf-dma.test',
+      );
+      await unchanged(async () => {
+        for (const denied of [id, internationalId])
+          expect(await socket('read', { id: denied })).toMatchObject({
+            ok: false,
+            error: { code: 'DENIED' },
+          });
+        expect(await socket('read', { id: allowedId })).toMatchObject({ ok: true });
+      });
+    } finally {
+      await Promise.all([page.close(), international.close(), allowed.close(), options.close()]);
     }
   });
 

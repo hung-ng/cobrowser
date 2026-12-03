@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { convertSpecialSnapshot } from '../src/shared/read.js';
+import { deflateSync } from 'node:zlib';
+import { convertSpecialSnapshot, plainLinks } from '../src/shared/read.js';
+import { findInMarkdown } from '../src/shared/search.js';
 import { flattenSections } from '../src/shared/sections.js';
 import {
   pdfFixture,
+  pdfInlineImagePage,
   pdfTextPage,
   type PdfOutlineFixture,
   type PdfPageFixture,
@@ -32,6 +35,23 @@ describe('PDF conversion', () => {
       'Page 1',
       'Page 2',
     ]);
+  });
+
+  it('falls back to the end marker when an indirect stream length is missing', () => {
+    const fixture = pdfFixture([
+      { ...pdfTextPage('Caption with an unresolved length'), indirectStreamLength: true },
+    ]);
+    const source = fixture
+      .toString('latin1')
+      .replace(/\/Length (\d+) 0 R/, (_, id: string) => `/Length ${'9'.repeat(id.length)} 0 R`);
+    const page = convertSpecialSnapshot({
+      url: 'https://example.test/report.pdf',
+      title: 'Report',
+      html: '',
+      special: { kind: 'pdf', base64: Buffer.from(source, 'latin1').toString('base64') },
+    });
+    expect(page.pages).toEqual(['# Page 1\n\nCaption with an unresolved length']);
+    expect(page.note).toBeUndefined();
   });
 
   it('uses physical pages as sections when there is no outline', () => {
@@ -122,6 +142,63 @@ describe('PDF conversion', () => {
     ])
       expect(page.markdown).toContain(text);
     expect(page.markdown).not.toContain('Outside text');
+  });
+
+  it.each([
+    ['gray', '/W 1 /H 1 /BPC 8 /CS /G', '('],
+    ['RGB', '/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB', ' (['],
+    ['CMYK', '/W 1 /H 2 /BPC 8 /CS /CMYK', '([)%abcd'],
+    ['row padding', '/W 3 /H 2 /BPC 1 /CS /G', '(['],
+    ['mask', '/W 3 /H 2 /IM true', '(['],
+    ['indexed', '/W 1 /H 1 /BPC 8 /CS [/I /DeviceGray 1 <00FF>]', '('],
+    ['ASCIIHex', '/W 1 /H 1 /BPC 8 /CS /G /F /AHx', '28>'],
+    ['ASCII85', '/W 4 /H 1 /BPC 8 /CS /G /F /A85', '!!!!(~>'],
+  ])('keeps text around a %s inline image', (_name, entries, data) => {
+    const page = convert([pdfInlineImagePage(entries, data)]);
+    expect(page.pages).toEqual(['# Page 1\n\nCaption before image\n\nCaption after image']);
+    expect(page.note).toBeUndefined();
+    expect(findInMarkdown(plainLinks(page.markdown), 'Caption after image')).toEqual([
+      { line: 'Caption after image', section: '1' },
+    ]);
+  });
+
+  it('does not mistake bytes inside an inline image for a text operator or its end marker', () => {
+    const pixels = '\nEI\nBT (Pixel bytes are not a caption) Tj ET (';
+    const settings = `/W ${pixels.length} /H 1 /BPC 8 /CS /G`;
+    for (const image of [
+      pdfInlineImagePage(settings, pixels),
+      pdfInlineImagePage(
+        `${settings} /Filter [/FlateDecode]`,
+        deflateSync(Buffer.from(pixels, 'latin1'), { level: 0 }).toString('latin1'),
+      ),
+    ]) {
+      const page = convert([image]);
+      expect(page.note).toBeUndefined();
+      expect(page.pages).toEqual(['# Page 1\n\nCaption before image\n\nCaption after image']);
+      expect(findInMarkdown(page.markdown, 'Pixel bytes')).toEqual([]);
+    }
+  });
+
+  it.each([
+    ['/W 1 /H 1 /BPC 8 /CS /G /F /Unsupported', '(\nEI\nBT (Untrusted image) Tj ET'],
+    ['/W 1 /H 1 /BPC 8 /CS /ResourceColor', '(\nEI\nBT (Untrusted image) Tj ET'],
+    ['/W 100 /H 100 /BPC 8 /CS /G', '('],
+    ['/W 1 /H 1 /BPC 8 /CS /G /F /Fl', deflateSync(Buffer.alloc(100, 0x28)).toString('latin1')],
+  ])('reports the gap when it cannot safely skip an inline image', (entries, data) => {
+    const page = convert([pdfInlineImagePage(entries, data), pdfTextPage('Second page')]);
+    expect(page.pages).toEqual(['# Page 1\n\nCaption before image', '# Page 2\n\nSecond page']);
+    expect(page.note).toContain('Some PDF inline images could not be skipped safely');
+  });
+
+  it('requires a separate EI operator after binary inline image bytes', () => {
+    const entries = '/W 1 /H 1 /BPC 8 /CS /G';
+    const binary = convert([pdfInlineImagePage(entries, '(', '')]);
+    expect(binary.pages).toEqual(['# Page 1\n\nCaption before image']);
+    expect(binary.note).toContain('Some PDF inline images could not be skipped safely');
+
+    const ascii = convert([pdfInlineImagePage(`${entries} /F /AHx`, '28>', '')]);
+    expect(ascii.pages[0]).toContain('Caption after image');
+    expect(ascii.note).toBeUndefined();
   });
 
   it('reports unsupported filters and destinations without assigning the wrong body', () => {

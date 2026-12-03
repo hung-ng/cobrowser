@@ -16,7 +16,9 @@ import { existsSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { pdfFixture, pdfTextPage } from '../fixtures/pdf.js';
 
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
@@ -29,6 +31,7 @@ const hosts = [
   'feed.test',
   'bank.test',
   'temporary.test',
+  'docs.google.com',
   'store.chromewebstore.google.com',
 ];
 let server: Server;
@@ -37,7 +40,8 @@ let context: BrowserContext;
 let home = '';
 let userData = '';
 let cacheVersion = 1;
-let reloadCloseRequests = 0;
+let slowPdfFetches = 0;
+const reloadCloseRequests = new Map<string, number>();
 let delayedRequests = 0;
 let delayedRelease: (() => void) | undefined;
 
@@ -95,6 +99,19 @@ async function worker() {
     .poll(() => context.serviceWorkers().find((item) => item.url().includes('service-worker')))
     .toBeTruthy();
   return context.serviceWorkers().find((item) => item.url().includes('service-worker'))!;
+}
+
+async function waitForLoadingTab(url: string) {
+  const serviceWorker = await worker();
+  await expect
+    .poll(() =>
+      serviceWorker.evaluate(
+        async (href) =>
+          (await chrome.tabs.query({ status: 'loading' })).some((tab) => tab.url === href),
+        url,
+      ),
+    )
+    .toBe(true);
 }
 
 async function invariant() {
@@ -274,8 +291,13 @@ test.describe.serial('core loop', () => {
         );
         return;
       }
-      if (pathname === '/paper.pdf') {
+      if (pathname === '/paper.pdf' || pathname === '/slow.pdf') {
         response.setHeader('content-type', 'application/pdf');
+        if (pathname === '/slow.pdf' && request.headers.accept?.includes('application/x-')) {
+          slowPdfFetches++;
+          response.flushHeaders();
+          return;
+        }
         response.end(
           '%PDF-1.4\n1 0 obj\n<<>>\nendobj\nstream\nBT (Hello PDF) Tj ET\nendstream\n%%EOF',
         );
@@ -299,19 +321,15 @@ test.describe.serial('core loop', () => {
         );
         return;
       }
-      if (pathname === '/slow.pdf') {
-        response.setHeader('content-type', 'application/pdf');
-        response.flushHeaders();
-        return;
-      }
       if (pathname === '/stall') {
         response.setHeader('content-type', 'text/html');
         response.flushHeaders();
         return;
       }
-      if (pathname === '/reload-close') {
-        reloadCloseRequests += 1;
-        if (reloadCloseRequests === 1) {
+      if (pathname.startsWith('/reload-close-')) {
+        const count = (reloadCloseRequests.get(pathname) ?? 0) + 1;
+        reloadCloseRequests.set(pathname, count);
+        if (count === 1 || pathname.endsWith('-complete')) {
           response.end(article('Reload close', '<h1>Reload close</h1><p>Ready.</p>'));
         } else {
           response.setHeader('content-type', 'text/html');
@@ -430,7 +448,10 @@ test.describe.serial('core loop', () => {
             'https://user:pass@example.test/title',
             `<h1>Credential links</h1><p><a href="https://user:pass@example.test/private">private link</a></p>
             <p><a href="//user:relative-secret@relative.test/private">relative link</a></p>
-            <p><a href="https://user:pa'ss@quoted.test/private">quoted link</a></p>`,
+            <p><a href="https://user:pa'ss@quoted.test/private">quoted link</a></p>
+            <p><a href="https://fixture-user:tab-&#9;marker@wrapped.test/path?q=1&amp;mode=2">tabbed URL</a></p>
+            <p><a href="//relative-user:line-&#10;marker@relative-wrapped.test/path">wrapped relative URL</a></p>
+            <p><a href="/contact?email=owner@example.test">ordinary relative link</a></p>`,
           ),
         );
         return;
@@ -601,14 +622,17 @@ test.describe.serial('core loop', () => {
       for (const transport of ['socket', 'json', 'mcp']) {
         const before = await invariant();
         const seen: number[] = [];
+        const maxChars = 650;
         let offset = 0;
         for (let attempt = 0; attempt < 10; attempt++) {
-          const args = { match: 'capped-tabs-', offset, maxChars: 360 };
+          const args = { match: 'capped-tabs-', offset, maxChars };
           let text: string;
+          let data;
           if (transport === 'socket') {
             const result = await helperRequest('tabs', args);
-            expect(JSON.stringify(result).length).toBeLessThanOrEqual(360);
+            expect(JSON.stringify(result).length).toBeLessThanOrEqual(maxChars);
             text = String(result.text || '');
+            data = result.data;
           } else if (transport === 'json') {
             const result = await command(
               '--browser',
@@ -619,11 +643,13 @@ test.describe.serial('core loop', () => {
               '--offset',
               String(offset),
               '--max-chars',
-              '360',
+              String(maxChars),
               '--json',
             );
-            expect(result.stdout.length).toBeLessThanOrEqual(360);
-            text = JSON.parse(result.stdout).text;
+            expect(result.stdout.length).toBeLessThanOrEqual(maxChars);
+            const parsed = JSON.parse(result.stdout);
+            text = parsed.text;
+            data = parsed.data;
           } else {
             const [result] = await mcp({
               jsonrpc: '2.0',
@@ -631,15 +657,17 @@ test.describe.serial('core loop', () => {
               method: 'tools/call',
               params: { name: 'list_tabs', arguments: args },
             });
-            expect(JSON.stringify(result).length).toBeLessThanOrEqual(360);
+            expect(JSON.stringify(result).length).toBeLessThanOrEqual(maxChars);
             text = result.result.content[0].text;
+            data = result.result.structuredContent.data;
           }
           const rows = [...text.matchAll(/^(\d+)\s+[*z ]+\s*article\.test/gm)].map((match) =>
             Number(match[1]),
           );
           expect(rows.length).toBeGreaterThan(0);
+          expect(data.tabs.map(({ id }: { id: number }) => id)).toEqual(rows);
           seen.push(...rows);
-          const next = /more: cobrowser tabs .*--offset (\d+)/.exec(text);
+          const next = /more: cobrowser --browser chromium tabs .*--offset (\d+)/.exec(text);
           if (!next) break;
           expect(Number(next[1])).toBe(offset + rows.length);
           offset = Number(next[1]);
@@ -1132,6 +1160,58 @@ test.describe.serial('core loop', () => {
     }
   });
 
+  test('continues a front-window tab list after focus moves to another window', async () => {
+    const older = await context.newPage();
+    const newer = await context.newPage();
+    let otherWindowId: number | undefined;
+    try {
+      const olderUrl = url('article.test', '/front-pagination-older');
+      const newerUrl = url('article.test', '/front-pagination-newer');
+      await older.goto(olderUrl);
+      await newer.goto(newerUrl);
+      await newer.bringToFront();
+      const originalWindowId = (await invariant()).focusedWindowId;
+      const first = JSON.parse(
+        (
+          await command(
+            '--browser',
+            'chromium',
+            'tabs',
+            '--match',
+            'front-pagination',
+            '--window',
+            'front',
+            '--limit',
+            '1',
+            '--json',
+          )
+        ).stdout,
+      );
+      expect(first.data.tabs).toMatchObject([{ url: newerUrl }]);
+      const continuation = /\n\nmore: cobrowser (.+)$/.exec(first.text)?.[1];
+      expect(continuation).toBeDefined();
+      otherWindowId = await (
+        await worker()
+      ).evaluate(
+        async (targetUrl) => {
+          const created = await chrome.windows.create({ focused: true, url: targetUrl });
+          return created?.id;
+        },
+        url('article.test', '/front-pagination-other'),
+      );
+      expect(otherWindowId).toBeDefined();
+      expect(otherWindowId).not.toBe(originalWindowId);
+      await expect.poll(async () => (await invariant()).focusedWindowId).toBe(otherWindowId);
+      const second = JSON.parse((await command(...continuation!.split(' '), '--json')).stdout);
+      expect(second.data.tabs).toMatchObject([{ url: olderUrl, windowId: originalWindowId }]);
+    } finally {
+      if (otherWindowId !== undefined)
+        await (await worker()).evaluate((id) => chrome.windows.remove(id), otherWindowId);
+      await newer.close();
+      await older.close();
+    }
+  });
+
   test('filters tabs and keeps newest opened first', async () => {
     const github = await context.newPage();
     await github.goto(url('article.test', '/github'));
@@ -1149,7 +1229,7 @@ test.describe.serial('core loop', () => {
       '1',
     );
     expect(filteredPage.stdout).toContain(
-      'more: cobrowser tabs --match article --limit 1 --offset 1',
+      'more: cobrowser --browser chromium tabs --match article --limit 1 --offset 1',
     );
     const recent = await command('--browser', 'chromium', 'tabs', '--since', '30m');
     expect(recent.stdout).toContain('feed.test');
@@ -1158,13 +1238,96 @@ test.describe.serial('core loop', () => {
     const active = await command('--browser', 'chromium', 'tabs', '--window', 'front', '--active');
     expect(active.stdout).toContain('feed.test');
     const limited = await command('--browser', 'chromium', 'tabs', '--limit', '1');
-    expect(limited.stdout).toContain('more: cobrowser tabs --limit 1 --offset 1');
+    expect(limited.stdout).toContain(
+      'more: cobrowser --browser chromium tabs --limit 1 --offset 1',
+    );
     const offset = await command('--browser', 'chromium', 'tabs', '--limit', '1', '--offset', '1');
-    expect(offset.stdout).not.toContain('more: cobrowser tabs --offset 0');
+    expect(offset.stdout).not.toContain('more: cobrowser --browser chromium tabs --offset 0');
     const ordered = await command('--browser', 'chromium', 'tabs', '--limit', '2');
     expect(ordered.stdout.indexOf('feed.test')).toBeLessThan(
       ordered.stdout.indexOf('article.test'),
     );
+  });
+
+  test('keeps whole Unicode characters when shortening tab titles', async () => {
+    const exact = await context.newPage();
+    const shortened = await context.newPage();
+    try {
+      const exactUrl = url('article.test', '/scalar-tab-title-exact');
+      const shortenedUrl = url('article.test', '/scalar-tab-title-shortened');
+      const exactTitle = `${'a'.repeat(58)}😀`;
+      const shortenedTitle = 'b'.repeat(59);
+      await exact.goto(exactUrl);
+      await shortened.goto(shortenedUrl);
+      await exact.evaluate((title) => (document.title = title), exactTitle);
+      await shortened.evaluate((title) => (document.title = title), `${shortenedTitle}😀 tail`);
+      const before = await invariant();
+      const match = 'scalar-tab-title';
+      const socket = await helperRequest('tabs', { match });
+      expect(socket).toMatchObject({
+        ok: true,
+        data: {
+          tabs: expect.arrayContaining([
+            expect.objectContaining({ url: exactUrl, title: exactTitle }),
+            expect.objectContaining({ url: shortenedUrl, title: shortenedTitle }),
+          ]),
+        },
+      });
+      const [rpc] = await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_tabs', arguments: { match } },
+      });
+      const cli = await command('--browser', 'chromium', 'tabs', '--match', match);
+      expect(cli.stdout.trimEnd()).toBe(socket.text);
+      expect(rpc.result).toEqual({
+        content: [{ type: 'text', text: socket.text }],
+        structuredContent: { data: socket.data },
+      });
+      expect(socket.text).toContain(exactTitle);
+      expect(socket.text).not.toMatch(/[\ud800-\udfff]/u);
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await shortened.close();
+      await exact.close();
+    }
+  });
+
+  test('accepts fractional and millisecond since filters across the CLI, socket, and MCP', async () => {
+    const page = await context.newPage();
+    try {
+      const href = url('article.test', '/fractional-since');
+      await page.goto(href);
+      const before = await invariant();
+      for (const since of ['1.001h', '3600000ms']) {
+        const filters = { match: 'fractional-since', since };
+        const socket = await helperRequest('tabs', filters);
+        expect(socket).toMatchObject({ ok: true, data: { tabs: [{ url: href }] } });
+        const [rpc] = await mcp({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'list_tabs', arguments: filters },
+        });
+        const result = await command(
+          '--browser',
+          'chromium',
+          'tabs',
+          '--match',
+          filters.match,
+          '--since',
+          filters.since,
+          '--json',
+        );
+        expect(JSON.parse(result.stdout)).toEqual(socket);
+        expect(rpc.result?.isError).not.toBe(true);
+        expect(rpc.result?.content).toEqual([{ type: 'text', text: socket.text }]);
+      }
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+    }
   });
 
   test('reads outlines, sections and pages', async () => {
@@ -1181,7 +1344,7 @@ test.describe.serial('core loop', () => {
     expect(id).toBeTruthy();
     expect(secondId).toBeTruthy();
     const outline = await command('--browser', 'chromium', 'read', id!);
-    expect(outline.stdout).toContain('next: cobrowser read');
+    expect(outline.stdout).toContain('next: cobrowser --browser chromium read');
     const section = await command('--browser', 'chromium', 'read', id!, '--section', '0');
     expect(section.stdout).toContain('Long article paragraph');
     const sectionPage = await command(
@@ -1200,7 +1363,7 @@ test.describe.serial('core loop', () => {
     expect(sectionPage.stdout.length).toBeLessThanOrEqual(900);
     expect(sectionPage.stdout).toMatch(
       new RegExp(
-        `next: cobrowser read ${id} --section 0 --page 3 --page-size \\d+ --max-chars 900`,
+        `next: cobrowser --browser chromium read ${id} --section 0 --page 3 --page-size \\d+ --max-chars 900`,
       ),
     );
     const combined = await command(
@@ -1216,7 +1379,7 @@ test.describe.serial('core loop', () => {
     );
     expect(combined.stdout).toMatch(
       new RegExp(
-        `next: cobrowser read ${id}(?: --section 0 --page 2 --page-size \\d+ --max-chars 900| ${secondId} --section 0 --max-chars 1800)`,
+        `next: cobrowser --browser chromium read ${id}(?: --section 0 --page 2 --page-size \\d+ --max-chars 900| ${secondId} --section 0 --max-chars 1800)`,
       ),
     );
     const pageOne = await command(
@@ -1238,6 +1401,59 @@ test.describe.serial('core loop', () => {
       links: true,
     });
     expect(rawFind).toMatchObject({ ok: true, data: { matches: [] } });
+  });
+
+  test('keeps an open disclosure summary separate from its text', async () => {
+    const page = await context.newPage();
+    const href = url('article.test', '/disclosure');
+    try {
+      await page.route(href, (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: article(
+            'Installation guide',
+            '<h1>Install</h1><details open><summary>System <strong>requirements</strong></summary>' +
+              '<em>Four GB</em> RAM is required.</details><h2>Diagnostics</h2><p>Check the logs.</p>' +
+              '<h1>Appendix</h1><p>Other information.</p>',
+          ),
+        }),
+      );
+      await page.goto(href);
+      const id = await (
+        await worker()
+      ).evaluate(async (url) => (await chrome.tabs.query({ url }))[0]?.id, href);
+      expect(id).toBeDefined();
+      const before = await invariant();
+
+      const read = JSON.parse(
+        (await command('--browser', 'chromium', 'read', String(id), '--json')).stdout,
+      );
+      expect(read.text).toContain(
+        '# Install\n\nSystem **requirements**\n\n_Four GB_ RAM is required.\n\n## Diagnostics',
+      );
+      expect(read.data.sections).toMatchObject([
+        { number: '1', title: 'Install' },
+        { number: '1.1', title: 'Diagnostics' },
+        { number: '2', title: 'Appendix' },
+      ]);
+      const full = await helperRequest('read', { id, full: true, section: '1' });
+      expect(full.text).toContain('System **requirements**\n\n_Four GB_ RAM is required.');
+      expect(full.text).not.toContain('Appendix');
+      const found = await helperRequest('find', { id, query: 'Four GB RAM' });
+      expect(found).toMatchObject({
+        data: { matches: [{ section: '1', line: 'Four GB RAM is required.' }] },
+      });
+      const [result] = await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'find_in_tab', arguments: { id, query: 'System requirements' } },
+      });
+      expect(result.result.content).toEqual([{ type: 'text', text: '1. [1] System requirements' }]);
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+    }
   });
 
   test('reads a sleeping tab and reports the reload', async () => {
@@ -1291,6 +1507,79 @@ test.describe.serial('core loop', () => {
       delayedRelease?.();
       delayedRelease = undefined;
       await loading.close();
+    }
+  });
+
+  test('uses the loaded document title for a read started during navigation', async () => {
+    type ReadFixture = typeof globalThis & {
+      untitledRead?: { reads: number; restore: () => void };
+    };
+    const page = await context.newPage();
+    const previous = url('article.test', '/guard-race');
+    const destination = url('article.test', '/untitled-after-wait');
+    let markRequested!: () => void;
+    const requested = new Promise<void>((resolve) => {
+      markRequested = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route(destination, async (route) => {
+      markRequested();
+      await released;
+      await route.fulfill({ contentType: 'text/html', body: '<p>New untitled document.</p>' });
+    });
+    let navigation: Promise<unknown> | undefined;
+    let read: Promise<unknown> | undefined;
+    const serviceWorker = await worker();
+    try {
+      await page.goto(previous);
+      const id = await serviceWorker.evaluate(async (href) => {
+        return (await chrome.tabs.query({ url: href }))[0].id!;
+      }, previous);
+      navigation = page.goto(destination);
+      void navigation.catch(() => undefined);
+      await requested;
+      const pending = await serviceWorker.evaluate((tabId) => chrome.tabs.get(tabId), id);
+      expect(pending).toMatchObject({ status: 'loading', title: 'Guard race', url: previous });
+      await serviceWorker.evaluate((tabId) => {
+        const scope = globalThis as ReadFixture;
+        const get = chrome.tabs.get;
+        const state = {
+          reads: 0,
+          restore() {
+            chrome.tabs.get = get;
+            delete scope.untitledRead;
+          },
+        };
+        scope.untitledRead = state;
+        chrome.tabs.get = (async (target: number) => {
+          const tab = await get(target);
+          if (target === tabId) state.reads++;
+          return tab;
+        }) as typeof chrome.tabs.get;
+      }, id);
+      const response = helperRequest('read', { id });
+      read = response;
+      void response.catch(() => undefined);
+      await expect
+        .poll(() => serviceWorker.evaluate(() => (globalThis as ReadFixture).untitledRead?.reads))
+        .toBeGreaterThanOrEqual(3);
+      release();
+      await navigation;
+      const before = await invariant();
+      const result = await response;
+      expect(result).toMatchObject({ ok: true });
+      expect(result.text).toContain('New untitled document.');
+      expect(result.text).toContain('(untitled)');
+      expect(result.text).not.toContain('Guard race');
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      release();
+      await page.close();
+      await read?.catch(() => undefined);
+      await serviceWorker.evaluate(() => (globalThis as ReadFixture).untitledRead?.restore());
     }
   });
 
@@ -1362,55 +1651,151 @@ test.describe.serial('core loop', () => {
     }
   });
 
-  test('returns immediately when a reloading tab closes', async () => {
-    const stalled = await context.newPage();
-    const stalledUrl = url('article.test', '/reload-close');
-    await stalled.goto(stalledUrl);
-    const other = await context.newPage();
-    await other.goto(url('article.test', '/article?reload-close=1'));
-    const id = await (
-      await worker()
-    ).evaluate(async (href: string) => {
-      return (await chrome.tabs.query({ url: href }))[0]?.id?.toString();
-    }, stalledUrl);
-    expect(id).toBeTruthy();
-    const discardedId = await (
-      await worker()
-    ).evaluate(async (tabId: number) => {
-      return (await chrome.tabs.discard(tabId))?.id?.toString();
-    }, Number(id));
-    expect(discardedId).toBeTruthy();
+  for (const [name, loadCompletes] of [
+    ['read', false],
+    ['query', false],
+    ['selection', false],
+    ['read', true],
+  ] as const) {
+    test(`${name} reports a tab closed before Chrome acknowledges the reload${loadCompletes ? ' even after it loads' : ''}`, async () => {
+      const stalled = await context.newPage();
+      const pathname = `/reload-close-${name}${loadCompletes ? '-complete' : ''}`;
+      const stalledUrl = url('article.test', pathname);
+      await stalled.goto(stalledUrl);
+      const other = await context.newPage();
+      await other.goto(url('article.test', '/article?reload-close=1'));
+      type ReloadScope = typeof globalThis & {
+        releaseReload?: () => void;
+        restoreReload: () => void;
+      };
+      const serviceWorker = await worker();
+      const id = await serviceWorker.evaluate(async (href) => {
+        const scope = globalThis as ReloadScope;
+        const id = (await chrome.tabs.query({ url: href }))[0].id!;
+        const discarded = (await chrome.tabs.discard(id))!;
+        const reload = chrome.tabs.reload;
+        chrome.tabs.reload = (async (tabId: number) => {
+          const reply = new Promise<void>((resolve) => (scope.releaseReload = resolve));
+          await Promise.all([reload.bind(chrome.tabs)(tabId), reply]);
+        }) as typeof reload;
+        scope.restoreReload = () => {
+          chrome.tabs.reload = reload;
+          scope.releaseReload?.();
+          delete scope.releaseReload;
+        };
+        return discarded.id!;
+      }, stalledUrl);
 
-    const readPromise = cli('--browser', 'chromium', 'read', discardedId!).catch((error) => error);
-    await expect
-      .poll(
-        async () =>
-          (await (
-            await worker()
-          ).evaluate(async (tabId: number) => {
-            try {
-              const tab = await chrome.tabs.get(tabId);
-              return `${Boolean(tab.discarded)}:${tab.status || ''}`;
-            } catch {
-              return 'missing';
-            }
-          }, Number(discardedId))) || 'missing',
-        { timeout: 5_000 },
-      )
-      .toMatch(/false:loading/);
+      let observed: { stderr: string } | undefined;
+      const args = name === 'query' ? [name, String(id), 'h1'] : [name, String(id)];
+      const pending = cli('--browser', 'chromium', ...args).catch((error) => {
+        observed = error;
+      });
+      try {
+        await expect
+          .poll(async () => ({
+            reloadPending: await serviceWorker.evaluate(() =>
+              Boolean((globalThis as ReloadScope).releaseReload),
+            ),
+            stderr: observed?.stderr,
+          }))
+          .toEqual({ reloadPending: true, stderr: undefined });
+        if (loadCompletes) {
+          await expect.poll(() => reloadCloseRequests.get(pathname)).toBeGreaterThanOrEqual(2);
+          await expect
+            .poll(() =>
+              serviceWorker.evaluate(async (tabId) => (await chrome.tabs.get(tabId)).status, id),
+            )
+            .toBe('complete');
+        }
+        await serviceWorker.evaluate((tabId) => chrome.tabs.remove(tabId), id);
+        await expect.poll(() => stalled.isClosed()).toBe(true);
+        const afterClose = await invariant();
+        await expect
+          .poll(() => observed?.stderr ?? '', { timeout: 3_000 })
+          .toContain('TAB_NOT_FOUND');
+        expectInvariantUnchanged(afterClose, await invariant());
+      } finally {
+        await serviceWorker.evaluate(() => (globalThis as ReloadScope).restoreReload());
+        await pending;
+        await stalled.close();
+        await other.close();
+      }
+    });
+  }
 
-    await (
-      await worker()
-    ).evaluate(async (tabId: number) => {
-      await chrome.tabs.remove(tabId);
-    }, Number(discardedId));
-    await expect.poll(() => stalled.isClosed()).toBe(true);
-    const afterClose = await invariant();
-    const error = await readPromise;
-    expect(error.code).not.toBe(0);
-    expect(error.stderr).toContain('TAB_NOT_FOUND');
-    expectInvariantUnchanged(afterClose, await invariant());
-    await other.close();
+  test('reports a closed tab when read, query, or selection cannot inject', async () => {
+    type InjectionGate = {
+      tabId?: number;
+      blocked: boolean;
+      release?: () => void;
+      restore: () => void;
+    };
+    type FixtureScope = typeof globalThis & { injectionGate: InjectionGate };
+    const serviceWorker = await worker();
+    await serviceWorker.evaluate(() => {
+      const scope = globalThis as FixtureScope;
+      const execute = chrome.scripting.executeScript;
+      const gate: InjectionGate = {
+        blocked: false,
+        restore: () => {
+          chrome.scripting.executeScript = execute;
+          Reflect.deleteProperty(scope, 'injectionGate');
+        },
+      };
+      scope.injectionGate = gate;
+      chrome.scripting.executeScript = (async (options) => {
+        if (options.target.tabId === gate.tabId) {
+          gate.blocked = true;
+          await new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+        }
+        return execute(options);
+      }) as typeof chrome.scripting.executeScript;
+    });
+    const unblock = () =>
+      serviceWorker.evaluate(() => {
+        const gate = (globalThis as FixtureScope).injectionGate;
+        gate.tabId = undefined;
+        gate.release?.();
+      });
+    try {
+      for (const name of ['read', 'query', 'selection']) {
+        const page = await context.newPage();
+        let pending: ReturnType<typeof helperRequest> | undefined;
+        try {
+          await page.goto(url('article.test', `/article?close-before-${name}`));
+          const id = await serviceWorker.evaluate(async (href) => {
+            const gate = (globalThis as FixtureScope).injectionGate;
+            gate.blocked = false;
+            gate.tabId = (await chrome.tabs.query({ url: href }))[0].id!;
+            return gate.tabId;
+          }, page.url());
+          pending = helperRequest(name, name === 'query' ? { id, selector: 'h1' } : { id });
+          void pending.catch(() => undefined);
+          await expect
+            .poll(() =>
+              serviceWorker.evaluate(() => (globalThis as FixtureScope).injectionGate.blocked),
+            )
+            .toBe(true);
+          await page.close();
+          const before = await invariant();
+          await unblock();
+          expect.soft(await pending).toMatchObject({
+            ok: false,
+            error: { code: 'TAB_NOT_FOUND' },
+          });
+          expectInvariantUnchanged(before, await invariant());
+        } finally {
+          await unblock();
+          await pending?.catch(() => undefined);
+          if (!page.isClosed()) await page.close();
+        }
+      }
+    } finally {
+      await serviceWorker.evaluate(() => (globalThis as FixtureScope).injectionGate.restore());
+    }
   });
 
   test('waits for a stalled loading query before timing out', async () => {
@@ -1682,6 +2067,121 @@ test.describe.serial('core loop', () => {
     await (await worker()).evaluate(() => chrome.storage.local.remove('denylist'));
   });
 
+  test('checks the private path of a shortened historical URL against the current denylist', async () => {
+    const longPath = `/${'%61'.repeat(750)}/private-log-tail`;
+    const denyPattern = `temporary.test/${'a'.repeat(750)}/private-log-tail`;
+    const logUrl = url('temporary.test', longPath);
+    const target = new URL(logUrl);
+    target.username = 'synthetic-log-user';
+    target.password = 'synthetic-log-password';
+    target.search = '?q=extra-log-query';
+    target.hash = '#extra-log-fragment';
+    const page = await context.newPage();
+    const serviceWorker = await worker();
+    const readsLog = path.join(home, 'logs/reads.jsonl');
+    const { denylist } = await serviceWorker.evaluate(() => chrome.storage.local.get('denylist'));
+    try {
+      await page.goto(target.href);
+      const id = await serviceWorker.evaluate(
+        (pathname) =>
+          chrome.tabs
+            .query({})
+            .then(
+              (tabs) => tabs.find((tab) => tab.url && new URL(tab.url).pathname === pathname)?.id,
+            ),
+        longPath,
+      );
+      expect(id).toBeDefined();
+      await command('--browser', 'chromium', 'read', String(id));
+      const record = (await readFile(readsLog, 'utf8')).trim().split('\n').at(-1)!;
+      expect.soft(JSON.parse(record)).toMatchObject({
+        tabId: id,
+        url: logUrl.slice(0, 2_000),
+        denylistUrl: logUrl,
+      });
+      expect(record).not.toMatch(/synthetic-log-|extra-log-query|extra-log-fragment/);
+
+      const legacy = { ...JSON.parse(record), tabId: 999_999, denylistUrl: undefined };
+      const legacyFull = {
+        ...legacy,
+        tabId: 999_998,
+        url: logUrl.replace('private-log-tail', 'older-log-tail'),
+      };
+      await writeFile(
+        readsLog,
+        `${JSON.stringify(legacy)}\n${JSON.stringify(legacyFull)}\n${'x'.repeat(5_000_001)}\n`,
+        { flag: 'a' },
+      );
+      await page.goto(url('temporary.test', `/ordinary-log?q=${'y'.repeat(2100)}`));
+      await command('--browser', 'chromium', 'read', String(id));
+      const current = JSON.parse((await readFile(readsLog, 'utf8')).trim());
+      expect(current.denylistUrl).toBeUndefined();
+      expect((await readFile(`${readsLog}.1`, 'utf8')).includes(record)).toBe(true);
+      expect((await stat(`${readsLog}.1`)).mode & 0o777).toBe(0o600);
+      await page.close();
+
+      const logMcp = () =>
+        mcp({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'read_log', arguments: { limit: 3 } },
+        });
+      const cliLog = await command('--browser', 'chromium', 'log', '--json', '--limit', '4');
+      const visibleRecord = expect.objectContaining({ tabId: id, url: logUrl.slice(0, 2_000) });
+      expect(JSON.parse(cliLog.stdout).data).toContainEqual(visibleRecord);
+      expect
+        .soft(JSON.parse(cliLog.stdout).data)
+        .toContainEqual(
+          expect.objectContaining({ tabId: legacyFull.tabId, url: legacyFull.url.slice(0, 2_000) }),
+        );
+      expect
+        .soft(JSON.parse(cliLog.stdout).data)
+        .not.toContainEqual(expect.objectContaining({ tabId: legacy.tabId }));
+      const before = await invariant();
+      const socketLog = await helperRequest('log', { limit: 3 });
+      const mcpLog = await logMcp();
+      expect(socketLog.data).toContainEqual(visibleRecord);
+      expect(mcpLog[0].result.structuredContent.data).toContainEqual(visibleRecord);
+      expectInvariantUnchanged(before, await invariant());
+      for (const output of [cliLog.stdout, JSON.stringify(socketLog), JSON.stringify(mcpLog)])
+        expect(output).not.toMatch(
+          /denylistUrl|private-log-tail|older-log-tail|synthetic-log-|extra-log-query|extra-log-fragment/,
+        );
+
+      await serviceWorker.evaluate(
+        (pattern) => chrome.storage.local.set({ denylist: [pattern] }),
+        denyPattern,
+      );
+      const beforeDenied = await invariant();
+      const deniedLog = await helperRequest('log', { limit: 3 });
+      expect.soft(deniedLog).toMatchObject({ ok: false, error: { code: 'DENIED' } });
+      expect.soft(JSON.stringify(await logMcp())).toContain('DENIED');
+      expect
+        .soft((await failedCommand('--browser', 'chromium', 'log', '--limit', '3')).stderr)
+        .toContain('DENIED');
+      expectInvariantUnchanged(beforeDenied, await invariant());
+
+      await serviceWorker.evaluate(
+        (pattern) => chrome.storage.local.set({ denylist: [pattern] }),
+        denyPattern.replace('private-log-tail', 'older-log-tail'),
+      );
+      const beforeLegacy = await invariant();
+      expect.soft(await helperRequest('log', { limit: 3 })).toMatchObject({
+        ok: false,
+        error: { code: 'DENIED' },
+      });
+      expectInvariantUnchanged(beforeLegacy, await invariant());
+    } finally {
+      await serviceWorker.evaluate((previous) => {
+        return previous === undefined
+          ? chrome.storage.local.remove('denylist')
+          : chrome.storage.local.set({ denylist: previous });
+      }, denylist);
+      await page.close();
+    }
+  });
+
   test('discards an aborted socket request without delaying the helper', async () => {
     await new Promise<void>((resolve, reject) => {
       const request = httpRequest({
@@ -1718,6 +2218,7 @@ test.describe.serial('core loop', () => {
     const delayedUrl = url('article.test', '/delayed-abort');
     try {
       await loading.goto(delayedUrl, { waitUntil: 'commit' });
+      await waitForLoadingTab(delayedUrl);
       const tabs = await command('--browser', 'chromium', 'tabs', '--match', 'delayed-abort');
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+article\.test/)?.[1];
       expect(id).toBeTruthy();
@@ -1771,6 +2272,7 @@ test.describe.serial('core loop', () => {
     const delayedUrl = url('article.test', '/delayed-abort?shared=1');
     try {
       await loading.goto(delayedUrl, { waitUntil: 'commit' });
+      await waitForLoadingTab(delayedUrl);
       const tabs = await command('--browser', 'chromium', 'tabs', '--match', 'shared=1');
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+article\.test/)?.[1];
       expect(id).toBeTruthy();
@@ -1910,7 +2412,7 @@ test.describe.serial('core loop', () => {
     expect(id).toBeTruthy();
     const outline = await command('--browser', 'chromium', 'read', id!, '--max-chars', '800');
     expect(outline.stdout).toMatch(/\d+ pages/);
-    expect(outline.stdout).toContain(`next: cobrowser read ${id} --page 1`);
+    expect(outline.stdout).toContain(`next: cobrowser --browser chromium read ${id} --page 1`);
   });
 
   test('stops a multi-tab read when the shared cap is reached', async () => {
@@ -1935,8 +2437,8 @@ test.describe.serial('core loop', () => {
       '--max-chars',
       '500',
     );
-    expect(result.stdout).toContain(`next: cobrowser read ${firstId}`);
-    expect(result.stdout).toContain(`also: cobrowser read ${secondId}`);
+    expect(result.stdout).toContain(`next: cobrowser --browser chromium read ${firstId}`);
+    expect(result.stdout).toContain(`also: cobrowser --browser chromium read ${secondId}`);
     const after = (await readFile(readsLog, 'utf8')).trim();
     const newEntries = after
       .slice(before.length)
@@ -2069,6 +2571,26 @@ test.describe.serial('core loop', () => {
     await (await worker()).evaluate(() => chrome.storage.local.set({ paused: false }));
   });
 
+  test('reports a missing window when a screenshot cannot be captured there', async () => {
+    const ids = await (
+      await worker()
+    ).evaluate(async () => (await chrome.windows.getAll()).map((window) => window.id ?? 0));
+    const missingWindow = Math.max(0, ...ids) + 1;
+    const output = path.join(home, 'missing-window.png');
+    const result = await failedCommand(
+      '--browser',
+      'chromium',
+      'screenshot',
+      '--window',
+      String(missingWindow),
+      '--out',
+      output,
+    );
+    expect(result.stderr).toContain('TAB_NOT_FOUND');
+    expect(result.stderr).toContain('choose an open window');
+    expect(existsSync(output)).toBe(false);
+  });
+
   test('redacts credentials from returned page content', async () => {
     const page = await context.newPage();
     await page.goto(url('credentials.test', '/links'));
@@ -2089,6 +2611,116 @@ test.describe.serial('core loop', () => {
     expect(queried.stdout).toContain('https://quoted.test/private');
     expect(queried.stdout).not.toContain('relative-secret');
     expect(queried.stdout).not.toContain("pa'ss");
+
+    const raw = await helperRequest('query', { id: Number(id), selector: 'a', html: true });
+    const [rpc] = await mcp({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'query_tab', arguments: { id: Number(id), selector: 'a', html: true } },
+    });
+    for (const output of [queried.stdout, JSON.stringify(raw), JSON.stringify(rpc)]) {
+      expect.soft(output).toContain('https://wrapped.test/path?q=1&amp;mode=2');
+      expect.soft(output).toContain('//relative-wrapped.test/path');
+      expect.soft(output).toContain('/contact?email=owner@example.test');
+      expect.soft(output).not.toMatch(/fixture-user|relative-user|tab-|line-/);
+    }
+  });
+
+  test('matches tabs using credential-free titles and URLs', async () => {
+    const page = await context.newPage();
+    try {
+      await page.goto(
+        `http://synthetic-tab-authority:fixture@credentials.test:${port}/filter-public-path`,
+      );
+      await page.evaluate(() => {
+        const urls = [
+          'https:synthetic-title-authority:fixture@example.test/title',
+          String.raw`https:\synthetic-title-backslash:fixture@example.test/other`,
+          'https:synthetic-title-tab:fixture\t@example.test/third',
+          'web+https:ordinary@example.test',
+        ].join(' ');
+        document.title = `Filter example ${urls}`;
+        const paragraph = document.createElement('pre');
+        paragraph.id = 'credential-spellings';
+        paragraph.textContent = urls;
+        document.body.append(paragraph);
+        const splitUrl = document.createElement('p');
+        for (const part of ['https:', 'synthetic-joined:fix\tture@example.test/joined']) {
+          const span = document.createElement('span');
+          span.textContent = part;
+          splitUrl.append(span);
+        }
+        document.body.append(splitUrl);
+        const link = document.createElement('a');
+        link.id = 'relative-scheme-link';
+        link.setAttribute('href', 'http:reference@example.test/path');
+        link.textContent = 'Relative reference';
+        document.body.append(link);
+        const escapedLink = document.createElement('a');
+        escapedLink.setAttribute('href', 'http:reference\tpath\\<file>@example.test/path');
+        escapedLink.textContent = 'Relative reference with escapes';
+        document.body.append(escapedLink);
+      });
+      const before = await invariant();
+      let tabId: number | undefined;
+      for (const [match, expected] of [
+        ['synthetic-tab-authority', 0],
+        ['synthetic-title-authority', 0],
+        ['synthetic-title-backslash', 0],
+        ['synthetic-title-tab', 0],
+        ['credentials.test filter-public-path filter example', 1],
+      ] as const) {
+        const cliResult = JSON.parse(
+          (await command('--browser', 'chromium', 'tabs', '--match', match, '--json')).stdout,
+        );
+        const socketResult = await helperRequest('tabs', { match });
+        const [rpc] = await mcp({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'list_tabs', arguments: { match } },
+        });
+        for (const data of [cliResult.data, socketResult.data, rpc.result.structuredContent.data])
+          expect.soft(data.tabs, match).toHaveLength(expected);
+        if (expected) tabId = cliResult.data.tabs[0]?.id;
+      }
+      expect(tabId).toBeDefined();
+      const query = await helperRequest('query', { id: tabId, selector: '#credential-spellings' });
+      expect
+        .soft(query.text)
+        .toBe(
+          String.raw`1. https:example.test/title https:\example.test/other https:example.test/third web+https:ordinary@example.test`,
+        );
+      const html = await helperRequest('query', {
+        id: tabId,
+        selector: '#relative-scheme-link',
+        html: true,
+      });
+      const original =
+        '<a id="relative-scheme-link" href="http:reference@example.test/path">Relative reference</a>';
+      expect.soft(html.text).toBe(`1. ${original}`);
+      expect.soft(html.data).toMatchObject({ values: [original] });
+      const markup = await helperRequest('query', {
+        id: tabId,
+        selector: '#credential-spellings',
+        html: true,
+      });
+      expect.soft(markup.text).toContain('https:example.test/third');
+      expect.soft(markup.text).not.toContain('synthetic-title-tab');
+      const read = await helperRequest('read', { id: tabId, full: true, links: true });
+      const link = new URL('/reference@example.test/path', page.url());
+      link.username = '';
+      link.password = '';
+      expect.soft(read.text).toContain(`[Relative reference](${link.href})`);
+      const escapedLink = new URL('/referencepath/<file>@example.test/path', link);
+      expect.soft(read.text).toContain(`[Relative reference with escapes](${escapedLink.href})`);
+      expect.soft(read.text).toContain('https:example.test/joined');
+      expect.soft(read.text).not.toContain('synthetic-joined');
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+    }
   });
 
   test('guards a tab with credentials and a long URL without redacting its identity', async () => {
@@ -2153,6 +2785,99 @@ test.describe.serial('core loop', () => {
     expect(read.stdout).toContain('Hello PDF');
   });
 
+  test('reads open Google PDF exports in their current format', async () => {
+    const urls = [
+      'https://docs.google.com/document/d/pdf-fixture/export?format=pdf',
+      'https://docs.google.com/spreadsheets/d/pdf-fixture/export?format=pdf&gid=42',
+      'https://docs.google.com/presentation/d/pdf-fixture/export/pdf',
+    ];
+    const signInUrl = 'https://docs.google.com/document/d/html-fixture/export?format=pdf';
+    const signIn = 'Sign-in interstitial for the PDF export';
+    const requests: string[] = [];
+    const text = 'Second page of the opened PDF export';
+    const pdf = pdfFixture([pdfTextPage('First page of the opened PDF export'), pdfTextPage(text)]);
+    await context.route('https://docs.google.com/**', async (route) => {
+      const target = route.request().url();
+      if (route.request().headers().accept?.includes('application/x-')) requests.push(target);
+      if (urls.includes(target)) {
+        await route.fulfill({
+          contentType: 'application/pdf',
+          headers: { 'content-disposition': 'inline' },
+          body: pdf,
+        });
+      } else if (target === signInUrl) {
+        await route.fulfill({ contentType: 'text/html', body: `<h1>${signIn}</h1>` });
+      } else {
+        await route.fulfill({ contentType: 'text/plain', body: 'Different Google export format.' });
+      }
+    });
+    try {
+      for (const href of [...urls, signInUrl]) {
+        requests.length = 0;
+        const page = await context.newPage();
+        try {
+          await page.goto(href);
+          const serviceWorker = await worker();
+          let id: number | undefined;
+          await expect
+            .poll(
+              async () => {
+                id = await serviceWorker.evaluate(async (url) => {
+                  const [tab] = await chrome.tabs.query({ url, status: 'complete' });
+                  return tab?.url === url && !tab.pendingUrl ? tab.id : undefined;
+                }, href);
+                return id;
+              },
+              { message: `Wait for the loaded tab at ${href}` },
+            )
+            .toBeDefined();
+          const before = await invariant();
+          const read = await helperRequest('read', { id, page: 2 });
+          if (href === signInUrl) {
+            expect.soft(read, JSON.stringify(read)).toMatchObject({
+              ok: false,
+              error: {
+                code: 'UNREADABLE',
+                message: expect.stringContaining('returned a web page'),
+              },
+            });
+            expect(JSON.stringify(read)).not.toContain(signIn);
+          } else {
+            expect.soft(read, JSON.stringify(read)).toMatchObject({
+              ok: true,
+              text: expect.stringContaining(text),
+              data: { url: href, pages: 2 },
+            });
+          }
+          if (href === urls[0]) {
+            const cliResult = await command(
+              '--browser',
+              'chromium',
+              'read',
+              String(id),
+              '--page',
+              '2',
+            );
+            expect(cliResult.stdout).toContain(text);
+            const [result] = await mcp({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name: 'read_tab', arguments: { id, page: 2 } },
+            });
+            expect(result.result.content[0].text).toContain(text);
+          }
+          expect.soft(requests).toEqual([href]);
+          expectInvariantUnchanged(before, await invariant());
+        } finally {
+          await page.close();
+        }
+      }
+    } finally {
+      await context.unroute('https://docs.google.com/**');
+    }
+  });
+
   test('blocks a special-document redirect into a denied host', async () => {
     const page = await context.newPage();
     try {
@@ -2169,7 +2894,9 @@ test.describe.serial('core loop', () => {
     }
   });
 
-  test('falls back to the Google Docs text export when Markdown is empty', async () => {
+  test('keeps Google Docs fallback text literal when the Markdown export is empty', async () => {
+    const fallbackText =
+      'Fallback text export content.\n\n# Literal heading\nUse [adapter](legacy/package) and *exact*.';
     await context.route('https://docs.google.com/**', async (route) => {
       const requestUrl = route.request().url();
       if (requestUrl.includes('format=md')) {
@@ -2180,7 +2907,7 @@ test.describe.serial('core loop', () => {
         await route.fulfill({
           status: 200,
           contentType: 'text/plain',
-          body: 'Fallback text export content.',
+          body: fallbackText,
         });
         return;
       }
@@ -2197,7 +2924,24 @@ test.describe.serial('core loop', () => {
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+docs\.google\.com/)?.[1];
       expect(id).toBeTruthy();
       const read = await command('--browser', 'chromium', 'read', id!);
-      expect(read.stdout).toContain('Fallback text export content.');
+      expect.soft(read.stdout).toContain(fallbackText);
+
+      const before = await invariant();
+      const raw = await helperRequest('read', { id: Number(id), section: '0', links: true });
+      expect.soft(raw).toMatchObject({ ok: true, text: expect.stringContaining(fallbackText) });
+      const [found] = await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'find_in_tab',
+          arguments: { id: Number(id), query: '[adapter](legacy/package)' },
+        },
+      });
+      expect
+        .soft(found.result.structuredContent.data.matches)
+        .toEqual([{ section: '0', line: 'Use [adapter](legacy/package) and *exact*.' }]);
+      expectInvariantUnchanged(before, await invariant());
     } finally {
       await page.close();
       await context.unroute('https://docs.google.com/**');
@@ -2239,6 +2983,87 @@ test.describe.serial('core loop', () => {
     }
   });
 
+  test('keeps a verified empty Google Docs export when the other format fails', async () => {
+    await context.route('https://docs.google.com/**', async (route) => {
+      const target = new URL(route.request().url());
+      const format = target.searchParams.get('format');
+      if (!format) {
+        await route.fulfill({
+          contentType: 'text/html',
+          body: article('Empty export fixture', '<h1>Document viewer fixture</h1>'),
+        });
+        return;
+      }
+      const available = target.pathname.includes(`/available-${format}/`);
+      await route.fulfill({
+        status: available ? 200 : 503,
+        contentType: 'text/plain',
+        body: available ? ' \n' : 'Temporary export failure',
+      });
+    });
+    const page = await context.newPage();
+    try {
+      for (const format of ['md', 'txt']) {
+        await page.goto(`https://docs.google.com/document/d/available-${format}/edit`);
+        const id = await (
+          await worker()
+        ).evaluate(async (href) => (await chrome.tabs.query({ url: href }))[0].id!, page.url());
+        const before = await invariant();
+        const result = await helperRequest('read', { id });
+        expect.soft(result).toMatchObject({
+          ok: true,
+          text: expect.stringContaining('The exported document was empty.'),
+        });
+        expectInvariantUnchanged(before, await invariant());
+      }
+    } finally {
+      await page.close();
+      await context.unroute('https://docs.google.com/**');
+    }
+  });
+
+  test('tries the Google Docs text export when Markdown returns an HTML page', async () => {
+    await context.route('https://docs.google.com/**', async (route) => {
+      const target = new URL(route.request().url());
+      if (target.searchParams.get('format') === 'txt') {
+        await route.fulfill({
+          contentType: 'text/plain',
+          body: 'Content from the plain text export.',
+        });
+        return;
+      }
+      await route.fulfill({
+        contentType: 'text/html; charset=UTF-8',
+        body: target.pathname.endsWith('/export')
+          ? '<h1>Sign-in interstitial fixture</h1>'
+          : article('HTML export fixture', '<h1>Document viewer fixture</h1>'),
+      });
+    });
+    const page = await context.newPage();
+    try {
+      await page.goto('https://docs.google.com/document/d/html-export/edit');
+      const id = await (
+        await worker()
+      ).evaluate(async (href) => (await chrome.tabs.query({ url: href }))[0].id!, page.url());
+      const read = await command('--browser', 'chromium', 'read', String(id));
+      expect(read.stdout).toContain('Content from the plain text export.');
+      expect(read.stdout).not.toContain('Sign-in interstitial fixture');
+
+      await page.goto('https://docs.google.com/spreadsheets/d/html-export/edit');
+      const before = await invariant();
+      const sheet = await helperRequest('read', { id });
+      expect(sheet).toMatchObject({
+        ok: false,
+        error: { code: 'UNREADABLE', message: expect.stringContaining('returned a web page') },
+      });
+      expect(JSON.stringify(sheet)).not.toContain('Sign-in interstitial fixture');
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      await page.close();
+      await context.unroute('https://docs.google.com/**');
+    }
+  });
+
   test('keeps outlined PDF pages addressable through the helper', async () => {
     const page = await context.newPage();
     await page.goto(url('article.test', '/outlined.pdf'));
@@ -2252,15 +3077,100 @@ test.describe.serial('core loop', () => {
     expect(secondPage.stdout).toContain('Second page');
   });
 
+  test('allows a slow tab load followed by a slow document export', async () => {
+    test.setTimeout(40_000);
+    const base = 'https://docs.google.com/document/d/slow-valid-export';
+    const loadingSource = `${base}/loading.png`;
+    const routes = `${base}/**`;
+    const text = 'Export after a slow load';
+    const controller = new AbortController();
+    let finishLoad: (() => void) | undefined;
+    let exportRequests = 0;
+    await context.route(routes, async (route) => {
+      const target = new URL(route.request().url());
+      if (target.pathname.endsWith('/loading.png')) {
+        await new Promise<void>((resolve) => (finishLoad = resolve));
+        if (controller.signal.aborted) return route.abort().catch(() => undefined);
+        await route.fulfill({ status: 204 });
+      } else if (target.pathname.endsWith('/export')) {
+        exportRequests++;
+        await delay(11_250, undefined, { signal: controller.signal }).catch(() => undefined);
+        if (controller.signal.aborted) return route.abort().catch(() => undefined);
+        await route.fulfill({ contentType: 'text/markdown', body: `# Fixture\n\n${text}.` });
+      } else {
+        await route.fulfill({
+          contentType: 'text/html',
+          body: article('Slow export fixture', `<img src="${loadingSource}">`),
+        });
+      }
+    });
+    const page = await context.newPage();
+    try {
+      await page.goto(`${base}/edit`, { waitUntil: 'commit' });
+      await expect.poll(() => Boolean(finishLoad)).toBe(true);
+      const tab = await (
+        await worker()
+      ).evaluate(async (href) => {
+        const [tab] = await chrome.tabs.query({ url: href });
+        return { id: tab?.id, status: tab?.status };
+      }, page.url());
+      expect(tab).toMatchObject({ id: expect.any(Number), status: 'loading' });
+      const before = await invariant();
+      const pending = Promise.allSettled([
+        cli('--browser', 'chromium', 'read', String(tab.id)),
+        helperRequest('read', { id: tab.id }),
+        mcp({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'find_in_tab', arguments: { id: tab.id, query: text } },
+        }),
+      ]);
+      await delay(11_250);
+      finishLoad?.();
+      const [cliResult, socketResult, mcpResult] = await pending;
+      expect
+        .soft(cliResult)
+        .toMatchObject({ status: 'fulfilled', value: { stdout: expect.stringContaining(text) } });
+      expect.soft(socketResult).toMatchObject({
+        status: 'fulfilled',
+        value: { ok: true, text: expect.stringContaining(text) },
+      });
+      expect.soft(mcpResult).toMatchObject({
+        status: 'fulfilled',
+        value: [{ result: { content: [{ text: expect.stringContaining(text) }] } }],
+      });
+      expect(exportRequests).toBe(1);
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      controller.abort();
+      finishLoad?.();
+      await page.close();
+      await context.unroute(routes);
+    }
+  });
+
   test('times out a stalled special-document fetch', async () => {
     const page = await context.newPage();
     try {
-      await page.goto(url('article.test', '/slow.pdf'), { waitUntil: 'commit' });
+      await page.goto(url('article.test', '/slow.pdf'));
       const tabs = await command('--browser', 'chromium', 'tabs', '--match', 'slow');
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+article\.test/)?.[1];
       expect(id).toBeTruthy();
+      await expect
+        .poll(async () =>
+          (await worker()).evaluate(
+            async (tabId) => (await chrome.tabs.get(tabId)).status,
+            Number(id),
+          ),
+        )
+        .toBe('complete');
+      const previous = slowPdfFetches;
       const started = Date.now();
-      const error = await failedCommand('--browser', 'chromium', 'read', id!);
+      const pending = failedCommand('--browser', 'chromium', 'read', id!);
+      void pending.catch(() => undefined);
+      await expect.poll(() => slowPdfFetches).toBeGreaterThan(previous);
+      const error = await pending;
       expect(Date.now() - started).toBeLessThan(20_000);
       expect(error.stderr).toContain('UNREADABLE');
     } finally {
@@ -2349,11 +3259,21 @@ test.describe.serial('core loop', () => {
         jsonrpc: '2.0',
         id: 'y'.repeat(256),
         method: 'tools/call',
-        params: { name: 'list_tabs', arguments: { maxChars: 100 } },
+        params: { name: 'list_tabs', arguments: { match: 'Article title', maxChars: 1_000 } },
       })
     )[0];
-    expect(JSON.stringify(longIdSuccess).length).toBeLessThanOrEqual(100);
-    expect(longIdSuccess).toMatchObject({ id: null, result: { content: [{ type: 'text' }] } });
+    expect(JSON.stringify(longIdSuccess).length).toBeLessThanOrEqual(1_000);
+    expect(longIdSuccess).toMatchObject({
+      id: 'y'.repeat(256),
+      result: {
+        content: [{ type: 'text', text: expect.stringContaining('Article title') }],
+        structuredContent: {
+          data: {
+            tabs: expect.arrayContaining([expect.objectContaining({ title: 'Article title' })]),
+          },
+        },
+      },
+    });
     const longIdError = (
       await mcp({
         jsonrpc: '2.0',
@@ -2362,8 +3282,11 @@ test.describe.serial('core loop', () => {
         params: { name: 'list_tabs', arguments: { match: 42, maxChars: 100 } },
       })
     )[0];
-    expect(JSON.stringify(longIdError).length).toBeLessThanOrEqual(100);
-    expect(longIdError).toMatchObject({ id: null, error: { code: -32602 } });
+    expect(longIdError).toEqual({
+      jsonrpc: '2.0',
+      id: 'z'.repeat(256),
+      error: { code: -32602, message: 'MCP tool argument match has an invalid type.' },
+    });
     const fractionalSection = (
       await mcp({
         jsonrpc: '2.0',

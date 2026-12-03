@@ -3,6 +3,16 @@ import { convertSnapshot, plainLinks } from '../src/shared/read.js';
 import { findInMarkdown } from '../src/shared/search.js';
 
 describe('plain links', () => {
+  it('removes only the href attribute from actual anchors in retained HTML tables', () => {
+    const target = 'HREF=https://example.test/query?a=b';
+    const table =
+      `<table><tr><td><a title='Describes href="quoted"' ${target}>Label</a>` +
+      '<code>&lt;a href="literal"&gt;</code></td></tr></table>';
+    expect(plainLinks(table)).toBe(table.replace(` ${target}`, ''));
+    const fenced = ['```html', table, '```'].join('\n');
+    expect(plainLinks(fenced)).toBe(fenced);
+  });
+
   it('removes balanced destinations and titles while preserving nested labels', () => {
     expect(plainLinks('[outer [inner]](https://example.test/a_(b))')).toBe('outer [inner]');
     expect(plainLinks('[escaped \\[label\\]](https://example.test/a_\\(b\\))')).toBe(

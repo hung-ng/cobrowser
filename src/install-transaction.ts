@@ -4,6 +4,7 @@ import path from 'node:path';
 interface InstallTarget {
   path: string;
   kind: 'file' | 'directory';
+  keepUntilReplaced?: boolean;
 }
 
 interface InstallEntry extends InstallTarget {
@@ -18,19 +19,40 @@ function isMissing(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT');
 }
 
-export async function physicalPath(file: string): Promise<string> {
+export async function physicalPath(
+  file: string,
+  followMissingTarget?: 'file' | 'directory',
+): Promise<string> {
   try {
-    return await fsp.realpath(file);
+    const resolved = await fsp.realpath(file);
+    if (followMissingTarget === 'file' && !(await fsp.stat(file)).isFile())
+      throw new Error('The agent config target must be a regular file.');
+    return resolved;
   } catch (error) {
     if (!isMissing(error)) throw error;
-    // A dangling symlink is not a directory that setup can create.
-    if (
-      await fsp.lstat(file).catch((cause) => (isMissing(cause) ? undefined : Promise.reject(cause)))
-    )
-      throw new Error(`The path ${file} is a broken link; fix it and run setup again.`);
     const parent = path.dirname(file);
-    if (parent === file) throw error;
-    return path.join(await physicalPath(parent), path.basename(file));
+    const name = path.basename(file);
+    if (
+      parent === file ||
+      name === '..' ||
+      (followMissingTarget === 'file' && (file.endsWith(path.sep) || name === '.'))
+    )
+      throw error;
+    // A trailing separator makes lstat follow the final link.
+    const entry = followMissingTarget === 'directory' ? file.replace(/\/+$/, '') : file;
+    const stat = await fsp
+      .lstat(entry)
+      .catch((cause) => (isMissing(cause) ? undefined : Promise.reject(cause)));
+    if (stat) {
+      if (!followMissingTarget || !stat.isSymbolicLink())
+        throw new Error(`The path ${file} is a broken link; fix it and run setup again.`);
+      const link = await fsp.readlink(entry);
+      const target = path.isAbsolute(link)
+        ? link
+        : `${await fsp.realpath(parent)}${path.sep}${link}`;
+      return physicalPath(target, followMissingTarget);
+    }
+    return path.join(await physicalPath(parent, followMissingTarget && 'directory'), name);
   }
 }
 
@@ -131,7 +153,8 @@ export class InstallTransaction {
       for (const entry of this.entries) {
         destination = entry.path;
         try {
-          await fsp.rename(entry.path, entry.backup);
+          if (entry.keepUntilReplaced) await fsp.copyFile(entry.path, entry.backup);
+          else await fsp.rename(entry.path, entry.backup);
           entry.backedUp = true;
         } catch (error) {
           if (!isMissing(error)) throw error;
@@ -142,14 +165,13 @@ export class InstallTransaction {
     } catch {
       for (const entry of [...this.entries].reverse()) {
         try {
+          const restoreBackup = entry.backedUp && (entry.installed || !entry.keepUntilReplaced);
           if (entry.installed) {
             await fsp.rename(entry.path, entry.staged);
             entry.installed = false;
           }
-          if (entry.backedUp) {
-            await fsp.rename(entry.backup, entry.path);
-            entry.backedUp = false;
-          }
+          if (restoreBackup) await fsp.rename(entry.backup, entry.path);
+          entry.backedUp = false;
         } catch {
           this.retainRecovery = true;
         }

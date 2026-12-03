@@ -5,10 +5,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { deflateSync } from 'node:zlib';
 import { extensionBuildRevision } from '../../src/shared/extension-build.js';
 import { PROTOCOL_VERSION, VERSION } from '../../src/shared/constants.js';
 import {
   pdfFixture,
+  pdfInlineImagePage,
   pdfTextPage,
   type PdfOutlineFixture,
   type PdfPageFixture,
@@ -20,6 +22,7 @@ const root = path.resolve(import.meta.dirname, '../..');
 interface PdfHelper {
   add: (pages: PdfPageFixture[], outline?: PdfOutlineFixture[]) => number;
   cli: (...args: string[]) => Promise<string>;
+  mcp: (name: string, args: Record<string, unknown>) => Promise<any>;
   request: (command: string, params: Record<string, unknown>) => Promise<any>;
 }
 
@@ -178,6 +181,30 @@ const test = base.extend<{ pdf: PdfHelper }>({
             )
           ).stdout;
         },
+        async mcp(name, args) {
+          const server = spawn(
+            process.execPath,
+            [path.join(root, 'dist/cli.js'), '--browser', 'pdf', 'mcp'],
+            { env, timeout: 10_000 },
+          );
+          let output = '';
+          let errors = '';
+          server.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk));
+          server.stderr.setEncoding('utf8').on('data', (chunk) => (errors += chunk));
+          const exited = once(server, 'close');
+          server.stdin.on('error', () => undefined);
+          server.stdin.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name, arguments: args },
+            }) + '\n',
+          );
+          const [status] = await exited;
+          if (status !== 0) throw new Error(errors || 'The PDF MCP server did not exit normally.');
+          return JSON.parse(output);
+        },
         request,
       });
       expect([...tabs.values()]).toEqual(originalTabs);
@@ -230,6 +257,145 @@ test('preserves PDF text containing operator and object terminators', async ({ p
   expect(second.text).not.toContain('BETA report');
 });
 
+test('reads and finds PDF page punctuation as literal text', async ({ pdf }) => {
+  const link = 'Example syntax: [API notes](docs/api.md).';
+  const styles = 'Style markers *TODO* and _draft_ are literal.';
+  const code = 'Use `node --check` in C:\\work.';
+  const indented = '[Indented](sandbox/path) *literal*';
+  const id = pdf.add(
+    [
+      pdfTextPage(
+        `${link}\n${styles}\n${code}\n\n    ${indented}\n\n` +
+          'Read https://reader:synthetic-secret@example.test/private',
+      ),
+      pdfTextPage('Physical second page.'),
+    ],
+    [
+      { title: 'Guide', page: 0 },
+      { title: 'Next chapter', page: 1 },
+    ],
+  );
+
+  const escaped = [
+    String.raw`Example syntax: \[API notes\](docs/api.md).`,
+    String.raw`Style markers \*TODO\* and \_draft\_ are literal.`,
+    'Use \\`node --check\\` in C:\\\\work.',
+  ].join('\n');
+  const page = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(page.data.pages).toBe(2);
+  expect(page.text).toContain(`# Guide\n\n${escaped}\n\n    ${indented}`);
+  const section = await pdf.request('read', { id, section: '1', links: true });
+  expect(section.text).toContain(escaped);
+  expect(section.text).toContain('https://example.test/private');
+  expect(section.text).not.toContain('synthetic-secret');
+  expect(section.text).not.toContain('Physical second page.');
+  const second = await pdf.request('read', { id, page: 2 });
+  expect(second.text).toContain('# Next chapter\n\nPhysical second page.');
+
+  for (const [query, line] of [
+    ['[API notes](docs/api.md)', link],
+    ['*TODO*', styles],
+    ['`node --check`', code],
+    [indented, indented],
+  ]) {
+    const found = await pdf.request('find', { id, query });
+    expect(found.data.matches).toEqual([{ section: '1', line }]);
+  }
+  const mcp = await pdf.mcp('find_in_tab', { id, query: '[API notes](docs/api.md)' });
+  expect(mcp.result.isError).not.toBe(true);
+  expect(mcp.result.content[0].text).toContain(`[1] ${link}`);
+});
+
+test('preserves literal PDF marker lines with direct and indirect stream lengths', async ({
+  pdf,
+}) => {
+  const markers = 'Stream syntax reference:\nendstream\nendobj\n';
+  const directText = markers + 'Direct length caption.';
+  const indirectText = markers + 'Indirect length caption.';
+  const id = pdf.add([
+    pdfTextPage(directText),
+    { ...pdfTextPage(indirectText), indirectStreamLength: true },
+  ]);
+
+  const direct = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(direct.text).toContain(directText);
+  const indirect = await pdf.request('read', { id, page: 2 });
+  expect(indirect.ok).toBe(true);
+  expect(indirect.text).toContain(indirectText);
+  expect(indirect.data.note).toBeUndefined();
+  const result = await pdf.request('find', { id, query: 'Indirect length caption.' });
+  expect(result.data.matches).toEqual([{ line: 'Indirect length caption.', section: '2' }]);
+  const mcp = await pdf.mcp('read_tab', { id, page: 2 });
+  expect(mcp.error).toBeUndefined();
+  expect(mcp.result.isError).not.toBe(true);
+  expect(mcp.result.content[0].text).toContain(indirectText);
+});
+
+test('reads page content streams through an indirect PDF array in order', async ({ pdf }) => {
+  const id = pdf.add([
+    pdfTextPage('Title page'),
+    {
+      streams: ['BT /F1 12 Tf 72 720 Td (First stream) Tj', '0 -20 Td (Second stream) Tj ET'],
+      compressed: true,
+      indirectContents: true,
+    },
+  ]);
+  const page = JSON.parse(await pdf.cli('read', String(id), '--page', '2', '--json'));
+  expect(page.data.pages).toBe(2);
+  expect(page.text).toContain('First stream\n\nSecond stream');
+  expect(page.text).not.toContain('Title page');
+  const found = await pdf.request('find', { id, query: 'Second stream' });
+  expect(found.data.matches).toEqual([{ line: 'Second stream', section: '2' }]);
+});
+
+test('reads PDF pages in tree order when a nested Kids array is indirect', async ({ pdf }) => {
+  const id = pdf.add(
+    [
+      { ...pdfTextPage('Text from the nested branch'), indirectParentKids: true },
+      pdfTextPage('Text from the direct sibling'),
+    ],
+    [
+      { title: 'Nested branch', page: 0 },
+      { title: 'Direct sibling', page: 1 },
+    ],
+  );
+
+  const first = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(first.ok).toBe(true);
+  expect(first.data.pages).toBe(2);
+  expect(first.text).toContain('# Nested branch\n\nText from the nested branch');
+  expect(first.text).not.toContain('Text from the direct sibling');
+  const second = await pdf.request('read', { id, page: 2 });
+  expect(second.ok).toBe(true);
+  expect(second.text).toContain('# Direct sibling\n\nText from the direct sibling');
+  const found = await pdf.request('find', { id, query: 'Text from the nested branch' });
+  expect(found.data.matches).toEqual([{ line: 'Text from the nested branch', section: '1' }]);
+});
+
+test('reads and finds captions after an inline PDF image', async ({ pdf }) => {
+  const id = pdf.add([pdfInlineImagePage('/W 1 /H 1 /BPC 8 /CS /G', '(')]);
+  const page = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(page.text).toContain('Caption before image\n\nCaption after image');
+  expect(page.data.note).toBeUndefined();
+  const found = await pdf.request('find', { id, query: 'Caption after image' });
+  expect(found.data.matches).toEqual([{ line: 'Caption after image', section: '1' }]);
+});
+
+test('extracts captions when PDF image streams exceed the text decode budget', async ({ pdf }) => {
+  const width = 2048;
+  const height = 4096;
+  const image = { width, height, compressedPixels: deflateSync(Buffer.alloc(width * height, 128)) };
+  const caption = 'Images with a readable caption';
+  const id = pdf.add([{ ...pdfTextPage(caption), images: [image, image, image, image] }]);
+
+  const page = await pdf.request('read', { id, page: 1 });
+  expect(page.ok).toBe(true);
+  expect(page.text).toContain(caption);
+  expect(page.data.note).toBeUndefined();
+  const found = await pdf.request('find', { id, query: caption });
+  expect(found.data.matches).toEqual([{ line: caption, section: '1' }]);
+});
+
 test('makes unoutlined physical pages readable as separate sections', async ({ pdf }) => {
   const id = pdf.add([pdfTextPage('Alpha '.repeat(800)), pdfTextPage('Beta '.repeat(800))]);
   const overview = JSON.parse(await pdf.cli('read', String(id), '--json'));
@@ -249,12 +415,27 @@ test('makes unoutlined physical pages readable as separate sections', async ({ p
   expect(page.text).not.toContain('Alpha');
 });
 
+test('finds PDF phrases drawn by consecutive text operators', async ({ pdf }) => {
+  const id = pdf.add([
+    {
+      streams: [
+        'BT /F1 12 Tf 72 720 Td 24 TL (Quarter) Tj (ly) Tj ( ) Tj (results) Tj',
+        "[-250 (are ready.)] TJ (Next line) ' ET",
+      ],
+    },
+  ]);
+  const page = await pdf.request('read', { id, page: 1 });
+  expect(page.text).toContain('Quarterly results are ready.\n\nNext line');
+  const found = await pdf.request('find', { id, query: 'Quarterly results' });
+  expect(found.data.matches).toEqual([{ line: 'Quarterly results are ready.', section: '1' }]);
+});
+
 test('reads distinct XYZ bookmark bodies on one physical page', async ({ pdf }) => {
   const id = pdf.add(
-    [{ streams: ['BT /F1 12 Tf 72 720 Td (First body) Tj 0 -300 Td (Second body) Tj ET'] }],
+    [{ streams: ['BT /F1 12 Tf 72 720 Td (First ) Tj (body) Tj 0 -300 Td (Second body) Tj ET'] }],
     [
       { title: 'First title', page: 0, top: 720 },
-      { title: 'Second title', page: 0, top: 420, action: true },
+      { title: 'Second title', page: 0, top: 420, action: true, indirectDestination: true },
     ],
   );
   const first = await pdf.request('read', { id, section: '1' });
@@ -269,6 +450,60 @@ test('reads distinct XYZ bookmark bodies on one physical page', async ({ pdf }) 
   const found = await pdf.request('find', { id, query: 'Second body' });
   expect(found.ok).toBe(true);
   expect(JSON.stringify(found.data)).toContain('"section":"2"');
+});
+
+test('reads and finds PDFDocEncoding and UTF-16BE bookmark titles', async ({ pdf }) => {
+  const budget = 'Budget € • Café';
+  const quotes = 'Quotes “˝notes”';
+  const quoteDetails = 'Quote\xa0details';
+  const roadmap = 'Roadmap 雪 🚆';
+  const unicode = Buffer.concat([
+    Buffer.from([0xfe, 0xff]),
+    Buffer.from(roadmap, 'utf16le').swap16(),
+  ]).toString('latin1');
+  const id = pdf.add(
+    [
+      pdfTextPage('Budget figures '.repeat(800).trim()),
+      pdfTextPage(quoteDetails),
+      pdfTextPage('Roadmap details'),
+    ],
+    [
+      { title: 'Budget \xa0 \x80 Café', page: 0 },
+      { title: 'Quotes \x8d\x1cnotes\x8e', hexTitle: true, page: 1 },
+      { title: unicode, hexTitle: true, page: 2 },
+    ],
+  );
+
+  const overview = JSON.parse(await pdf.cli('read', String(id), '--json'));
+  expect(overview.data.sections).toMatchObject([
+    { number: '1', title: budget },
+    { number: '2', title: quotes },
+    { number: '3', title: roadmap },
+  ]);
+  expect(overview.text).toContain(`1. ${budget}`);
+  const section = await pdf.request('read', { id, section: '2' });
+  expect(section.text).toContain(`# ${quotes}\n\n${quoteDetails}`);
+  const found = await pdf.request('find', { id, query: budget });
+  expect(found.data.matches).toEqual([{ section: '1', line: budget }]);
+  const mcp = await pdf.mcp('find_in_tab', { id, query: roadmap });
+  expect(mcp.result.isError).not.toBe(true);
+  expect(mcp.result.content[0].text).toContain(`[3] ${roadmap}`);
+});
+
+test('reads PDF sections beyond the first 65 sibling bookmarks', async ({ pdf }) => {
+  const id = pdf.add(
+    Array.from({ length: 70 }, (_, index) => pdfTextPage(`Body for page ${index + 1}`)),
+    Array.from({ length: 70 }, (_, index) => ({ title: `Bookmark ${index + 1}`, page: index })),
+  );
+
+  const penultimate = await pdf.request('read', { id, section: '69' });
+  expect(penultimate.ok).toBe(true);
+  expect(penultimate.text).toContain('# Bookmark 69\n\nBody for page 69');
+  expect(penultimate.text).not.toContain('Body for page 70');
+
+  const last = await pdf.request('read', { id, section: '70' });
+  expect(last.ok).toBe(true);
+  expect(last.text).toContain('# Bookmark 70\n\nBody for page 70');
 });
 
 test('keeps textless physical pages addressable with an extraction note', async ({ pdf }) => {

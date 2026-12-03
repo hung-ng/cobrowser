@@ -1,3 +1,6 @@
+import { stripUnsafeControls } from './text.js';
+import { redactEmbeddedUrls, redactUrl } from './url.js';
+
 export interface TabInfo {
   id: number;
   windowId: number;
@@ -34,12 +37,19 @@ export function filterTabs(tabs: TabInfo[], filter: TabFilter, frontWindowId?: n
     )
     .filter((tab) => !filter.active || tab.active)
     .filter((tab) => cutoff === undefined || (tab.openedAt !== undefined && tab.openedAt >= cutoff))
-    .filter((tab) => words.every((word) => `${tab.title} ${tab.url}`.toLowerCase().includes(word)))
+    .filter((tab) => {
+      if (!words.length) return true;
+      const title = redactEmbeddedUrls(stripUnsafeControls(tab.title));
+      const url = redactUrl(stripUnsafeControls(tab.url), Number.MAX_SAFE_INTEGER);
+      const searchable = `${title} ${url}`.toLowerCase();
+      return words.every((word) => searchable.includes(word));
+    })
     .sort((a, b) => {
-      if (a.openedAt !== undefined && b.openedAt !== undefined && a.openedAt !== b.openedAt)
+      if (a.openedAt !== b.openedAt) {
+        if (a.openedAt === undefined) return 1;
+        if (b.openedAt === undefined) return -1;
         return b.openedAt - a.openedAt;
-      if (a.openedAt !== undefined) return -1;
-      if (b.openedAt !== undefined) return 1;
+      }
       const access = (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0);
       return access || b.id - a.id;
     });

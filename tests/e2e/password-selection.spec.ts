@@ -4,6 +4,7 @@ import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/prom
 import { execFile, spawn } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { CobrowserClient } from '../../src/client.js';
 
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
@@ -202,7 +203,7 @@ async function check(protocol: Protocol, expected: string | undefined) {
   expect(await view()).toEqual(before);
   const frames = (await nativeFrames()).slice(nativeBefore);
   const replies = frames.filter((frame) => frame.method === 'selection');
-  expect(replies).toHaveLength(1);
+  expect(replies, `${protocol} selection status: ${result.error?.code ?? 'ok'}`).toHaveLength(1);
   if (expected === undefined) {
     expect(result).toMatchObject({ ok: false, error: { code: 'DENIED' } });
     expect(replies[0]!.message).toMatchObject({ ok: false, error: { code: 'DENIED' } });
@@ -281,8 +282,14 @@ window.selectionRoots = {light,open,closed,nested};
       async (url) => (await chrome.tabs.query({})).find((tab) => tab.url === url)!.id!,
       target.url(),
     );
+    const client = new CobrowserClient({
+      home,
+      browser: 'chromium',
+      timeoutMs: 500,
+      responseTimeoutMs: 500,
+    });
     await expect
-      .poll(async () => (await nativeFrames()).some(({ message }) => message.event === 'hello'))
+      .poll(async () => (await client.request('tabs', { limit: 1 }).catch(() => undefined))?.ok)
       .toBe(true);
   });
 
@@ -397,5 +404,27 @@ window.selectionRoots = {light,open,closed,nested};
     expect(reply).not.toHaveProperty('result');
     expect(JSON.stringify(frames)).not.toContain('SYNTHETIC-PASSWORD');
     expect(JSON.stringify(frames)).not.toContain('•');
+  });
+
+  test('keeps native selection text within its cap without splitting a character', async () => {
+    const limit = 4 * 1024 * 1024;
+    await target.evaluate((maximum) => {
+      const input = document.querySelector<HTMLTextAreaElement>('textarea[data-kind="textarea"]')!;
+      input.value = `${'a'.repeat(maximum - 2)}😀 tail`;
+      input.focus({ preventScroll: true });
+      input.select();
+    }, limit);
+    const before = await view();
+    const nativeBefore = (await nativeFrames()).length;
+    const result = await selection('socket');
+    expect(result.ok).toBe(true);
+    expect(JSON.stringify(result).length).toBeLessThanOrEqual(20_000);
+    expect(await view()).toEqual(before);
+    const reply = (await nativeFrames())
+      .slice(nativeBefore)
+      .find(({ method }) => method === 'selection');
+    const text = reply?.message.result?.text as string;
+    expect(text?.length).toBeLessThanOrEqual(limit);
+    expect(text?.slice(-2)).toBe('a…');
   });
 });

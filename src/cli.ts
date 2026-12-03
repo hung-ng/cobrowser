@@ -6,39 +6,44 @@ import { CobrowserClient, browserStatuses } from './client.js';
 import {
   MAX_CHARS,
   MAX_SCREENSHOT_CHARS,
+  MIN_SOCKET_CHARS,
   normalizeErrorCode,
   VERSION,
 } from './shared/constants.js';
-import { capContinuationText, capText } from './shared/paging.js';
-import { parseDuration as parseDurationValue } from './shared/duration.js';
-import { redactEmbeddedUrls } from './shared/url.js';
+import { hasFlag, parseMaxChars, splitCommandArgs, takeFlag } from './shared/command.js';
+import { capContinuationText, capResponse, capText } from './shared/paging.js';
+import { parseDuration } from './shared/duration.js';
+import { redactUrlLine } from './shared/url.js';
 import { runMcp } from './mcp.js';
 import { isSectionNumber } from './shared/sections.js';
-import { detectBrowsers, doctor, isSimpleBrowserName, setup, SUPPORTED_BROWSERS } from './setup.js';
+import {
+  detectBrowsers,
+  doctor,
+  isSimpleBrowserName,
+  setup,
+  SUPPORTED_BROWSERS,
+  type DoctorResult,
+} from './setup.js';
 
 let jsonRequested = false;
 let jsonMaxChars = MAX_CHARS;
-
-function takeFlag(args: string[], name: string): string | undefined {
-  const i = args.findIndex((arg) => arg === name || arg.startsWith(`${name}=`));
-  if (i < 0) return undefined;
-  const separate = args[i] === name;
-  const value = separate ? args[i + 1] : args[i].slice(name.length + 1);
-  if (!value || (separate && value.startsWith('--')))
-    throw Object.assign(new Error(`Use ${name} with a value.`), { code: 'BAD_REQUEST' });
-  args.splice(i, separate ? 2 : 1);
-  return value;
-}
 
 function ensureNoArgs(args: string[]) {
   if (args.length)
     throw Object.assign(new Error(`Unknown argument: ${args[0]}.`), { code: 'BAD_REQUEST' });
 }
-function hasFlag(args: string[], name: string): boolean {
-  const i = args.indexOf(name);
-  if (i < 0) return false;
-  args.splice(i, 1);
-  return true;
+function takeJsonString(args: string[], name: string): string | undefined {
+  const value = takeFlag(args, name);
+  if (value === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    /* Report the same error for malformed JSON and other types. */
+  }
+  if (typeof parsed !== 'string')
+    throw Object.assign(new Error(`Use ${name} with a JSON string.`), { code: 'BAD_REQUEST' });
+  return parsed;
 }
 function minimalJson(maxChars: number, array = false, ok?: boolean): string {
   const status = ok === undefined ? '' : JSON.stringify({ ok });
@@ -46,6 +51,14 @@ function minimalJson(maxChars: number, array = false, ok?: boolean): string {
   const empty = array ? '[]' : '{}';
   return empty.length <= maxChars ? empty : '0';
 }
+
+function capCliResponseText(text: string, budget: number, maxChars: number): string {
+  // The helper turns generated continuations into retry advice at its minimum cap.
+  return maxChars < MIN_SOCKET_CHARS
+    ? capText(text, budget).text
+    : capContinuationText(text, budget);
+}
+
 function jsonOutput(result: any, maxChars: number): string {
   const full = JSON.stringify(result, null, 2);
   if (full.length <= maxChars) return full;
@@ -54,31 +67,26 @@ function jsonOutput(result: any, maxChars: number): string {
   if (result?.data !== undefined) {
     const withoutData = { ...result };
     delete withoutData.data;
-    const compact = JSON.stringify(withoutData, null, 2);
+    const pretty = JSON.stringify(withoutData, null, 2);
+    if (pretty.length <= maxChars) return pretty;
+    const compact = JSON.stringify(withoutData);
     if (compact.length <= maxChars) return compact;
     result = withoutData;
   }
   const text = typeof result?.text === 'string' ? result.text : '';
   if (!text) {
-    const minimal = result?.error
-      ? { ok: false, error: { code: result.error.code, message: '' } }
-      : { ok: Boolean(result?.ok) };
-    const pretty = JSON.stringify(minimal, null, 2);
-    if (pretty.length <= maxChars) return pretty;
-    const compact = JSON.stringify(minimal);
-    return compact.length <= maxChars ? compact : minimalJson(maxChars, false, Boolean(result?.ok));
+    return maxChars < 2 ? '0' : JSON.stringify(capResponse(result, maxChars));
   }
-  const textForCap = (value: string, cap: number) => {
-    const continuation = /\n\n(next|more): (.+)$/.exec(value);
-    if (!continuation) return value.slice(0, cap);
-    return capText(value.slice(0, continuation.index), cap, continuation[2], continuation[1]).text;
-  };
   let low = 0;
   let high = text.length;
   let best = '';
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
-    const candidate = JSON.stringify({ ...result, text: textForCap(text, middle) }, null, 2);
+    const candidate = JSON.stringify(
+      { ...result, text: capCliResponseText(text, middle, maxChars) },
+      null,
+      2,
+    );
     if (candidate.length <= maxChars) {
       best = candidate;
       low = middle + 1;
@@ -88,14 +96,17 @@ function jsonOutput(result: any, maxChars: number): string {
 }
 
 function boundedJson(value: unknown, maxChars: number): string {
-  const stringify = (candidate: unknown) => JSON.stringify(candidate, null, 2);
+  const stringify = (candidate: unknown) => {
+    const pretty = JSON.stringify(candidate, null, 2);
+    return pretty.length <= maxChars ? pretty : JSON.stringify(candidate);
+  };
   const full = stringify(value);
   if (full.length <= maxChars) return full;
   if (Array.isArray(value)) {
     const items: unknown[] = [];
     for (const item of value) {
       const candidate = [...items, item];
-      if (stringify(candidate).length > maxChars) break;
+      if (JSON.stringify(candidate).length > maxChars) break;
       items.push(item);
     }
     const empty = stringify(items);
@@ -108,15 +119,17 @@ function boundedJson(value: unknown, maxChars: number): string {
       const kept: unknown[] = [];
       for (const entry of item) {
         const candidate = { ...reduced, [key]: [...kept, entry] };
-        if (stringify(candidate).length > maxChars) break;
+        if (JSON.stringify(candidate).length > maxChars) break;
         kept.push(entry);
       }
       reduced[key] = kept;
     }
-    if (stringify(reduced).length <= maxChars) return stringify(reduced);
+    const formatted = stringify(reduced);
+    if (formatted.length <= maxChars) return formatted;
     for (const key of Object.keys(reduced).reverse()) {
       delete reduced[key];
-      if (stringify(reduced).length <= maxChars) return stringify(reduced);
+      const output = stringify(reduced);
+      if (output.length <= maxChars) return output;
     }
     return stringify({}).length <= maxChars
       ? stringify({})
@@ -130,6 +143,21 @@ function boundedJson(value: unknown, maxChars: number): string {
   }
   const empty = stringify(null);
   return empty.length <= maxChars ? empty : '0';
+}
+
+function doctorLines(result: DoctorResult, json: boolean, maxChars: number): string[] {
+  const fits = (lines: string[]) =>
+    (json ? JSON.stringify({ ...result, lines }).length : lines.join('\n').length) <= maxChars;
+  if (result.ok || fits(result.lines)) return result.lines;
+
+  const isRepair = (line: string) => line.startsWith('fix ');
+  const repairs = result.lines.filter(isRepair);
+  const kept: string[] = [];
+  for (const line of repairs) if (fits([...kept, line])) kept.push(line);
+  if (!kept.length) return result.lines;
+
+  for (const line of result.lines) if (!isRepair(line) && fits([...kept, line])) kept.push(line);
+  return kept;
 }
 
 function safeTerminalText(value: string): string {
@@ -147,7 +175,7 @@ function print(result: any, json: boolean, maxChars = MAX_CHARS) {
     process.stdout.write(output.length < maxChars ? `${output}\n` : output);
     if (!result.ok) process.exitCode = 1;
   } else if (result.ok) {
-    const output = capContinuationText(safeTerminalText(result.text || ''), maxChars);
+    const output = capCliResponseText(safeTerminalText(result.text || ''), maxChars, maxChars);
     process.stdout.write(output.length < maxChars ? `${output}\n` : output);
   } else
     throw Object.assign(new Error(result.error?.message || 'The request failed. Try again.'), {
@@ -172,10 +200,9 @@ Use -- before positional arguments that start with --.
 `;
 
 async function main() {
-  const args = process.argv.slice(2);
-  const optionEnd = args.indexOf('--');
-  const literal = optionEnd < 0 ? [] : args.splice(optionEnd).slice(1);
-  const json = hasFlag(args, '--json');
+  const { args: commandArgs, literal } = splitCommandArgs(process.argv.slice(2));
+  const args = commandArgs.filter((arg) => arg !== '--json');
+  const json = args.length !== commandArgs.length;
   jsonRequested = json;
   const help = hasFlag(args, '--help');
   const version = hasFlag(args, '--version');
@@ -268,20 +295,21 @@ async function main() {
   if (command === 'doctor') {
     ensureNoArgs(args);
     const result = await doctor();
+    const lines = doctorLines(result, json, outputMaxChars);
     if (json) {
-      const output = boundedJson(result, maxCharsValue ?? MAX_CHARS);
-      process.stdout.write(output.length < (maxCharsValue ?? MAX_CHARS) ? `${output}\n` : output);
-    } else writeBoundedText(result.lines.join('\n'), maxCharsValue ?? MAX_CHARS);
+      const output = boundedJson({ ...result, lines }, outputMaxChars);
+      process.stdout.write(output.length < outputMaxChars ? `${output}\n` : output);
+    } else writeBoundedText(lines.join('\n'), outputMaxChars);
     if (!result.ok) process.exitCode = 1;
     return;
   }
   if (command === 'tabs') {
-    const body: Record<string, unknown> = {};
+    const body: Record<string, unknown> = json ? {} : { textOnly: true };
     body.match = takeFlag(args, '--match');
     const since = takeFlag(args, '--since');
     if (since) {
+      validateDuration(since);
       body.since = since;
-      body.sinceMs = parseDuration(since);
     }
     const window = takeFlag(args, '--window');
     if (window) {
@@ -296,7 +324,7 @@ async function main() {
     if (limit !== undefined) body.limit = parseIntegerFlag(limit, '--limit');
     const offset = takeFlag(args, '--offset');
     if (offset !== undefined) body.offset = parseIntegerFlag(offset, '--offset', 0);
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs(args);
     print(
       await new CobrowserClient({ browser }).request('tabs', body),
@@ -326,7 +354,7 @@ async function main() {
     if (pageSize !== undefined) body.pageSize = parseIntegerFlag(pageSize, '--page-size');
     if (hasFlag(args, '--full')) body.full = true;
     if (hasFlag(args, '--links')) body.links = true;
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs(args);
     print(
       await new CobrowserClient({ browser }).request('read', body),
@@ -336,15 +364,18 @@ async function main() {
     return;
   }
   if (command === 'find') {
+    const jsonQuery = takeJsonString(args, '--query-json');
     const id = Number(args.shift() ?? literal.shift());
     const unknown = args.find((value) => value.startsWith('--'));
     if (unknown)
       throw Object.assign(new Error(`Unknown argument: ${unknown}.`), { code: 'BAD_REQUEST' });
-    const query = [...args, ...literal].join(' ').trim();
+    const words = [...args, ...literal];
+    if (jsonQuery !== undefined) ensureNoArgs(words);
+    const query = (jsonQuery ?? words.join(' ')).trim();
     if (!Number.isSafeInteger(id) || !query)
       throw Object.assign(new Error('Usage: cobrowser find <id> "text".'), { code: 'BAD_REQUEST' });
     const body: Record<string, unknown> = { id, query };
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     print(
       await new CobrowserClient({ browser }).request('find', body),
       json,
@@ -356,17 +387,19 @@ async function main() {
     const html = hasFlag(args, '--html');
     const offset = takeFlag(args, '--offset');
     const limit = takeFlag(args, '--limit');
+    const jsonSelector = takeJsonString(args, '--selector-json');
     const id = Number(args.shift() ?? literal.shift());
-    const selector = args.shift() ?? literal.shift();
+    const selector = jsonSelector ?? args.shift() ?? literal.shift();
     if (!Number.isSafeInteger(id) || !selector)
       throw Object.assign(new Error('Usage: cobrowser query <id> "css selector".'), {
         code: 'BAD_REQUEST',
       });
     const body: Record<string, unknown> = { id, selector };
+    if (!json) body.textOnly = true;
     if (html) body.html = true;
     if (offset !== undefined) body.offset = parseIntegerFlag(offset, '--offset', 0);
     if (limit !== undefined) body.limit = parseIntegerFlag(limit, '--limit');
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs([...args, ...literal]);
     print(
       await new CobrowserClient({ browser }).request('query', body),
@@ -388,7 +421,7 @@ async function main() {
         throw Object.assign(new Error('Usage: cobrowser selection [id].'), { code: 'BAD_REQUEST' });
       body.id = id;
     }
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs([...args, ...literal]);
     print(
       await new CobrowserClient({ browser }).request('selection', body),
@@ -406,15 +439,33 @@ async function main() {
     }
     body.maxChars = MAX_SCREENSHOT_CHARS;
     ensureNoArgs(args);
+    const target = out || path.join(os.tmpdir(), `cobrowser-${randomUUID()}.png`);
+    const saved = { ok: true, text: target };
+    if (!json && safeTerminalText(target) !== target)
+      throw Object.assign(new Error('Use --json to return the screenshot path.'), {
+        code: 'BAD_REQUEST',
+      });
+    const requiredCap = json ? JSON.stringify(saved).length : target.length;
+    if (requiredCap > outputMaxChars) {
+      const code = 'BAD_REQUEST';
+      const hint = `--max-chars ${requiredCap}`;
+      const hintLength = json
+        ? JSON.stringify({ ok: false, error: { code, message: hint } }).length
+        : `${code}: ${hint}`.length;
+      const message =
+        hintLength <= outputMaxChars
+          ? `${hint} is needed to return the screenshot path.`
+          : 'The screenshot path exceeds the character cap.';
+      throw Object.assign(new Error(message), { code });
+    }
     const result = await new CobrowserClient({ browser }).request('screenshot', body);
-    if (!result.ok) return print(result, json, maxCharsValue ?? MAX_CHARS);
+    if (!result.ok) return print(result, json, outputMaxChars);
     const dataUrl = result.data?.dataUrl;
     const match = typeof dataUrl === 'string' && /^data:image\/png;base64,(.+)$/.exec(dataUrl);
     if (!match)
       throw Object.assign(new Error('The browser returned no PNG screenshot.'), {
         code: 'UNREADABLE',
       });
-    const target = out || path.join(os.tmpdir(), `cobrowser-${randomUUID()}.png`);
     try {
       await fsp.writeFile(target, Buffer.from(match[1], 'base64'));
       await fsp.chmod(target, 0o600);
@@ -426,8 +477,7 @@ async function main() {
     if (json) {
       print(
         {
-          ok: true,
-          text: target,
+          ...saved,
           data: {
             path: target,
             windowId: result.data.windowId,
@@ -436,18 +486,18 @@ async function main() {
           },
         },
         true,
-        maxCharsValue ?? MAX_CHARS,
+        outputMaxChars,
       );
       return;
     }
-    writeBoundedText(target, maxCharsValue ?? MAX_CHARS);
+    writeBoundedText(target, outputMaxChars);
     return;
   }
   if (command === 'log') {
     const limit = takeFlag(args, '--limit');
     const body: Record<string, unknown> = {};
     if (limit !== undefined) body.limit = parseIntegerFlag(limit, '--limit');
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs(args);
     print(
       await new CobrowserClient({ browser }).request('log', body),
@@ -463,24 +513,15 @@ async function main() {
     { code: 'BAD_REQUEST' },
   );
 }
-function parseDuration(value: string): number {
+function validateDuration(value: string): void {
   try {
-    return parseDurationValue(value);
+    parseDuration(value);
   } catch (error) {
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
       code: 'BAD_REQUEST',
     });
   }
 }
-function parseMaxChars(value: string): number {
-  const result = Number(value);
-  if (!Number.isSafeInteger(result) || result < 1)
-    throw Object.assign(new Error('Use a positive character limit such as 20000.'), {
-      code: 'BAD_REQUEST',
-    });
-  return result;
-}
-
 function parseIntegerFlag(value: string, name: string, minimum = 1): number {
   const result = Number(value);
   if (!Number.isSafeInteger(result) || result < minimum)
@@ -491,12 +532,7 @@ function parseIntegerFlag(value: string, name: string, minimum = 1): number {
 }
 main().catch((error: any) => {
   const code = normalizeErrorCode(error?.code);
-  const message = redactEmbeddedUrls(
-    String(error?.message || 'The command failed.')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim(),
-  ).slice(0, 500);
+  const message = redactUrlLine(error?.message || 'The command failed.').slice(0, 500);
   if (jsonRequested) {
     const output = jsonOutput({ ok: false, error: { code, message } }, jsonMaxChars);
     process.stdout.write(output.length < jsonMaxChars ? `${output}\n` : output);

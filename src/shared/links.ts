@@ -1,6 +1,6 @@
-import { inlineCodeEnds, markdownLines } from './markdown.js';
+import { htmlTags, inlineCodeEnds, markdownBlocks } from './markdown.js';
 
-function inlineLinks(text: string): string {
+export function plainInlineLinks(text: string): string {
   const codeEnds = inlineCodeEnds(text);
   const brackets = new Map<number, number>();
   const stack: number[] = [];
@@ -79,15 +79,39 @@ function destinationEnd(text: string, start: number, budget: { left: number }): 
   return text[index] === ')' ? index + 1 : undefined;
 }
 
+function stripHtmlLinkTargets(html: string): string {
+  const href = /"[^"]*"|'[^']*'|(\s+href(?=[\s=/>])(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+))?)/gi;
+  const parts: string[] = [];
+  let copied = 0;
+  for (const tag of htmlTags(html)) {
+    if (tag.name !== 'a' || tag.closing) continue;
+    parts.push(
+      html.slice(copied, tag.start),
+      html.slice(tag.start, tag.end).replace(href, (match, target) => (target ? '' : match)),
+    );
+    copied = tag.end;
+  }
+  parts.push(html.slice(copied));
+  return parts.join('');
+}
+
 export function plainLinks(markdown: string): string {
   const parts: string[] = [];
   let prose = '';
   const flush = () => {
-    if (prose) parts.push(inlineLinks(prose));
+    if (prose) {
+      const rendered = plainInlineLinks(prose);
+      if (rendered.trim() || !prose.trim()) parts.push(rendered);
+    }
     prose = '';
   };
-  for (const line of markdownLines(markdown)) {
-    if (line.kind !== 'prose') {
+  for (const line of markdownBlocks(markdown)) {
+    if (line.kind === 'html-table') {
+      flush();
+      parts.push(stripHtmlLinkTargets(line.raw));
+      prose = line.suffix;
+      if (!prose.trim()) flush();
+    } else if (line.kind !== 'prose') {
       flush();
       parts.push(line.raw);
     } else {
