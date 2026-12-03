@@ -20,6 +20,7 @@ import {
   MAX_CHARS,
   MAX_GUARD_URL_CHARS,
   MAX_SCREENSHOT_CHARS,
+  NATIVE_READ_TIMEOUT_MS,
   normalizeErrorCode,
   PROTOCOL_VERSION,
   READ_LOG_LOCK_NAME,
@@ -1295,7 +1296,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   snapshot = (await extensionRequest(
                     'read',
                     { id },
-                    20_000,
+                    NATIVE_READ_TIMEOUT_MS,
                   )) as LoadedSnapshot['snapshot'];
                   requireDocumentEpoch(snapshot.documentEpoch);
                 } finally {

@@ -88,8 +88,8 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
       const code = node.firstChild?.nodeName === 'CODE' ? node.firstElementChild : null;
       const language = code?.getAttribute('class')?.match(/language-(\S+)/)?.[1] ?? '';
       let source = code ?? node;
-      if (!code && node.querySelector('br')) {
-        source = node.cloneNode(true) as typeof node;
+      if (source.querySelector('br')) {
+        source = source.cloneNode(true) as typeof source;
         for (const lineBreak of Array.from(source.querySelectorAll('br')))
           lineBreak.replaceWith('\n');
       }

@@ -5,6 +5,8 @@ import {
   NATIVE_HOST,
   normalizeErrorCode,
   PROTOCOL_VERSION,
+  SPECIAL_FETCH_TIMEOUT_MS,
+  TAB_LOAD_TIMEOUT_MS,
   VERSION,
 } from '../shared/constants.js';
 import { googleExportUrl, specialKind } from '../shared/special.js';
@@ -693,7 +695,7 @@ function waitForLoaded(tabId: number, reload: boolean): Promise<void> {
           code: 'TIMEOUT',
         }),
       );
-    }, 15_000);
+    }, TAB_LOAD_TIMEOUT_MS);
     const listener = (changedId: number, changeInfo: { status?: string }) => {
       if (changedId === tabId && changeInfo.status === 'complete') {
         loaded = true;
@@ -749,7 +751,6 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 const MAX_SPECIAL_TEXT_BYTES = 32 * 1024 * 1024;
 const MAX_SPECIAL_FRAME_BYTES = 48 * 1024 * 1024;
-const SPECIAL_FETCH_TIMEOUT_MS = 15_000;
 const HTML_EXPORT_TYPES = ['text/html', 'application/xhtml+xml'];
 const MAX_SELECTION_CHARS = 4 * 1024 * 1024;
 const MAX_QUERY_VALUE_CHARS = 50_000;

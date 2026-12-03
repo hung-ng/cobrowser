@@ -3,7 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeErrorCode } from './shared/constants.js';
+import { normalizeErrorCode, READ_RESPONSE_TIMEOUT_MS } from './shared/constants.js';
 import { redactEmbeddedUrls } from './shared/url.js';
 
 export interface ClientOptions {
@@ -35,6 +35,7 @@ export const BROWSER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_CLIENT_REQUEST_BYTES = 1_000_000;
 const MAX_CLIENT_RESPONSE_BYTES = 80 * 1024 * 1024;
 const MAX_TIMER_MS = 2_147_483_647;
+const DEFAULT_RESPONSE_TIMEOUT_MS = 30_000;
 
 export function serializeClientRequest(value: unknown): string {
   let serialized: string | undefined;
@@ -335,13 +336,18 @@ export class CobrowserClient {
   private readonly browser?: string;
   private readonly agent: string;
   private readonly connectTimeoutMs: number;
-  private readonly responseTimeoutMs: number;
+  private readonly responseTimeoutMs?: number;
   constructor(options: ClientOptions = {}) {
     this.home = path.resolve(options.home || cobrowserHome());
     this.browser = options.browser === undefined ? undefined : validateBrowserName(options.browser);
     this.agent = cleanAgent(options.agent || process.env.COBROWSER_AGENT || guessAgent());
     this.connectTimeoutMs = timeoutValue(options.timeoutMs, 2_000, 'timeoutMs');
-    this.responseTimeoutMs = timeoutValue(options.responseTimeoutMs, 30_000, 'responseTimeoutMs');
+    if (options.responseTimeoutMs !== undefined)
+      this.responseTimeoutMs = timeoutValue(
+        options.responseTimeoutMs,
+        DEFAULT_RESPONSE_TIMEOUT_MS,
+        'responseTimeoutMs',
+      );
   }
   private async socketPath(): Promise<string> {
     const browsers = this.browser ? [this.browser] : await liveBrowsers(this.home);
@@ -375,6 +381,11 @@ export class CobrowserClient {
     const serializedBody = serializeClientRequest(body);
     const socketPath = await this.socketPath();
     if (signal?.aborted) throw cancelledRequest();
+    const responseTimeoutMs =
+      this.responseTimeoutMs ??
+      (command === 'read' || command === 'find'
+        ? READ_RESPONSE_TIMEOUT_MS
+        : DEFAULT_RESPONSE_TIMEOUT_MS);
     return new Promise((resolve, reject) => {
       let connectTimer: NodeJS.Timeout | undefined;
       let responseTimer: NodeJS.Timeout | undefined;
@@ -445,8 +456,8 @@ export class CobrowserClient {
         const connectedOnce = () => {
           if (connectTimer) clearTimeout(connectTimer);
           connectTimer = undefined;
-          responseTimer = setTimeout(() => request.destroy(timeoutError()), this.responseTimeoutMs);
-          request.setTimeout(this.responseTimeoutMs, () => {
+          responseTimer = setTimeout(() => request.destroy(timeoutError()), responseTimeoutMs);
+          request.setTimeout(responseTimeoutMs, () => {
             request.destroy(timeoutError());
           });
         };

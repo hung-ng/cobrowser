@@ -55,6 +55,10 @@ const quoteFixtures = {
 };
 const fixtures: Record<string, string> = {
   code: `<h1>Code sample</h1><pre><code>${code}</code></pre>${ordinary}`,
+  codeBreaks:
+    '<h1>Code lines</h1><pre><code class="language-js"><span>const limit = 8;</span>' +
+    '<br><br><span>return limit;</span><br>  ```<br>[example](/sample)</code></pre>' +
+    '<h2>After the example</h2><p>Later text.</p>',
   images:
     '<h1>Image examples</h1><p><img alt="Release diagram" src="/release(2026).png"></p>' +
     '<p><img alt="Planning [2026] chart" src="/planning.png"><img alt="" src="/empty.png"></p>' +
@@ -554,6 +558,37 @@ test.describe('extraction correctness', () => {
         const result = await call(seam, 'read', { id: ids.code, full: true, links });
         expect(result.ok).toBe(true);
         expect(body(result.text)).toContain(`\n${code}\n`);
+      }
+    });
+
+    test(`${seam} preserves HTML line breaks in language-marked code`, async () => {
+      const id = ids.codeBreaks;
+      const expected = [
+        '# Code lines',
+        '',
+        '````js',
+        'const limit = 8;',
+        '',
+        'return limit;',
+        '  ```',
+        '[example](/sample)',
+        '````',
+        '',
+        '## After the example',
+        '',
+        'Later text.',
+      ].join('\n');
+      for (const links of [false, true]) {
+        const read = await call(seam, 'read', { id, links });
+        expect(body(read.text)).toBe(expected);
+      }
+      for (const [line, section] of [
+        ['return limit;', '1'],
+        ['[example](/sample)', '1'],
+        ['After the example', '1.1'],
+      ]) {
+        const found = await call(seam, 'find', { id, query: line });
+        expect(found.data.matches).toEqual([{ line, section }]);
       }
     });
 

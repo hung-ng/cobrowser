@@ -16,6 +16,7 @@ import { existsSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
@@ -37,6 +38,7 @@ let context: BrowserContext;
 let home = '';
 let userData = '';
 let cacheVersion = 1;
+let slowPdfFetches = 0;
 const reloadCloseRequests = new Map<string, number>();
 let delayedRequests = 0;
 let delayedRelease: (() => void) | undefined;
@@ -274,8 +276,13 @@ test.describe.serial('core loop', () => {
         );
         return;
       }
-      if (pathname === '/paper.pdf') {
+      if (pathname === '/paper.pdf' || pathname === '/slow.pdf') {
         response.setHeader('content-type', 'application/pdf');
+        if (pathname === '/slow.pdf' && request.headers.accept?.includes('application/x-')) {
+          slowPdfFetches++;
+          response.flushHeaders();
+          return;
+        }
         response.end(
           '%PDF-1.4\n1 0 obj\n<<>>\nendobj\nstream\nBT (Hello PDF) Tj ET\nendstream\n%%EOF',
         );
@@ -297,11 +304,6 @@ test.describe.serial('core loop', () => {
             '9 0 obj\n<< /Title (Chapter two) /Parent 6 0 R /Dest [4 0 R /Fit] >>\nendobj',
           ].join('\n'),
         );
-        return;
-      }
-      if (pathname === '/slow.pdf') {
-        response.setHeader('content-type', 'application/pdf');
-        response.flushHeaders();
         return;
       }
       if (pathname === '/stall') {
@@ -2799,15 +2801,100 @@ test.describe.serial('core loop', () => {
     expect(secondPage.stdout).toContain('Second page');
   });
 
+  test('allows a slow tab load followed by a slow document export', async () => {
+    test.setTimeout(40_000);
+    const base = 'https://docs.google.com/document/d/slow-valid-export';
+    const loadingSource = `${base}/loading.png`;
+    const routes = `${base}/**`;
+    const text = 'Export after a slow load';
+    const controller = new AbortController();
+    let finishLoad: (() => void) | undefined;
+    let exportRequests = 0;
+    await context.route(routes, async (route) => {
+      const target = new URL(route.request().url());
+      if (target.pathname.endsWith('/loading.png')) {
+        await new Promise<void>((resolve) => (finishLoad = resolve));
+        if (controller.signal.aborted) return route.abort().catch(() => undefined);
+        await route.fulfill({ status: 204 });
+      } else if (target.pathname.endsWith('/export')) {
+        exportRequests++;
+        await delay(11_250, undefined, { signal: controller.signal }).catch(() => undefined);
+        if (controller.signal.aborted) return route.abort().catch(() => undefined);
+        await route.fulfill({ contentType: 'text/markdown', body: `# Fixture\n\n${text}.` });
+      } else {
+        await route.fulfill({
+          contentType: 'text/html',
+          body: article('Slow export fixture', `<img src="${loadingSource}">`),
+        });
+      }
+    });
+    const page = await context.newPage();
+    try {
+      await page.goto(`${base}/edit`, { waitUntil: 'commit' });
+      await expect.poll(() => Boolean(finishLoad)).toBe(true);
+      const tab = await (
+        await worker()
+      ).evaluate(async (href) => {
+        const [tab] = await chrome.tabs.query({ url: href });
+        return { id: tab?.id, status: tab?.status };
+      }, page.url());
+      expect(tab).toMatchObject({ id: expect.any(Number), status: 'loading' });
+      const before = await invariant();
+      const pending = Promise.allSettled([
+        cli('--browser', 'chromium', 'read', String(tab.id)),
+        helperRequest('read', { id: tab.id }),
+        mcp({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'find_in_tab', arguments: { id: tab.id, query: text } },
+        }),
+      ]);
+      await delay(11_250);
+      finishLoad?.();
+      const [cliResult, socketResult, mcpResult] = await pending;
+      expect
+        .soft(cliResult)
+        .toMatchObject({ status: 'fulfilled', value: { stdout: expect.stringContaining(text) } });
+      expect.soft(socketResult).toMatchObject({
+        status: 'fulfilled',
+        value: { ok: true, text: expect.stringContaining(text) },
+      });
+      expect.soft(mcpResult).toMatchObject({
+        status: 'fulfilled',
+        value: [{ result: { content: [{ text: expect.stringContaining(text) }] } }],
+      });
+      expect(exportRequests).toBe(1);
+      expectInvariantUnchanged(before, await invariant());
+    } finally {
+      controller.abort();
+      finishLoad?.();
+      await page.close();
+      await context.unroute(routes);
+    }
+  });
+
   test('times out a stalled special-document fetch', async () => {
     const page = await context.newPage();
     try {
-      await page.goto(url('article.test', '/slow.pdf'), { waitUntil: 'commit' });
+      await page.goto(url('article.test', '/slow.pdf'));
       const tabs = await command('--browser', 'chromium', 'tabs', '--match', 'slow');
       const id = tabs.stdout.match(/(\d+)\s+[* ]?\s*[z ]?\s+article\.test/)?.[1];
       expect(id).toBeTruthy();
+      await expect
+        .poll(async () =>
+          (await worker()).evaluate(
+            async (tabId) => (await chrome.tabs.get(tabId)).status,
+            Number(id),
+          ),
+        )
+        .toBe('complete');
+      const previous = slowPdfFetches;
       const started = Date.now();
-      const error = await failedCommand('--browser', 'chromium', 'read', id!);
+      const pending = failedCommand('--browser', 'chromium', 'read', id!);
+      void pending.catch(() => undefined);
+      await expect.poll(() => slowPdfFetches).toBeGreaterThan(previous);
+      const error = await pending;
       expect(Date.now() - started).toBeLessThan(20_000);
       expect(error.stderr).toContain('UNREADABLE');
     } finally {
