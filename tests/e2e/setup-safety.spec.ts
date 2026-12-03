@@ -642,7 +642,7 @@ test('setup and clients use the short physical root for an overlong alias', asyn
     expect(manifest.path).toBe(path.join(install.home, 'hosts/original'));
 
     const socketPath = path.join(install.home, 'run/original.sock');
-    await mkdir(path.dirname(socketPath));
+    await mkdir(path.dirname(socketPath), { mode: 0o700 });
     const server = createServer((request, response) => {
       request.resume();
       request.on('end', () => {
@@ -750,6 +750,27 @@ test('doctor asks for a browser when the install owns no native hosts', async ()
         'fix run cobrowser setup --browser <browser> to restore the extension files',
       ]),
     );
+  });
+});
+
+test('setup leaves a helper run directory owned by another user alone', async () => {
+  await withInstall(async (install) => {
+    const directory = path.join(install.home, 'run');
+    await mkdir(directory);
+    await chmod(directory, 0o750);
+    const otherOwner = await preload(
+      install.root,
+      `const lstat = fs.lstat;
+fs.lstat = async (file, ...args) => {
+  const result = await lstat(file, ...args);
+  if (file === ${JSON.stringify(directory)}) result.uid = process.geteuid() + 1;
+  return result;
+};`,
+    );
+    const setup = await install.run(['setup', '--browser', 'original'], { preload: otherOwner });
+    expect(setup.code, setup.stderr).toBe(0);
+    expect(setup.stdout).toContain('Could not prepare the helper run directory');
+    expect((await lstat(directory)).mode & 0o777).toBe(0o750);
   });
 });
 

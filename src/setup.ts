@@ -25,6 +25,7 @@ import { extensionBuildRevision } from './shared/extension-build.js';
 
 const SKILL_MARKER = '.cobrowser-managed';
 const SKILL_MARKER_CONTENT = 'cobrowser\n';
+const RUN_DIRECTORY_MODE = 0o700;
 export const SUPPORTED_BROWSERS = [
   'arc',
   'chrome',
@@ -644,13 +645,15 @@ async function installSetup(
   messages.unshift(`runtime installed at ${runtime}`);
   await installSkill(messages);
   for (const browser of browsers) messages.push(`${browser} native host installed`);
-  const revision = extensionBuildRevision(extension);
-  for (const browser of browsers) {
-    const status = !reloadExtension && revision ? await helperStatus(root, browser) : undefined;
-    const needsReload =
-      reloadExtension || !status?.connected || status.extensionRevision !== revision;
-    if (await restartHelper(root, browser, needsReload))
-      messages.push(`${browser} helper restart requested`);
+  if (await prepareRunDirectory(path.join(root, 'run'), messages)) {
+    const revision = extensionBuildRevision(extension);
+    for (const browser of browsers) {
+      const status = !reloadExtension && revision ? await helperStatus(root, browser) : undefined;
+      const needsReload =
+        reloadExtension || !status?.connected || status.extensionRevision !== revision;
+      if (await restartHelper(root, browser, needsReload))
+        messages.push(`${browser} helper restart requested`);
+    }
   }
   await registerMcp('claude', runtime, messages);
   await registerMcp('codex', runtime, messages);
@@ -683,6 +686,36 @@ async function copyToClipboard(value: string): Promise<boolean> {
     child.once('error', () => resolve(false));
     child.stdin?.end(`${value}\n`);
   });
+}
+
+type RunDirectoryState = 'absent' | 'ready' | 'permissions' | 'invalid';
+
+async function inspectRunDirectory(directory: string): Promise<RunDirectoryState> {
+  const entry = await fsp.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!entry) return 'absent';
+  const linked = entry.isSymbolicLink();
+  const stat = linked ? await fsp.stat(directory).catch(() => undefined) : entry;
+  if (!stat?.isDirectory() || stat.uid !== process.geteuid?.()) return 'invalid';
+  if ((stat.mode & 0o7777) === RUN_DIRECTORY_MODE) return 'ready';
+  // An existing alias can be used when its target is already safe to use.
+  return linked ? 'invalid' : 'permissions';
+}
+
+async function prepareRunDirectory(directory: string, messages: string[]): Promise<boolean> {
+  try {
+    const state = await inspectRunDirectory(directory);
+    if (state === 'permissions') await fsp.chmod(directory, RUN_DIRECTORY_MODE);
+    if (state !== 'invalid') return state !== 'absent';
+  } catch {
+    /* A failed inspection or repair also leaves restarts unavailable. */
+  }
+  messages.push(
+    `Could not prepare the helper run directory at ${directory}, so check its ownership and permissions and run setup again.`,
+  );
+  return false;
 }
 
 async function restartHelper(
@@ -1026,9 +1059,21 @@ export async function doctor(): Promise<DoctorResult> {
     : undefined;
   const run = path.join(root, 'run');
   try {
-    const sockets = (await fsp.readdir(run)).filter(
-      (file) => file.endsWith('.sock') && isSimpleBrowserName(file.slice(0, -5)),
-    );
+    const state = await inspectRunDirectory(run);
+    if (state === 'invalid') {
+      lines.push(`fix use a directory you own with permissions 700 at ${run} for browser helpers`);
+      return { ok: false, lines };
+    }
+    if (state === 'permissions') {
+      lines.push(`fix run ${setupCommand} to restore the helper run directory permissions to 700`);
+      return { ok: false, lines };
+    }
+    const sockets =
+      state === 'absent'
+        ? []
+        : (await fsp.readdir(run)).filter(
+            (file) => file.endsWith('.sock') && isSimpleBrowserName(file.slice(0, -5)),
+          );
     if (!sockets.length) lines.push('info no helper is running, open a configured browser');
     else {
       for (const socket of sockets) {
@@ -1065,8 +1110,13 @@ export async function doctor(): Promise<DoctorResult> {
         } else lines.push(`ok ${browser} helper and extension are connected`);
       }
     }
-  } catch {
-    lines.push('info no helper is running, open a configured browser');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      lines.push('info no helper is running, open a configured browser');
+    else {
+      lines.push(`fix check access to the helper run directory at ${run}`);
+      ok = false;
+    }
   }
   return { ok, lines };
 }

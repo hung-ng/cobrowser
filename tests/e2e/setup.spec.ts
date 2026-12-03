@@ -1,7 +1,17 @@
 import { test, expect } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -239,10 +249,75 @@ test('setup rejects shared native-host directories before changing working regis
   });
 });
 
+test('setup restores access to an owned helper run directory', async () => {
+  await withInstall(async ({ home, hosts, run }) => {
+    expect((await run('setup', '--browser', 'chrome', '--native-hosts-dir', hosts)).code).toBe(0);
+    const directory = path.join(home, 'run');
+    await mkdir(directory, { mode: 0o700 });
+    const socket = path.join(directory, 'chrome.sock');
+    const worker = await readFile(path.join(home, 'extension/service-worker.js'), 'utf8');
+    const extensionRevision = /^\/\/ cobrowser-extension-build: ([a-f0-9]{64})\n/.exec(worker)?.[1];
+    const version = (await run('--version')).stdout.trim();
+    const restarts: unknown[] = [];
+    const server = createServer((request, response) => {
+      let body = '';
+      request.on('data', (chunk) => (body += String(chunk)));
+      request.on('end', () => {
+        if (request.url === '/v1/restart') restarts.push(JSON.parse(body));
+        const payload =
+          request.url === '/v1/status'
+            ? { ok: true, data: { connected: true, version, protocol: 1, extensionRevision } }
+            : { ok: true, text: 'Fixture tabs.' };
+        response.end(JSON.stringify(payload));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+    try {
+      await chmod(socket, 0o600);
+      await chmod(directory, 0);
+      const broken = await run('doctor', '--json');
+      expect(broken.code, broken.stdout).toBe(1);
+      expect(broken.stdout).toContain(
+        'cobrowser setup --browser chrome to restore the helper run directory permissions to 700',
+      );
+      expect(broken.stdout).not.toContain('no helper is running');
+
+      const repair = await run('setup', '--browser', 'chrome');
+      expect(repair.code, repair.stderr).toBe(0);
+      expect((await stat(directory)).mode & 0o777).toBe(0o700);
+      expect(restarts).toEqual([{ reloadExtension: false }]);
+      expect((await run('tabs', '--browser', 'chrome')).stdout).toContain('Fixture tabs.');
+      expect((await run('doctor', '--json')).code).toBe(0);
+    } finally {
+      await chmod(directory, 0o700);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+test('setup leaves the permissions of a linked helper run directory alone', async () => {
+  await withInstall(async ({ root, home, hosts, run }) => {
+    expect((await run('setup', '--browser', 'chrome', '--native-hosts-dir', hosts)).code).toBe(0);
+    const target = path.join(root, 'private run directory');
+    await mkdir(target, { mode: 0o700 });
+    await symlink(target, path.join(home, 'run'), 'dir');
+    expect((await run('doctor', '--json')).code).toBe(0);
+
+    await chmod(target, 0o750);
+    const setup = await run('setup', '--browser', 'chrome');
+    expect(setup.code, setup.stderr).toBe(0);
+    expect(setup.stdout).toContain('Could not prepare the helper run directory');
+    expect((await stat(target)).mode & 0o777).toBe(0o750);
+    const broken = await run('doctor', '--json');
+    expect(broken.code, broken.stdout).toBe(1);
+    expect(broken.stdout).toContain('use a directory you own with permissions 700');
+  });
+});
+
 test('doctor flags a stale extension and setup reloads it while restarting the helper', async () => {
   await withInstall(async ({ home, hosts, run }) => {
     expect((await run('setup', '--browser', 'chrome', '--native-hosts-dir', hosts)).code).toBe(0);
-    await mkdir(path.join(home, 'run'));
+    await mkdir(path.join(home, 'run'), { mode: 0o700 });
     const restarts: unknown[] = [];
     const revision = /^\/\/ cobrowser-extension-build: ([a-f0-9]{64})\n/.exec(
       await readFile(path.join(home, 'extension/service-worker.js'), 'utf8'),

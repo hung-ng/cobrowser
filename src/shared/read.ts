@@ -95,6 +95,11 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     filter: (node) =>
       node.nodeName === 'TABLE' &&
       (Boolean(node.querySelector(`br, ${LINK_BLOCKS}, img[alt*="|"]`)) ||
+        Array.from(
+          node.querySelectorAll<HTMLTableCellElement>(
+            'td[rowspan], th[rowspan], td[colspan], th[colspan]',
+          ),
+        ).some((cell) => cell.rowSpan !== 1 || cell.colSpan !== 1) ||
         Boolean(node.textContent?.includes('|')) ||
         Array.from(node.querySelectorAll('a[href]')).some((link) =>
           /[|\r\n]/.test(`${link.getAttribute('href')}${link.getAttribute('title') ?? ''}`),

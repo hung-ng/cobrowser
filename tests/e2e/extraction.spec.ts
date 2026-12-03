@@ -76,6 +76,15 @@ const fixtures: Record<string, string> = {
     '<h1>Linked table</h1><blockquote><a href="https://example.test/wrapped-source">\n' +
     '<table><tr><td>Wrapped source</td><td><img alt="Diagram" src="/wrapped.png"></td></tr></table>\n' +
     '</a></blockquote>',
+  mergedTables:
+    '<h1>Financial summary</h1>' +
+    '<table><thead><tr><th>Region</th><th>Revenue</th><th>Expenses</th></tr></thead>' +
+    '<tbody><tr><td rowspan="2">North</td><td><a href="https://example.test/revenue-source">$40</a></td><td>$30</td></tr>' +
+    '<tr><td>$55</td><td>$37</td></tr></tbody></table>' +
+    '<table><thead><tr><th>Region</th><th colspan="2">Transfers</th></tr></thead>' +
+    '<tbody><tr><td>South</td><td>$70</td><td>$90</td></tr></tbody></table>' +
+    '<table><thead><tr><th>Adjustment</th><th>Amount</th></tr></thead>' +
+    '<tbody><tr><td rowspan="1">Credit</td><td colspan="1">$5</td></tr></tbody></table>',
   linkedBlocks:
     '<a href="/linked-card" title="Card title"><h2>Linked card</h2>' +
     '<p>Read details</p><p>Open report</p></a><p>Outside the card.</p>' +
@@ -406,6 +415,24 @@ test.describe('extraction correctness', () => {
       expect(content).toContain('<code>`alpha` *beta* [name](type)</code>');
       expect(content).toContain('<td>Other cell</td>');
       expect(content).not.toMatch(/<img|map\.png|decoration\.png/);
+    });
+
+    test(`${seam} keeps merged table cells associated with their headings`, async () => {
+      const id = ids.mergedTables;
+      const plain = await call(seam, 'read', { id, full: true });
+      const content = body(plain.text);
+      expect(content).toContain('<th>Region</th><th>Revenue</th><th>Expenses</th>');
+      expect(content).toContain(
+        '<tr><td rowspan="2">North</td><td><a>$40</a></td><td>$30</td></tr><tr><td>$55</td><td>$37</td></tr>',
+      );
+      expect(content).toContain('<th>Region</th><th colspan="2">Transfers</th>');
+      expect(content).toContain('<tr><td>South</td><td>$70</td><td>$90</td></tr>');
+      expect(content).toContain('| Adjustment | Amount |\n| --- | --- |\n| Credit | $5 |');
+      expect(content).not.toContain('https://example.test/revenue-source');
+      const linked = await call(seam, 'read', { id, full: true, links: true });
+      expect(linked.text).toContain('<a href="https://example.test/revenue-source">$40</a>');
+      const found = await call(seam, 'find', { id, query: '$55' });
+      expect(found.data.matches).toEqual([{ line: '$55', section: '1' }]);
     });
 
     test(`${seam} searches rendered cells in a retained HTML table`, async () => {
