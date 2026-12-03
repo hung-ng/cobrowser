@@ -49,3 +49,33 @@ test('keeps actionable argument diagnostics when capacity permits', async () => 
     else expect(output).toContain('BAD_REQUEST: Use --browser with a value.');
   }
 });
+
+test('keeps the relevant option in a capped JSON diagnostic', async () => {
+  const cap = 75;
+  const failure = await exec(
+    process.execPath,
+    [cli, 'tabs', '--browser', '--max-chars', String(cap), '--json'],
+    { env },
+  ).catch((error) => error);
+  expect(failure.code).toBe(1);
+  expect(failure.stdout.length).toBeLessThanOrEqual(cap);
+  expect(JSON.parse(failure.stdout)).toMatchObject({
+    ok: false,
+    error: { code: 'BAD_REQUEST', message: expect.stringContaining('Use --browser') },
+  });
+});
+
+test('fits a whole Unicode character in a capped JSON diagnostic', async () => {
+  const cap = 78;
+  const failure = await exec(
+    process.execPath,
+    [cli, 'tabs', '--max-chars', String(cap), '--json', '--🦆xxx'],
+    { env },
+  ).catch((error) => error);
+  expect(failure.code).toBe(1);
+  expect(failure.stdout.length).toBeLessThanOrEqual(cap);
+  expect(JSON.parse(failure.stdout)).toMatchObject({
+    ok: false,
+    error: { code: 'BAD_REQUEST', message: 'Unknown argument: --🦆' },
+  });
+});

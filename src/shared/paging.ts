@@ -110,21 +110,12 @@ export function capResponse(
   ) {
     const error = withoutData.error as Record<string, unknown>;
     const message = typeof error.message === 'string' ? error.message : '';
-    let low = 0;
-    let high = message.length;
-    let best: Record<string, unknown> | undefined;
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2);
-      const candidate = {
-        ...withoutData,
-        error: { ...error, message: message.slice(0, middle) },
-      };
-      if (fits(candidate)) {
-        best = candidate;
-        low = middle + 1;
-      } else high = middle - 1;
+    const candidate = { ...withoutData, error: { ...error, message: '' } };
+    const budget = maxChars - JSON.stringify(candidate).length;
+    if (budget >= 0) {
+      candidate.error.message = boundedPrefix(message, budget, jsonTextSize);
+      return candidate;
     }
-    if (best) return best;
   }
 
   const minimal: Record<string, unknown> = {};

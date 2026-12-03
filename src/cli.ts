@@ -9,7 +9,7 @@ import {
   normalizeErrorCode,
   VERSION,
 } from './shared/constants.js';
-import { capContinuationText, capText } from './shared/paging.js';
+import { capContinuationText, capResponse, capText } from './shared/paging.js';
 import { parseDuration } from './shared/duration.js';
 import { redactEmbeddedUrls } from './shared/url.js';
 import { runMcp } from './mcp.js';
@@ -60,13 +60,7 @@ function jsonOutput(result: any, maxChars: number): string {
   }
   const text = typeof result?.text === 'string' ? result.text : '';
   if (!text) {
-    const minimal = result?.error
-      ? { ok: false, error: { code: result.error.code, message: '' } }
-      : { ok: Boolean(result?.ok) };
-    const pretty = JSON.stringify(minimal, null, 2);
-    if (pretty.length <= maxChars) return pretty;
-    const compact = JSON.stringify(minimal);
-    return compact.length <= maxChars ? compact : minimalJson(maxChars, false, Boolean(result?.ok));
+    return maxChars < 2 ? '0' : JSON.stringify(capResponse(result, maxChars));
   }
   const textForCap = (value: string, cap: number) => {
     const continuation = /\n\n(next|more): (.+)$/.exec(value);

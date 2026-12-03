@@ -60,6 +60,8 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-On 2026-12-02, `npm run check` passed at `281e064` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 138 unit tests, 350 integration tests and four distribution scenarios. Each skipped one test for the other platform. The Linux run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2. Both platforms read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+On 2026-12-02, `npm run check` passed at `bcc372e` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 138 unit tests, 352 integration tests and four distribution scenarios. Each skipped one test for the other platform. The Linux run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2. Both platforms read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+
+At `4908926`, 40 CLI validation and continuation tests and all four distribution scenarios passed on both platforms. Formatting, type checking and 138 unit tests passed on macOS.
 
 Playwright Chromium is the acceptance path selected for this work. It does not model Arc spaces or prove Arc-specific behavior. Direct Arc checks can add browser-specific evidence when that browser is available; they do not block this automated validation.
