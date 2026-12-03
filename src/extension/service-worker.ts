@@ -1453,7 +1453,12 @@ async function selection(tabId?: number) {
         )
           text = active.value.slice(active.selectionStart || 0, active.selectionEnd || 0);
         else text = selected?.toString() || '';
-        if (text.length > maxChars) text = `${text.slice(0, maxChars)}…`;
+        if (text.length > maxChars) {
+          let end = maxChars - 1;
+          const last = text.charCodeAt(end - 1);
+          if (last >= 0xd800 && last <= 0xdbff) end--;
+          text = `${text.slice(0, end)}…`;
+        }
         return { url: location.href, text };
       },
       args: [MAX_SELECTION_CHARS],

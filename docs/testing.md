@@ -26,7 +26,7 @@ Set `HEADED=1` to show the test browser. Set `KEEP_E2E=1` to retain temporary pr
 
 The tests cover tab filtering, whole and paged reads, cache invalidation, loading pages, shared requests, pause and denylist enforcement, output limits, special documents, screenshots, MCP, setup, and helper lifecycle. They also follow capped tab lists, read pages across MCP, CLI JSON and socket clients, reject password selections, and preserve Unicode agent names in the log. Command tests compare active tabs, focused windows, and tab counts before and after each read.
 
-Extraction tests preserve code blank lines and section headings, search visible phrases across Markdown formatting, keep Unicode matches in their excerpts, and distinguish empty rendered text from missing `innerText`. Paged reads reconstruct paragraph separators exactly. Selection tests cover open, closed and nested shadow roots, retained selections after blur, ordinary controls and API fallback. Captured native frames confirm that denied password selections send no text or mask length.
+Extraction tests preserve code blank lines and section headings, search visible phrases across Markdown formatting, keep Unicode matches in their excerpts, and distinguish empty rendered text from missing `innerText`. Paged reads reconstruct paragraph separators exactly. Selection tests cover open, closed and nested shadow roots, retained selections after blur, ordinary controls and API fallback. Captured native frames confirm that denied password selections send no text or mask length. A large selection stays within its native cap and preserves whole Unicode characters at the cutoff.
 
 Markdown regressions cover list-contained fences, quoted tilde fences, quoted indented code and literal backticks next to inline code. CLI, MCP and socket reads preserve that code while converting prose links. Outlines, section reads and search keep the same section numbers after the code blocks.
 
@@ -60,6 +60,6 @@ Distribution checks build and pack a temporary source copy, install it with an e
 
 ## Browser coverage
 
-The full check passed on macOS and Debian 13 arm64 in an isolated OrbStack VM on 2026-10-23, with 114 unit tests, 298 browser and CLI integration tests, and four distribution scenarios on each platform. The Linux run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2. Both platforms read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
+On 2026-12-02, `npm run check` passed at `370bb19` on macOS and Debian 13 arm64 in an isolated OrbStack VM. Each platform passed 136 unit tests, 343 integration tests and four distribution scenarios. Each skipped one test for the other platform. The Linux run used Node.js 22.23.4 and `COBROWSER_TEST_NODE=/opt/cobrowser-node20/bin/node` to verify the installed CLI, copied runtime, helper and client on Node.js 20.19.2. Both platforms read the fixture's native host manifest from `<user-data-dir>/NativeMessagingHosts/cobrowser.json`.
 
 Playwright Chromium is the acceptance path selected for this work. It does not model Arc spaces or prove Arc-specific behavior. Direct Arc checks can add browser-specific evidence when that browser is available; they do not block this automated validation.

@@ -554,11 +554,11 @@ test('setup upgrades a running installed extension and keeps its rules and pause
     }
     await expectSocketRemoved();
 
-    let alternateReads = 0;
+    let alternateConnections = 0;
     const alternate = http.createServer((_request, response) => {
-      alternateReads++;
       response.end(JSON.stringify({ ok: true, text: 'Alternate browser content' }));
     });
+    alternate.on('connection', () => alternateConnections++);
     await new Promise<void>((resolve) =>
       alternate.listen(path.join(home, 'run/other.sock'), resolve),
     );
@@ -569,7 +569,7 @@ test('setup upgrades a running installed extension and keeps its rules and pause
         ok: false,
         error: { code: 'BROWSER_OFFLINE' },
       });
-      expect(alternateReads).toBe(0);
+      expect(alternateConnections).toBe(0);
     } finally {
       await new Promise<void>((resolve) => alternate.close(() => resolve()));
     }

@@ -310,9 +310,8 @@ export class CobrowserClient {
     this.responseTimeoutMs = timeoutValue(options.responseTimeoutMs, 30_000, 'responseTimeoutMs');
   }
   private async socketPath(): Promise<string> {
-    const browsers = await liveBrowsers(this.home);
-    const browser = this.browser || (browsers.length === 1 ? browsers[0] : undefined);
-    if (!browser) {
+    const browsers = this.browser ? [this.browser] : await liveBrowsers(this.home);
+    if (browsers.length !== 1) {
       if (!browsers.length)
         throw Object.assign(
           new Error('No browser helper is running. Open your browser and try again.'),
@@ -325,7 +324,7 @@ export class CobrowserClient {
         { code: 'BAD_REQUEST' },
       );
     }
-    const socketPath = path.join(this.home, 'run', `${browser}.sock`);
+    const socketPath = path.join(this.home, 'run', `${browsers[0]}.sock`);
     if (Buffer.byteLength(socketPath, 'utf8') >= 104)
       throw Object.assign(
         new Error(

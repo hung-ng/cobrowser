@@ -398,4 +398,26 @@ window.selectionRoots = {light,open,closed,nested};
     expect(JSON.stringify(frames)).not.toContain('SYNTHETIC-PASSWORD');
     expect(JSON.stringify(frames)).not.toContain('•');
   });
+
+  test('keeps native selection text within its cap without splitting a character', async () => {
+    const limit = 4 * 1024 * 1024;
+    await target.evaluate((maximum) => {
+      const input = document.querySelector<HTMLTextAreaElement>('textarea[data-kind="textarea"]')!;
+      input.value = `${'a'.repeat(maximum - 2)}😀 tail`;
+      input.focus({ preventScroll: true });
+      input.select();
+    }, limit);
+    const before = await view();
+    const nativeBefore = (await nativeFrames()).length;
+    const result = await selection('socket');
+    expect(result.ok).toBe(true);
+    expect(JSON.stringify(result).length).toBeLessThanOrEqual(20_000);
+    expect(await view()).toEqual(before);
+    const reply = (await nativeFrames())
+      .slice(nativeBefore)
+      .find(({ method }) => method === 'selection');
+    const text = reply?.message.result?.text as string;
+    expect(text?.length).toBeLessThanOrEqual(limit);
+    expect(text?.slice(-2)).toBe('a…');
+  });
 });
