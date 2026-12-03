@@ -45,7 +45,7 @@ const htmlForTab = new Map([
   [51, '<html><body><p>Reading notes.</p><p>more: check the references</p></body></html>'],
   [
     52,
-    `<html><body><pre><code>${'left\tright in a code sample.\n'.repeat(25)}</code></pre></body></html>`,
+    `<html><body><pre><code>${'left\tright in a code sample.\n'.repeat(25)}${'\\'.repeat(50)} right</code></pre></body></html>`,
   ],
 ]);
 let home = '';
@@ -831,6 +831,22 @@ test.describe('public continuations', () => {
     const { next } = splitContinuation(initial.payload.text);
     expect(next).toBeDefined();
     expect(await follow(next!)).toContain('left\tright in a code sample.');
+  });
+
+  test('does not turn a multiline find into a different search', async () => {
+    const query = `${'\\'.repeat(50)}\nright`;
+    const maxChars = 220;
+    const initial = await rawRequest('find', { id: 52, query, maxChars });
+    expect(initial.body.length).toBeLessThanOrEqual(maxChars);
+    const { next } = splitContinuation(initial.payload.text);
+    const larger = /^Raise maxChars to (\d+) and retry\.$/.exec(initial.payload.text)?.[1];
+    if (!next) expect(Number(larger)).toBeGreaterThan(maxChars);
+    const result = next
+      ? await follow(next)
+      : (
+          await cli('find', '52', `--query-json=${JSON.stringify(query)}`, '--max-chars', larger!)
+        ).stdout.trimEnd();
+    expect(result).toBe(`No matches for ${JSON.stringify(query)}.`);
   });
 
   test('rejects impossible socket caps while the CLI preserves tiny final output', async () => {

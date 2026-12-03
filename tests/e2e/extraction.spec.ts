@@ -9,6 +9,7 @@ const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
 const code = 'const message = `alpha\n\n\nomega`;\n\n\nconst literal = "[name](type) a_b *keep*";';
 const ordinary = '<p>Ordinary context words.</p>'.repeat(30);
+const queryContinuationText = 'Correct node. '.repeat(24).trim();
 const edgeMatch = `${'q'.repeat(197)}🐈`;
 const outlineSource = `https://example.test/outline-source/${'reference-'.repeat(30)}`;
 const exportedCode = [
@@ -96,7 +97,9 @@ const fixtures: Record<string, string> = {
     '<h1>Costs</h1><p>Plans.</p><h2>Monthly price</h2><p>$10</p><h2>Yearly price</h2><p>$100</p><h3>Cancellation is free</h3><p>Terms.</p><h1>Unselected sibling</h1><p>Other plan.</p>',
   outline: `<h1>Outline root</h1><p>Root intro.</p><h2><del>~</del> Outline child <a href="${outlineSource}">source</a></h2><p>${'content '.repeat(1550)}</p><h1>Outline sibling</h1><p>Sibling only.</p>`,
   query:
-    '<h1>Query controls</h1><div id="first" class="pick">First<br>line two<span hidden>Hidden extra</span></div><div id="empty" class="pick"><span style="display:none">Unavailable option</span></div><svg><text id="svg-text">Vector text</text></svg>',
+    '<h1>Query controls</h1><div id="first" class="pick">First<br>line two<span hidden>Hidden extra</span></div><div id="empty" class="pick"><span style="display:none">Unavailable option</span></div><svg><text id="svg-text">Vector text</text></svg>' +
+    `<div data-key="bird's nest">${queryContinuationText}</div>` +
+    `<div data-key="bird 's nest">${'Wrong node. '.repeat(30).trim()}</div>`,
 };
 type Seam = 'cli' | 'socket' | 'mcp';
 const seams: Seam[] = ['cli', 'socket', 'mcp'];
@@ -608,4 +611,41 @@ test.describe('extraction correctness', () => {
       expect(html.text).toContain('Unavailable option');
     });
   }
+
+  test('preserves an escaped newline in a query continuation', async () => {
+    const selector = ['[data-key="bird\\', '\'s nest"]'].join('\n');
+    const maxChars = 220;
+    const initial = await call('socket', 'query', { id: ids.query, selector, maxChars });
+    expect(initial.text).toContain('1. Correct node.');
+    expect(initial.text).toContain('\n\nnext: ');
+
+    const before = await state();
+    let text: string = initial.text;
+    let output = '';
+    for (let page = 0; page < 10; page++) {
+      const continuation = /\n\nnext: ([^\n]+)$/.exec(text);
+      if (!continuation) {
+        output += text;
+        break;
+      }
+      output += text.slice(0, continuation.index);
+      const command = continuation[1];
+      expect(command).toMatch(/^cobrowser --browser chromium query /);
+      const { stdout } = await exec(
+        '/bin/sh',
+        [
+          '-c',
+          `"$1" "$2" --json ${command.slice('cobrowser '.length)}`,
+          'follow-test',
+          process.execPath,
+          path.join(root, 'dist/cli.js'),
+        ],
+        { env: { ...process.env, COBROWSER_HOME: home } },
+      );
+      expect(stdout.length).toBeLessThanOrEqual(maxChars);
+      text = JSON.parse(stdout).text;
+    }
+    expect(await state()).toEqual(before);
+    expect(output).toBe(`1. ${queryContinuationText}`);
+  });
 });

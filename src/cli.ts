@@ -34,6 +34,19 @@ function ensureNoArgs(args: string[]) {
   if (args.length)
     throw Object.assign(new Error(`Unknown argument: ${args[0]}.`), { code: 'BAD_REQUEST' });
 }
+function takeJsonString(args: string[], name: string): string | undefined {
+  const value = takeFlag(args, name);
+  if (value === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    /* Report the same error for malformed JSON and other types. */
+  }
+  if (typeof parsed !== 'string')
+    throw Object.assign(new Error(`Use ${name} with a JSON string.`), { code: 'BAD_REQUEST' });
+  return parsed;
+}
 function hasFlag(args: string[], name: string): boolean {
   const i = args.indexOf(name);
   if (i < 0) return false;
@@ -330,11 +343,14 @@ async function main() {
     return;
   }
   if (command === 'find') {
+    const jsonQuery = takeJsonString(args, '--query-json');
     const id = Number(args.shift() ?? literal.shift());
     const unknown = args.find((value) => value.startsWith('--'));
     if (unknown)
       throw Object.assign(new Error(`Unknown argument: ${unknown}.`), { code: 'BAD_REQUEST' });
-    const query = [...args, ...literal].join(' ').trim();
+    const words = [...args, ...literal];
+    if (jsonQuery !== undefined) ensureNoArgs(words);
+    const query = (jsonQuery ?? words.join(' ')).trim();
     if (!Number.isSafeInteger(id) || !query)
       throw Object.assign(new Error('Usage: cobrowser find <id> "text".'), { code: 'BAD_REQUEST' });
     const body: Record<string, unknown> = { id, query };
@@ -350,8 +366,9 @@ async function main() {
     const html = hasFlag(args, '--html');
     const offset = takeFlag(args, '--offset');
     const limit = takeFlag(args, '--limit');
+    const jsonSelector = takeJsonString(args, '--selector-json');
     const id = Number(args.shift() ?? literal.shift());
-    const selector = args.shift() ?? literal.shift();
+    const selector = jsonSelector ?? args.shift() ?? literal.shift();
     if (!Number.isSafeInteger(id) || !selector)
       throw Object.assign(new Error('Usage: cobrowser query <id> "css selector".'), {
         code: 'BAD_REQUEST',

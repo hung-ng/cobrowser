@@ -1,4 +1,9 @@
-import { CobrowserClient } from './client.js';
+import {
+  AmbiguousBrowserError,
+  BROWSER_NAME_PATTERN,
+  CobrowserClient,
+  validateBrowserName,
+} from './client.js';
 import {
   MAX_CHARS,
   MAX_SCREENSHOT_CHARS,
@@ -52,6 +57,11 @@ const maxCharsSchema = {
   maximum: Number.MAX_SAFE_INTEGER,
 };
 const sinceSchema = { type: 'string', pattern: DURATION_PATTERN.source };
+const browserSchema = {
+  type: 'string',
+  pattern: BROWSER_NAME_PATTERN.source,
+  description: 'The browser to use, such as arc or chrome.',
+};
 
 function schemaTypeMatches(value: unknown, type: string): boolean {
   if (type === 'object')
@@ -128,6 +138,7 @@ const tools = [
       type: 'object',
       additionalProperties: false,
       properties: {
+        browser: browserSchema,
         match: { type: 'string', maxLength: 10_000 },
         since: sinceSchema,
         window: {
@@ -150,6 +161,7 @@ const tools = [
       type: 'object',
       additionalProperties: false,
       properties: {
+        browser: browserSchema,
         id: idSchema,
         ids: { type: 'array', items: idSchema, minItems: 1, maxItems: 200 },
         section: {
@@ -178,6 +190,7 @@ const tools = [
       required: ['id', 'query'],
       additionalProperties: false,
       properties: {
+        browser: browserSchema,
         id: idSchema,
         query: { type: 'string', minLength: 1, pattern: '\\S', maxLength: 10_000 },
         maxChars: maxCharsSchema,
@@ -192,6 +205,7 @@ const tools = [
       required: ['id', 'selector'],
       additionalProperties: false,
       properties: {
+        browser: browserSchema,
         id: idSchema,
         selector: { type: 'string', minLength: 1, pattern: '\\S', maxLength: 10_000 },
         html: { type: 'boolean' },
@@ -207,7 +221,7 @@ const tools = [
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      properties: { id: idSchema, maxChars: maxCharsSchema },
+      properties: { browser: browserSchema, id: idSchema, maxChars: maxCharsSchema },
     },
   },
   {
@@ -216,7 +230,7 @@ const tools = [
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      properties: { windowId: idSchema, maxChars: maxCharsSchema },
+      properties: { browser: browserSchema, windowId: idSchema, maxChars: maxCharsSchema },
     },
   },
   {
@@ -226,6 +240,7 @@ const tools = [
       type: 'object',
       additionalProperties: false,
       properties: {
+        browser: browserSchema,
         limit: { type: 'integer', minimum: 1, maximum: 200 },
         maxChars: maxCharsSchema,
       },
@@ -418,7 +433,8 @@ function boundedScreenshotResponse(
 }
 
 export async function runMcp(browser?: string): Promise<void> {
-  let client = new CobrowserClient({ agent: 'mcp', browser });
+  const pinnedBrowser = browser === undefined ? undefined : validateBrowserName(browser);
+  let agent = 'mcp';
   const active = new Map<string | number | null, { controller: AbortController }>();
   const running = new Set<Promise<void>>();
   let outputClosed = false;
@@ -439,14 +455,10 @@ export async function runMcp(browser?: string): Promise<void> {
   process.stdout.on('error', disconnect);
   process.stdout.on('close', disconnect);
   const handle = async (request: RpcRequest, signal?: AbortSignal): Promise<void> => {
-    const currentClient = client;
     const send = (value: string) => (signal?.aborted ? Promise.resolve() : write(value));
-    const requestBrowser = (command: string, body: Record<string, unknown>) =>
-      currentClient.request(command, body, { signal });
     try {
       if (request.method === 'initialize') {
-        const agent = String(request.params?.clientInfo?.name || 'mcp');
-        client = new CobrowserClient({ agent, browser });
+        agent = String(request.params?.clientInfo?.name || 'mcp');
         await send(
           `${response(request.id, { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'cobrowser', version: VERSION } })}\n`,
         );
@@ -479,11 +491,18 @@ export async function runMcp(browser?: string): Promise<void> {
         throw Object.assign(new Error('MCP tool arguments must be an object.'), {
           rpcCode: -32602,
         });
-      const args = suppliedArgs ?? {};
+      const toolArgs: Record<string, unknown> = suppliedArgs ?? {};
       const definition = tools.find((tool) => tool.name === name);
       if (!definition)
         throw Object.assign(new Error(`Unknown cobrowser tool: ${name}`), { rpcCode: -32602 });
-      validateToolArguments(name, definition, args);
+      validateToolArguments(name, definition, toolArgs);
+      const { browser: requested, ...args } = toolArgs;
+      const requestedBrowser = typeof requested === 'string' ? requested.toLowerCase() : undefined;
+      if (pinnedBrowser && requestedBrowser && requestedBrowser !== pinnedBrowser)
+        throw Object.assign(
+          new Error(`Use ${pinnedBrowser} for browser because this MCP server is pinned to it.`),
+          { rpcCode: -32602 },
+        );
       const maxChars = requestedMaxChars(args);
       const envelopeLength = toolTextResponse(request.id, '').length;
       if (envelopeLength >= maxChars) {
@@ -497,7 +516,10 @@ export async function runMcp(browser?: string): Promise<void> {
         0,
         envelopeLength - JSON.stringify({ ok: true, text: '' }).length,
       );
-      const commandArgs = { ...args, responseOverhead };
+      const client = new CobrowserClient({ agent, browser: pinnedBrowser ?? requestedBrowser });
+      const requestBrowser = (command: string, body: Record<string, unknown>) =>
+        client.request(command, body, { signal });
+      const commandArgs: Record<string, unknown> = { ...args, responseOverhead };
       let result;
       if (name === 'list_tabs') {
         if (typeof commandArgs.since === 'string') {
@@ -551,8 +573,12 @@ export async function runMcp(browser?: string): Promise<void> {
         suppliedArgs && typeof suppliedArgs === 'object' && !Array.isArray(suppliedArgs)
           ? requestedMaxChars(suppliedArgs)
           : MAX_CHARS;
+      const message =
+        error instanceof AmbiguousBrowserError
+          ? `Set the browser tool argument to one of the running helpers (${error.browsers.join(', ')}).`
+          : error?.message;
       await send(
-        `${boundedFailure(request.id, `${code}${cleanErrorMessage(error?.message, 'The cobrowser request failed.')}`, rpcCode, maxChars)}\n`,
+        `${boundedFailure(request.id, `${code}${cleanErrorMessage(message, 'The cobrowser request failed.')}`, rpcCode, maxChars)}\n`,
       );
     }
   };

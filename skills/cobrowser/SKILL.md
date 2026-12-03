@@ -7,6 +7,8 @@ description: Read the user's existing browser tabs through cobrowser without cha
 
 Use the cobrowser MCP tools when the user mentions their open tabs, browser research, or a page they have open.
 
+If several browsers are running, pass the user's chosen browser as `browser` on each related MCP call. Ask which browser to use if the request is ambiguous.
+
 Start with `list_tabs`. Map plain language to its filters:
 
 - "this tab" means the active tab in the front window

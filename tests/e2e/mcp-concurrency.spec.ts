@@ -11,6 +11,8 @@ const cli = path.resolve(import.meta.dirname, '../../dist/cli.js');
 const clientUrl = pathToFileURL(path.resolve(import.meta.dirname, '../../dist/client.js')).href;
 type Rpc = Record<string, any>;
 interface Received {
+  browser: string;
+  agent?: string | string[];
   command: string;
   body: Rpc;
   response: ServerResponse;
@@ -19,43 +21,55 @@ interface Received {
 }
 
 async function fixture({
+  browsers = ['fixture'],
+  pinnedBrowser = 'fixture',
   screenshot,
   tabsText = 'Fast tab list.',
 }: {
+  browsers?: string[];
+  pinnedBrowser?: string | null;
   screenshot?: Rpc;
   tabsText?: string;
 } = {}) {
   const home = await mkdtemp('/tmp/cb-mcp-');
   await mkdir(path.join(home, 'run'));
   const requests: Received[] = [];
-  const server = createServer((request, response) => {
-    let body = '';
-    request.setEncoding('utf8');
-    request.on('data', (chunk) => {
-      body += chunk;
-    });
-    request.on('error', () => undefined);
-    request.on('end', () => {
-      const received = {
-        command: request.url?.split('/').at(-1) || '',
-        body: JSON.parse(body),
-        response,
-        socket: request.socket,
-        closed: false,
-      };
-      requests.push(received);
-      response.on('close', () => {
-        received.closed = true;
+  const servers = await Promise.all(
+    browsers.map(async (browser) => {
+      const server = createServer((request, response) => {
+        let body = '';
+        request.setEncoding('utf8');
+        request.on('data', (chunk) => {
+          body += chunk;
+        });
+        request.on('error', () => undefined);
+        request.on('end', () => {
+          const received = {
+            browser,
+            agent: request.headers['x-cobrowser-agent'],
+            command: request.url?.split('/').at(-1) || '',
+            body: JSON.parse(body),
+            response,
+            socket: request.socket,
+            closed: false,
+          };
+          requests.push(received);
+          response.on('close', () => {
+            received.closed = true;
+          });
+          if (received.command === 'screenshot' && screenshot)
+            response.end(JSON.stringify({ ok: true, text: '', data: screenshot }));
+          else if (received.command !== 'read')
+            response.end(JSON.stringify({ ok: true, text: tabsText }));
+        });
       });
-      if (received.command === 'screenshot' && screenshot)
-        response.end(JSON.stringify({ ok: true, text: '', data: screenshot }));
-      else if (received.command !== 'read')
-        response.end(JSON.stringify({ ok: true, text: tabsText }));
-    });
-  });
-  server.listen(path.join(home, 'run/fixture.sock'));
-  await once(server, 'listening');
-  const child = spawn(process.execPath, [cli, '--browser', 'fixture', 'mcp'], {
+      server.listen(path.join(home, 'run', `${browser}.sock`));
+      await once(server, 'listening');
+      return server;
+    }),
+  );
+  const browserArgs = pinnedBrowser === null ? [] : ['--browser', pinnedBrowser];
+  const child = spawn(process.execPath, [cli, ...browserArgs, 'mcp'], {
     env: { ...process.env, COBROWSER_HOME: home, FORCE_COLOR: undefined, NO_COLOR: undefined },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -137,9 +151,13 @@ async function fixture({
       } finally {
         clearTimeout(timer);
       }
-      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-      server.closeAllConnections();
-      await closed;
+      await Promise.all(
+        servers.map((server) => {
+          const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+          server.closeAllConnections();
+          return closed;
+        }),
+      );
       await rm(home, { recursive: true, force: true });
     },
   };
@@ -148,6 +166,98 @@ async function fixture({
 function tool(id: string | number, name: string, args: Rpc = {}): Rpc {
   return { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } };
 }
+
+test('MCP selects distinct browsers for concurrent calls and guides ambiguous requests', async () => {
+  const f = await fixture({ browsers: ['arc', 'chrome'], pinnedBrowser: null });
+  try {
+    f.send({
+      jsonrpc: '2.0',
+      id: 'init',
+      method: 'initialize',
+      params: { clientInfo: { name: 'agent-é', version: '1' } },
+    });
+    await f.next((message) => message.id === 'init');
+    f.send(tool('ambiguous', 'list_tabs'));
+    const ambiguous = await f.next((message) => message.id === 'ambiguous');
+    expect(ambiguous.error.message).toContain('Set the browser tool argument');
+    expect(ambiguous.error.message).toContain('arc');
+    expect(ambiguous.error.message).toContain('chrome');
+    expect(f.requests).toHaveLength(0);
+
+    f.send({ jsonrpc: '2.0', id: 'tools', method: 'tools/list' });
+    const tools = (await f.next((message) => message.id === 'tools')).result.tools;
+    expect(tools).toHaveLength(7);
+    for (const item of tools) {
+      expect(item.inputSchema.properties.browser).toMatchObject({ type: 'string' });
+      expect(item.inputSchema.required ?? []).not.toContain('browser');
+    }
+
+    f.send(tool('arc', 'read_tab', { id: 11, browser: 'Arc' }));
+    f.send(tool('chrome', 'read_tab', { id: 22, browser: 'chrome' }));
+    const [arc, chrome] = await Promise.all([f.received(11), f.received(22)]);
+    expect(arc.browser).toBe('arc');
+    expect(chrome.browser).toBe('chrome');
+    for (const request of [arc, chrome]) {
+      expect(request.body).not.toHaveProperty('browser');
+      expect(request.agent).toBe(encodeURIComponent('agent-é'));
+    }
+
+    f.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'arc' } });
+    await expect.poll(() => arc.closed).toBe(true);
+    expect(chrome.closed).toBe(false);
+    f.release();
+    expect((await f.next((message) => message.id === 'chrome')).result.content[0].text).toBe(
+      'Completed read 22.',
+    );
+    expect(f.messages.some((message) => message.id === 'arc')).toBe(false);
+
+    f.send(tool('offline', 'list_tabs', { browser: 'brave' }));
+    expect((await f.next((message) => message.id === 'offline')).error.message).toContain(
+      'BROWSER_OFFLINE',
+    );
+    expect(f.requests).toHaveLength(2);
+  } finally {
+    await f.close();
+  }
+});
+
+test('MCP validates browser arguments and respects a server browser pin', async () => {
+  const png = 'Zml4dHVyZQ==';
+  const f = await fixture({
+    browsers: ['arc', 'chrome'],
+    pinnedBrowser: 'ARC',
+    screenshot: { dataUrl: `data:image/png;base64,${png}` },
+  });
+  try {
+    f.send(tool('invalid', 'list_tabs', { browser: '../arc' }));
+    expect((await f.next((message) => message.id === 'invalid')).error).toEqual({
+      code: -32602,
+      message: 'MCP tool argument browser has an invalid format.',
+    });
+    f.send(tool('conflict', 'list_tabs', { browser: 'chrome' }));
+    expect((await f.next((message) => message.id === 'conflict')).error).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining('pinned'),
+    });
+    expect(f.requests).toHaveLength(0);
+
+    f.send(tool('same', 'screenshot', { browser: 'Arc' }));
+    expect((await f.next((message) => message.id === 'same')).result.content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: png },
+    ]);
+    f.send(tool('default', 'list_tabs'));
+    expect((await f.next((message) => message.id === 'default')).result.content[0].text).toBe(
+      'Fast tab list.',
+    );
+    expect(f.requests.map(({ browser, command }) => [browser, command])).toEqual([
+      ['arc', 'screenshot'],
+      ['arc', 'tabs'],
+    ]);
+    for (const request of f.requests) expect(request.body).not.toHaveProperty('browser');
+  } finally {
+    await f.close();
+  }
+});
 
 test('MCP answers health checks and independent tools while a read is stalled', async () => {
   const f = await fixture();

@@ -78,6 +78,8 @@ cobrowser mcp
 
 `cobrowser setup` registers it with Claude Code and Codex when either command is installed. Other MCP clients can start the same command with their normal stdio configuration.
 
+Pass `"browser": "chrome"` in tool arguments to choose Chrome when several helpers are running. Starting the server with `cobrowser --browser chrome mcp` pins every call to Chrome.
+
 MCP rejects a call before reading the browser if its request ID leaves too little room for the response. The error keeps the original ID and may exceed `maxChars`. Raise `maxChars` and retry.
 
 ## Development

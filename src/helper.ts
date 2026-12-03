@@ -39,7 +39,7 @@ import {
 } from './shared/read.js';
 import { findInMarkdown } from './shared/search.js';
 import { parseDuration } from './shared/duration.js';
-import { shellCommandArg } from './shared/command.js';
+import { shellCommandArg, shellCommandTextArgs } from './shared/command.js';
 import {
   acquireDirectoryLock,
   DirectoryLockTimeout,
@@ -410,8 +410,7 @@ function findCommand(tabId: number, query: string, maxChars: number, browser: st
     String(tabId),
     '--max-chars',
     String(continuationMaxChars(maxChars)),
-    '--',
-    commandArg(query),
+    ...shellCommandTextArgs(query, '--query-json'),
   ].join(' ');
 }
 
@@ -422,11 +421,12 @@ function queryCommand(
   maxChars: number,
   browser: string,
 ): string {
-  const args = [...commandPrefix(browser), 'query', String(tabId), commandArg(selector)];
+  const args = [...commandPrefix(browser), 'query', String(tabId)];
   if (params.html) args.push('--html');
   if (params.limit !== undefined) args.push('--limit', commandArg(params.limit));
   if (params.offset !== undefined) args.push('--offset', commandArg(params.offset));
   args.push('--max-chars', String(maxChars));
+  args.push(...shellCommandTextArgs(selector, '--selector-json'));
   return args.join(' ');
 }
 

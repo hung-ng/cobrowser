@@ -31,7 +31,7 @@ function cancelledRequest(): Error {
   });
 }
 
-const SIMPLE_NAME = /^[a-z0-9][a-z0-9._-]*$/i;
+export const BROWSER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_CLIENT_REQUEST_BYTES = 1_000_000;
 const MAX_CLIENT_RESPONSE_BYTES = 80 * 1024 * 1024;
 const MAX_TIMER_MS = 2_147_483_647;
@@ -113,12 +113,20 @@ export function readResponseBody(
   });
 }
 
-function validateBrowserName(value: string): string {
-  if (!SIMPLE_NAME.test(value))
+export function validateBrowserName(value: string): string {
+  if (!BROWSER_NAME_PATTERN.test(value))
     throw Object.assign(new Error('Use a simple browser name such as chrome or arc.'), {
       code: 'BAD_REQUEST',
     });
   return value.toLowerCase();
+}
+
+export class AmbiguousBrowserError extends Error {
+  readonly code = 'BAD_REQUEST';
+
+  constructor(readonly browsers: string[]) {
+    super(`Several browser helpers are running: ${browsers.join(', ')}. Use --browser <name>.`);
+  }
 }
 
 function cleanAgent(value: unknown): string {
@@ -208,7 +216,7 @@ export async function liveBrowsers(home = cobrowserHome()): Promise<string[]> {
       .readdirSync(path.join(home, 'run'))
       .filter((name) => name.endsWith('.sock'))
       .map((name) => name.slice(0, -5))
-      .filter((name) => SIMPLE_NAME.test(name));
+      .filter((name) => BROWSER_NAME_PATTERN.test(name));
   } catch {
     return [];
   }
@@ -228,7 +236,7 @@ export async function browserStatuses(
   try {
     for (const name of fs
       .readdirSync(path.join(home, 'hosts'))
-      .filter((name) => !name.startsWith('.') && SIMPLE_NAME.test(name)))
+      .filter((name) => !name.startsWith('.') && BROWSER_NAME_PATTERN.test(name)))
       configured.add(name);
   } catch {
     /* setup has not run yet */
@@ -239,7 +247,8 @@ export async function browserStatuses(
     };
     if (Array.isArray(parsed.configuredBrowsers))
       for (const name of parsed.configuredBrowsers)
-        if (typeof name === 'string' && SIMPLE_NAME.test(name)) configured.add(name.toLowerCase());
+        if (typeof name === 'string' && BROWSER_NAME_PATTERN.test(name))
+          configured.add(name.toLowerCase());
   } catch {
     /* Older setups do not have a browser registry. */
   }
@@ -317,12 +326,7 @@ export class CobrowserClient {
           new Error('No browser helper is running. Open your browser and try again.'),
           { code: 'BROWSER_OFFLINE' },
         );
-      throw Object.assign(
-        new Error(
-          `Several browser helpers are running: ${browsers.join(', ')}. Use --browser <name>.`,
-        ),
-        { code: 'BAD_REQUEST' },
-      );
+      throw new AmbiguousBrowserError(browsers);
     }
     const socketPath = path.join(this.home, 'run', `${browsers[0]}.sock`);
     if (Buffer.byteLength(socketPath, 'utf8') >= 104)
