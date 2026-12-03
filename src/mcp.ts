@@ -310,12 +310,12 @@ function failure(id: string | number | null | undefined, message: string, code =
   return JSON.stringify({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 }
 
-function boundedResponseId(
+function toolTextResponse(
   id: string | number | null | undefined,
-  maxChars: number,
-  make: (candidate: string | number | null | undefined) => string,
-): string | number | null | undefined {
-  return make(id).length <= maxChars ? id : null;
+  text: string,
+  isError = false,
+): string {
+  return response(id, { ...(isError ? { isError } : {}), content: [{ type: 'text', text }] });
 }
 
 function boundedTextResponse(
@@ -346,8 +346,8 @@ function boundedFailure(
   code: number,
   maxChars: number,
 ): string {
-  const responseId = boundedResponseId(id, maxChars, (candidate) => failure(candidate, '', code));
-  return boundedTextResponse(message, maxChars, (text) => failure(responseId, text, code));
+  if (failure(id, '', code).length > maxChars) return failure(id, message, code);
+  return boundedTextResponse(message, maxChars, (text) => failure(id, text, code));
 }
 
 function continuationCappedText(text: string, maxChars: number): string {
@@ -363,16 +363,12 @@ function boundedToolResponse(
   maxChars: number,
 ): string {
   const text = typeof result.text === 'string' ? result.text : '';
-  const responseId = boundedResponseId(id, maxChars, (candidate) =>
-    response(candidate, { content: [{ type: 'text', text: '' }] }),
-  );
   const withData = (value: string) =>
-    response(responseId, {
+    response(id, {
       content: [{ type: 'text', text: value }],
       structuredContent: { data: result.data ?? null },
     });
-  const withoutData = (value: string) =>
-    response(responseId, { content: [{ type: 'text', text: value }] });
+  const withoutData = (value: string) => toolTextResponse(id, value);
   const full = withData(text);
   if (full.length <= maxChars) return full;
   const noData = withoutData(text);
@@ -386,12 +382,9 @@ function boundedToolErrorResponse(
   message: string,
   maxChars: number,
 ): string {
-  const responseId = boundedResponseId(id, maxChars, (candidate) =>
-    response(candidate, { isError: true, content: [{ type: 'text', text: '' }] }),
-  );
-  return boundedTextResponse(message, maxChars, (text) =>
-    response(responseId, { isError: true, content: [{ type: 'text', text }] }),
-  );
+  if (toolTextResponse(id, '', true).length > maxChars)
+    return boundedFailure(id, message, -32000, maxChars);
+  return boundedTextResponse(message, maxChars, (text) => toolTextResponse(id, text, true));
 }
 
 function requestedMaxChars(args: Record<string, unknown>): number {
@@ -502,14 +495,15 @@ export async function runMcp(browser?: string): Promise<void> {
         throw Object.assign(new Error(`Unknown cobrowser tool: ${name}`), { rpcCode: -32602 });
       validateToolArguments(name, definition, args);
       const maxChars = requestedMaxChars(args);
-      const responseId = boundedResponseId(request.id, maxChars, (candidate) =>
-        response(candidate, { content: [{ type: 'text', text: '' }] }),
-      );
+      const envelopeLength = toolTextResponse(request.id, '').length;
+      if (envelopeLength > maxChars) {
+        await send(`${failure(request.id, 'Raise maxChars and retry.', -32602)}\n`);
+        return;
+      }
       // Reserve the RPC envelope before the helper chooses page boundaries.
       const responseOverhead = Math.max(
         0,
-        response(responseId, { content: [{ type: 'text', text: '' }] }).length -
-          JSON.stringify({ ok: true, text: '' }).length,
+        envelopeLength - JSON.stringify({ ok: true, text: '' }).length,
       );
       const commandArgs = { ...args, responseOverhead };
       let result;
@@ -540,20 +534,20 @@ export async function runMcp(browser?: string): Promise<void> {
         });
         if (!result.ok) {
           await send(
-            `${boundedToolErrorResponse(request.id, toolError(result, 'The screenshot failed.'), requestedMaxChars(args))}\n`,
+            `${boundedToolErrorResponse(request.id, toolError(result, 'The screenshot failed.'), maxChars)}\n`,
           );
           return;
         }
-        await send(`${boundedScreenshotResponse(request.id, result, requestedMaxChars(args))}\n`);
+        await send(`${boundedScreenshotResponse(request.id, result, maxChars)}\n`);
         return;
       } else throw Object.assign(new Error(`Unknown cobrowser tool: ${name}`), { rpcCode: -32602 });
       if (!result.ok) {
         await send(
-          `${boundedToolErrorResponse(request.id, toolError(result, 'The cobrowser request failed.'), requestedMaxChars(args))}\n`,
+          `${boundedToolErrorResponse(request.id, toolError(result, 'The cobrowser request failed.'), maxChars)}\n`,
         );
         return;
       }
-      await send(`${boundedToolResponse(request.id, result, requestedMaxChars(args))}\n`);
+      await send(`${boundedToolResponse(request.id, result, maxChars)}\n`);
     } catch (error: any) {
       const code = typeof error?.code === 'string' ? `${normalizeErrorCode(error.code)}: ` : '';
       const rpcCode =

@@ -54,17 +54,32 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
     bulletListMarker: '-',
     codeBlockStyle: 'fenced',
     // GFM keeps tables without header rows as HTML.
-    keepReplacement: (_content, node) => {
-      for (const image of Array.from(node.querySelectorAll('img')))
-        image.replaceWith(describeImage(image));
-      return `\n\n${node.outerHTML}\n\n`;
-    },
+    keepReplacement: preserveTable,
   });
+  function preserveTable(_content: string, node: HTMLElement): string {
+    if (node.nodeName === 'A')
+      for (const child of Array.from(node.childNodes))
+        if (child.nodeType !== 1) node.removeChild(child);
+    for (const image of Array.from(node.querySelectorAll('img')))
+      image.replaceWith(describeImage(image));
+    return `\n\n${node.outerHTML}\n\n`;
+  }
   function describeImage(image: HTMLElement, formatAlt: (alt: string) => string = String): string {
     const alt = (image.getAttribute('alt') ?? '').replace(/\s+/g, ' ').trim();
     return alt ? `[image: ${formatAlt(alt)}]` : '';
   }
   turndown.use(gfm);
+  turndown.addRule('linkedTable', {
+    filter: (node) =>
+      node.nodeName === 'A' &&
+      node.hasAttribute('href') &&
+      node.children.length === 1 &&
+      node.firstElementChild?.nodeName === 'TABLE' &&
+      Array.from(node.childNodes).every(
+        (child) => child.nodeType !== 3 || !child.textContent?.trim(),
+      ),
+    replacement: preserveTable,
+  });
   turndown.addRule('imageDescription', {
     filter: 'img',
     replacement: (_content, node) => describeImage(node, (alt) => turndown.escape(alt)),

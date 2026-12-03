@@ -1,6 +1,7 @@
 import { parseHTML } from 'linkedom';
 import { markdownHeadings } from './headings.js';
 import { inlineCodeEnds, markdownBlocks } from './markdown.js';
+import { stripUnsafeControls } from './text.js';
 import { redactEmbeddedUrls } from './url.js';
 
 export interface SearchMatch {
@@ -126,7 +127,10 @@ function renderedTableCells(html: string): string[] {
       return [...prose, ...code];
     },
   );
-  return visible.filter((line) => line.trim()).map((line) => redactEmbeddedUrls(line));
+  return visible
+    .map(stripUnsafeControls)
+    .filter((line) => line.trim())
+    .map(redactEmbeddedUrls);
 }
 
 function* renderedLines(markdown: string): Generator<{ sourceIndex: number; lines: string[] }> {

@@ -47,7 +47,7 @@ cobrowser --help
 cobrowser --version
 ```
 
-Long pages return an outline first. Use the command in the response to read one section or page. Every response has a character cap. Follow its continuation command for more content, or raise the cap when the command itself cannot fit.
+Long pages return an outline first. Use the command in the response to read one section or page. Browser content has a character cap. Follow the continuation command for more content, or raise the cap when the command itself cannot fit.
 
 Copy the full continuation command, including `--page-size` when present. It keeps page boundaries stable if you change the character cap or switch between the CLI and MCP.
 
@@ -70,6 +70,8 @@ cobrowser mcp
 ```
 
 `cobrowser setup` registers it with Claude Code and Codex when either command is installed. Other MCP clients can start the same command with their normal stdio configuration.
+
+MCP rejects a call before reading the browser if its request ID leaves too little room for the response. The error keeps the original ID and may exceed `maxChars`. Raise `maxChars` and retry.
 
 ## Development
 

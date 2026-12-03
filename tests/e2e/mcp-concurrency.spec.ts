@@ -280,6 +280,51 @@ test('MCP bounds active tools while keeping ping and cancellation available', as
   }
 });
 
+test('MCP rejects a cap that cannot fit the original request id before contacting the helper', async () => {
+  const f = await fixture();
+  try {
+    const id = '"'.repeat(40);
+    f.send(tool(id, 'list_tabs', { maxChars: 100 }));
+    const reply = await f.next(() => true);
+    expect(reply).toEqual({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32602, message: 'Raise maxChars and retry.' },
+    });
+    expect(f.requests).toHaveLength(0);
+    f.send(tool(id, 'list_tabs', { maxChars: 200 }));
+    const retried = await f.next((message) => message.result);
+    expect(retried).toEqual({
+      jsonrpc: '2.0',
+      id,
+      result: { content: [{ type: 'text', text: 'Fast tab list.' }] },
+    });
+    expect(JSON.stringify(retried).length).toBeLessThanOrEqual(200);
+    expect(f.requests.map((request) => request.command)).toEqual(['tabs']);
+  } finally {
+    await f.close();
+  }
+});
+
+test('MCP fits a protocol error when the cap has no room for a tool error', async () => {
+  const f = await fixture();
+  try {
+    const id = 'request-'.padEnd(24, 'x');
+    f.send(tool(id, 'read_tab', { id: 1, maxChars: 100 }));
+    const read = await f.received(1);
+    read.response.end(JSON.stringify({ ok: false, error: { code: 'DENIED', message: 'Denied.' } }));
+    const reply = await f.next(() => true);
+    expect(reply).toEqual({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32000, message: expect.stringContaining('DENIED') },
+    });
+    expect(JSON.stringify(reply).length).toBeLessThanOrEqual(100);
+  } finally {
+    await f.close();
+  }
+});
+
 test('MCP finishes active tools after its input ends', async () => {
   const f = await fixture();
   try {

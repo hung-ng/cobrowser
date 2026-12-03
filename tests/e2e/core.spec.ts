@@ -2383,11 +2383,14 @@ test.describe.serial('core loop', () => {
         jsonrpc: '2.0',
         id: 'y'.repeat(256),
         method: 'tools/call',
-        params: { name: 'list_tabs', arguments: { maxChars: 100 } },
+        params: { name: 'list_tabs', arguments: { match: 'article', maxChars: 1_000 } },
       })
     )[0];
-    expect(JSON.stringify(longIdSuccess).length).toBeLessThanOrEqual(100);
-    expect(longIdSuccess).toMatchObject({ id: null, result: { content: [{ type: 'text' }] } });
+    expect(JSON.stringify(longIdSuccess).length).toBeLessThanOrEqual(1_000);
+    expect(longIdSuccess).toMatchObject({
+      id: 'y'.repeat(256),
+      result: { content: [{ type: 'text', text: expect.stringContaining('Article title') }] },
+    });
     const longIdError = (
       await mcp({
         jsonrpc: '2.0',
@@ -2396,8 +2399,11 @@ test.describe.serial('core loop', () => {
         params: { name: 'list_tabs', arguments: { match: 42, maxChars: 100 } },
       })
     )[0];
-    expect(JSON.stringify(longIdError).length).toBeLessThanOrEqual(100);
-    expect(longIdError).toMatchObject({ id: null, error: { code: -32602 } });
+    expect(longIdError).toEqual({
+      jsonrpc: '2.0',
+      id: 'z'.repeat(256),
+      error: { code: -32602, message: 'MCP tool argument match has an invalid type.' },
+    });
     const fractionalSection = (
       await mcp({
         jsonrpc: '2.0',

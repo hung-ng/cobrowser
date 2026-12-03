@@ -29,11 +29,33 @@ export function* htmlTags(
 }
 
 function htmlTableEnd(markdown: string, start: number): number | undefined {
-  let depth = 0;
-  for (const tag of htmlTags(markdown, start)) {
+  const tags = htmlTags(markdown, start);
+  const first = tags.next();
+  if (first.done || first.value.closing || first.value.start !== start) return undefined;
+  const linked = first.value.name === 'a';
+  if (linked) {
+    const table = tags.next();
+    if (
+      table.done ||
+      table.value.name !== 'table' ||
+      table.value.closing ||
+      markdown.slice(first.value.end, table.value.start).trim()
+    )
+      return undefined;
+  } else if (first.value.name !== 'table') return undefined;
+  let depth = 1;
+  for (const tag of tags) {
     if (tag.name !== 'table') continue;
     depth += tag.closing ? -1 : 1;
-    if (depth === 0) return tag.end;
+    if (depth !== 0) continue;
+    if (!linked) return tag.end;
+    const anchor = tags.next();
+    return !anchor.done &&
+      anchor.value.name === 'a' &&
+      anchor.value.closing &&
+      !markdown.slice(tag.end, anchor.value.start).trim()
+      ? anchor.value.end
+      : undefined;
   }
   return undefined;
 }
@@ -150,10 +172,11 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
       yield { raw, content, kind: 'fence' };
       continue;
     }
-    if (!unclosedTable && /^ {0,3}<table(?=[\s>]|$)/i.test(content)) {
+    const tableStart = /^ {0,3}<(table|a)(?=[\s>]|$)/i.exec(content)?.[1].toLowerCase();
+    if (!unclosedTable && tableStart) {
       const start = lineStart + raw.indexOf(content.trimStart());
       const end = htmlTableEnd(markdown, start);
-      if (end === undefined) unclosedTable = true;
+      if (end === undefined) unclosedTable = tableStart === 'table';
       else {
         tableEnd = end;
         paragraph = false;

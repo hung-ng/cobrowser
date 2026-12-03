@@ -28,7 +28,7 @@ const exportedCode = [
   '>',
   '> [prose link](https://example.test/source)',
   '',
-  '<table><tr><td>Cell</td></tr></table> [After](https://example.test/after-table) **the table**.',
+  '<table><tr><td>Cell&#27; text</td></tr></table> [After](https://example.test/after-table) **the table**.',
   '',
   '## Actual',
   'Actual answer.',
@@ -67,6 +67,10 @@ const fixtures: Record<string, string> = {
     '<td><a href="https://example.test/table-source" title="Table reference">Source label</a></td>' +
     '</tr>\n</table>' +
     '<h2>After the table</h2><pre><code>&lt;table&gt;literal code&lt;/table&gt;</code></pre>',
+  linkedTable:
+    '<h1>Linked table</h1><blockquote><a href="https://example.test/wrapped-source">\n' +
+    '<table><tr><td>Wrapped source</td><td><img alt="Diagram" src="/wrapped.png"></td></tr></table>\n' +
+    '</a></blockquote>',
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
   backticks:
     '<h1>Inline delimiters</h1><p>Use <code>x\\</code> here.</p><p>Keep <code>x\\*</code> literal.</p><p>Prose `<em>styled</em>` stays plain.</p><p>Escaped ` then <code>y\\</code> and <em>styled</em>.</p>' +
@@ -321,6 +325,8 @@ test.describe('extraction correctness', () => {
       expect(read.text).not.toContain('https://example.test/after-table');
       const afterTable = await call(seam, 'find', { id: ids.exported, query: 'After the table' });
       expect(afterTable.data.matches).toEqual([{ line: 'After the table.', section: '1' }]);
+      const cell = await call(seam, 'find', { id: ids.exported, query: 'Cell text' });
+      expect(cell.data.matches).toEqual([{ line: 'Cell text', section: '1' }]);
       expect(read.text).not.toContain('Other answer.');
       for (const literal of ['[list-code](type)', '[quoted-code](type)', '[indented-code](type)']) {
         expect(read.text).toContain(literal);
@@ -402,6 +408,17 @@ test.describe('extraction correctness', () => {
       expect(plain.text).toContain('<code>`alpha` *beta* [name](type)</code>');
       const linked = await call(seam, 'read', { id: ids.imageTable, full: true, links: true });
       expect(linked.text).toContain('href="https://example.test/table-source"');
+    });
+
+    test(`${seam} keeps a link around a table only with links`, async () => {
+      const plain = await call(seam, 'read', { id: ids.linkedTable, full: true });
+      expect(plain.text).toContain('Wrapped source');
+      expect(plain.text).toContain('[image: Diagram]');
+      expect(plain.text).not.toContain('https://example.test/wrapped-source');
+      const linked = await call(seam, 'read', { id: ids.linkedTable, full: true, links: true });
+      expect(linked.text).toContain('href="https://example.test/wrapped-source"');
+      const found = await call(seam, 'find', { id: ids.linkedTable, query: 'Wrapped source' });
+      expect(found.data.matches).toEqual([{ line: 'Wrapped source', section: '1' }]);
     });
 
     test(`${seam} searches rendered prose and literal code`, async () => {
