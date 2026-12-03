@@ -5,6 +5,10 @@ import { stripUnsafeControls } from './text.js';
 const MAX_PDF_STREAM_BYTES = 8 * 1024 * 1024;
 const MAX_PDF_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
 const MAX_PDF_ARRAY_DEPTH = 64;
+const MAX_PDF_INLINE_IMAGE_HEADER_BYTES = 16 * 1024;
+const MAX_PDF_INLINE_IMAGE_INPUT_BYTES = 64 * 1024;
+const PDF_SPACE = /^[\u0000\t\n\f\r ]$/;
+const PDF_DELIMITER = /^[()[\]<>%/]$/;
 
 function pdfString(bytes: Buffer): string {
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
@@ -60,11 +64,17 @@ interface PdfTokenScan {
   start?: number;
   arrayDepth?: number;
   maxTokens?: number;
+  contentLimits?: PdfLimits;
 }
 
 function pdfTokens(
   source: string,
-  { start = 0, arrayDepth = 0, maxTokens = Number.POSITIVE_INFINITY }: PdfTokenScan = {},
+  {
+    start = 0,
+    arrayDepth = 0,
+    maxTokens = Number.POSITIVE_INFINITY,
+    contentLimits,
+  }: PdfTokenScan = {},
 ): { tokens: PdfToken[]; next: number } {
   const tokens: PdfToken[] = [];
   let index = start;
@@ -135,7 +145,18 @@ function pdfTokens(
     }
     let end = index + 1;
     while (end < source.length && !/[\s()[\]<>%/]/.test(source[end])) end++;
-    tokens.push({ kind: 'word', value: source.slice(index, end) });
+    const value = source.slice(index, end);
+    tokens.push({ kind: 'word', value });
+    if (value === 'BI' && contentLimits) {
+      const imageEnd = pdfInlineImageEnd(source, end, contentLimits);
+      if (imageEnd === undefined) {
+        contentLimits.notes.add(
+          'Some PDF inline images could not be skipped safely; later text may be missing.',
+        );
+        return { tokens, next: source.length };
+      }
+      end = imageEnd;
+    }
     index = end;
   }
   return { tokens, next: index };
@@ -171,7 +192,185 @@ function pdfNumber(token: PdfToken | undefined): number | undefined {
   return Number.isFinite(value) ? value : undefined;
 }
 
-function pdfTextOperators(body: string): PdfTextChunk[] {
+const INLINE_IMAGE_KEYS: Record<string, string> = {
+  '/W': '/Width',
+  '/H': '/Height',
+  '/BPC': '/BitsPerComponent',
+  '/CS': '/ColorSpace',
+  '/IM': '/ImageMask',
+  '/F': '/Filter',
+  '/DP': '/DecodeParms',
+  '/D': '/Decode',
+  '/I': '/Interpolate',
+};
+
+const IMAGE_DEVICE_COMPONENTS = new Map([
+  ['/G', 1],
+  ['/DeviceGray', 1],
+  ['/RGB', 3],
+  ['/DeviceRGB', 3],
+  ['/CMYK', 4],
+  ['/DeviceCMYK', 4],
+]);
+
+function pdfInlineImageSize(
+  fields: Map<string, PdfToken>,
+): { bytes: number; rows: number } | undefined {
+  const width = pdfNumber(fields.get('/Width'));
+  const rows = pdfNumber(fields.get('/Height'));
+  if (!width || !rows || !Number.isSafeInteger(width) || !Number.isSafeInteger(rows))
+    return undefined;
+  if (width < 1 || rows < 1) return undefined;
+
+  const mask = fields.get('/ImageMask');
+  if (mask && (mask.kind !== 'word' || !['true', 'false'].includes(mask.value))) return undefined;
+  const imageMask = mask?.value === 'true';
+  const bitsField = fields.get('/BitsPerComponent');
+  const bits = imageMask && !bitsField ? 1 : pdfNumber(bitsField);
+  if (!bits || ![1, 2, 4, 8, 16].includes(bits) || (imageMask && bits !== 1)) return undefined;
+
+  const color = fields.get('/ColorSpace');
+  let components: number | undefined;
+  if (imageMask) components = 1;
+  else if (color?.kind === 'word') components = IMAGE_DEVICE_COMPONENTS.get(color.value);
+  else if (color?.kind === 'array') {
+    const [kind, base, high, lookup] = color.values;
+    const maximum = pdfNumber(high);
+    if (
+      color.values.length === 4 &&
+      kind.kind === 'word' &&
+      ['/Indexed', '/I'].includes(kind.value) &&
+      base.kind === 'word' &&
+      IMAGE_DEVICE_COMPONENTS.has(base.value) &&
+      maximum !== undefined &&
+      Number.isInteger(maximum) &&
+      maximum >= 0 &&
+      maximum <= 255 &&
+      lookup.kind === 'text'
+    )
+      components = 1;
+  }
+  if (!components) return undefined;
+  const rowBits = width * components * bits;
+  const bytes = Math.ceil(rowBits / 8) * rows;
+  return Number.isSafeInteger(rowBits) && bytes <= MAX_PDF_STREAM_BYTES
+    ? { bytes, rows }
+    : undefined;
+}
+
+function pdfInlineImageEndMarker(
+  source: string,
+  end: number | undefined,
+  hasAsciiDelimiter = false,
+): number | undefined {
+  if (end === undefined || (!hasAsciiDelimiter && !PDF_SPACE.test(source[end] || '')))
+    return undefined;
+  while (PDF_SPACE.test(source[end] || '')) end++;
+  if (source.slice(end, end + 2) !== 'EI') return undefined;
+  const after = source[end + 2];
+  return !after || PDF_SPACE.test(after) || PDF_DELIMITER.test(after) ? end + 2 : undefined;
+}
+
+function pdfInlineAsciiEnd(source: string, start: number, hex: boolean): number | undefined {
+  const end = Math.min(source.length, start + MAX_PDF_INLINE_IMAGE_INPUT_BYTES);
+  const alphabet = hex ? /^[0-9a-f]$/i : /^[!-uz]$/;
+  for (let index = start; index < end; index++) {
+    const char = source[index];
+    if (hex && char === '>') return index + 1;
+    if (!hex && char === '~' && index + 1 < end && source[index + 1] === '>') return index + 2;
+    if (!PDF_SPACE.test(char) && !alphabet.test(char)) break;
+  }
+}
+
+function pdfInlineFlateEnd(
+  source: string,
+  start: number,
+  size: { bytes: number; rows: number },
+  limits: PdfLimits,
+): number | undefined {
+  const maxOutputLength = Math.min(
+    size.bytes + size.rows,
+    MAX_PDF_STREAM_BYTES,
+    MAX_PDF_DECOMPRESSED_BYTES - limits.inlineImageBytes,
+  );
+  if (maxOutputLength < size.bytes) return undefined;
+  const input = Buffer.from(
+    source.slice(start, start + MAX_PDF_INLINE_IMAGE_INPUT_BYTES),
+    'latin1',
+  );
+  try {
+    const { buffer, engine } = inflateSync(input, { info: true, maxOutputLength }) as unknown as {
+      buffer: Buffer;
+      engine: { bytesWritten: number };
+    };
+    limits.inlineImageBytes += buffer.length;
+    const consumed = engine.bytesWritten;
+    if (
+      buffer.length >= size.bytes &&
+      Number.isSafeInteger(consumed) &&
+      consumed > 0 &&
+      consumed <= input.length
+    )
+      return start + consumed;
+  } catch {
+    limits.inlineImageBytes += maxOutputLength;
+  }
+}
+
+function pdfInlineImageEnd(source: string, start: number, limits: PdfLimits): number | undefined {
+  const header = source.slice(start, start + MAX_PDF_INLINE_IMAGE_HEADER_BYTES);
+  const fields = new Map<string, PdfToken>();
+  let cursor = 0;
+  let data: number | undefined;
+  while (cursor < header.length) {
+    const key = pdfTokens(header, { start: cursor, maxTokens: 1 });
+    const token = key.tokens[0];
+    if (token?.kind !== 'word') return undefined;
+    if (token.value === 'ID') {
+      data = start + key.next;
+      break;
+    }
+    if (!token.value.startsWith('/')) return undefined;
+    const name = INLINE_IMAGE_KEYS[token.value] ?? token.value;
+    const value = pdfTokens(header, { start: key.next, maxTokens: 1 });
+    const field = value.tokens[0];
+    if (!field || fields.has(name)) return undefined;
+    fields.set(name, field);
+    const valueEnd =
+      field.kind === 'word' && field.value === '<<'
+        ? pdfDictionaryEnd(header, value.next - 2)
+        : value.next;
+    if (valueEnd === undefined) return undefined;
+    cursor = valueEnd;
+  }
+  if (data === undefined) return undefined;
+
+  const filter = fields.get('/Filter');
+  const filters = filter?.kind === 'array' ? filter.values : filter ? [filter] : [];
+  const first = filters[0];
+  const encoding = first?.kind === 'word' ? first.value : '';
+  if (['/AHx', '/ASCIIHexDecode', '/A85', '/ASCII85Decode'].includes(encoding)) {
+    const end = pdfInlineAsciiEnd(source, data, ['/AHx', '/ASCIIHexDecode'].includes(encoding));
+    return pdfInlineImageEndMarker(source, end, true);
+  }
+  if (!PDF_SPACE.test(source[data] || '')) return undefined;
+  const size = pdfInlineImageSize(fields);
+  if (!size) return undefined;
+  const afterCrlf = source.slice(data, data + 2) === '\r\n' ? data + 2 : undefined;
+  if (!filters.length)
+    return (
+      pdfInlineImageEndMarker(source, data + 1 + size.bytes) ??
+      (afterCrlf === undefined
+        ? undefined
+        : pdfInlineImageEndMarker(source, afterCrlf + size.bytes))
+    );
+  if (filters.length === 1 && ['/Fl', '/FlateDecode'].includes(encoding)) {
+    const end = pdfInlineFlateEnd(source, afterCrlf ?? data + 1, size, limits);
+    return pdfInlineImageEndMarker(source, end);
+  }
+}
+
+function pdfTextOperators(body: string, limits: PdfLimits): PdfTextChunk[] {
   const chunks: PdfTextChunk[] = [];
   let currentChunk: PdfTextChunk | undefined;
   let operands: PdfToken[] = [];
@@ -202,7 +401,7 @@ function pdfTextOperators(body: string): PdfTextChunk[] {
     };
     chunks.push(currentChunk);
   };
-  for (const token of pdfTokens(body).tokens) {
+  for (const token of pdfTokens(body, { contentLimits: limits }).tokens) {
     if (token.kind !== 'word' || token.value.startsWith('/') || pdfNumber(token) !== undefined) {
       operands.push(token);
       continue;
@@ -274,6 +473,7 @@ interface PdfObject {
 
 interface PdfLimits {
   decompressedBytes: number;
+  inlineImageBytes: number;
   notes: Set<string>;
 }
 
@@ -591,10 +791,11 @@ function pdfPageText(
   page: PdfObject,
   objects: ReadonlyMap<number, PdfObject>,
   readStreams: (id: number) => string[],
+  limits: PdfLimits,
 ): PdfTextChunk[] {
   const contentReferences = pdfReferences(page.body, 'Contents', objects);
   const documents = (contentReferences.length ? contentReferences : [page.id]).flatMap(readStreams);
-  return pdfTextOperators(documents.join('\n'));
+  return pdfTextOperators(documents.join('\n'), limits);
 }
 
 function pdfText(text: string): string {
@@ -625,7 +826,7 @@ function pdfOutlinePosition(entry: PdfOutlineEntry, chunks: PdfTextChunk[]): num
 export function extractPdfDocument(base64: string): PdfDocumentText {
   const source = Buffer.from(base64, 'base64').toString('latin1');
   const objects = parsePdfObjects(source);
-  const limits: PdfLimits = { decompressedBytes: 0, notes: new Set() };
+  const limits: PdfLimits = { decompressedBytes: 0, inlineImageBytes: 0, notes: new Set() };
   const streams = new Map<number, string[]>();
   const readStreams = (id: number) => {
     const cached = streams.get(id);
@@ -643,7 +844,7 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
     if (!documents.length && !/\bstream(?:\r\n|\r|\n)/.test(source)) documents.push(source);
     return {
       markdown: pdfText(
-        pdfTextOperators(documents.join('\n'))
+        pdfTextOperators(documents.join('\n'), limits)
           .map((chunk) => chunk.text)
           .join('\n'),
       ),
@@ -653,7 +854,7 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
   }
   const pageIndexes = new Map(pageReferences.map((id, index) => [id, index]));
   const pageChunks = pageReferences.map((id) =>
-    pdfPageText(objects.get(id)!, objects, readStreams),
+    pdfPageText(objects.get(id)!, objects, readStreams, limits),
   );
   const outline = pdfOutlineEntries(objects, pageIndexes);
   const headings = new Map<number, Map<number, string[]>>();

@@ -109,3 +109,17 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
 export function pdfTextPage(text: string): PdfPageFixture {
   return { streams: [`BT /F1 12 Tf 72 720 Td ${pdfLiteralText(text)} Tj ET`] };
 }
+
+export function pdfInlineImagePage(
+  entries: string,
+  data: string,
+  separator = '\n',
+): PdfPageFixture {
+  return {
+    streams: [
+      'BT /F1 12 Tf 72 720 Td (Caption before image) Tj ET\n' +
+        `q 16 0 0 16 72 600 cm\nBI ${entries} ID ${data}${separator}EI Q\n` +
+        'BT /F1 12 Tf 72 540 Td (Caption after image) Tj ET',
+    ],
+  };
+}

@@ -2564,13 +2564,20 @@ test.describe.serial('core loop', () => {
         jsonrpc: '2.0',
         id: 'y'.repeat(256),
         method: 'tools/call',
-        params: { name: 'list_tabs', arguments: { match: 'article', maxChars: 1_000 } },
+        params: { name: 'list_tabs', arguments: { match: 'Article title', maxChars: 1_000 } },
       })
     )[0];
     expect(JSON.stringify(longIdSuccess).length).toBeLessThanOrEqual(1_000);
     expect(longIdSuccess).toMatchObject({
       id: 'y'.repeat(256),
-      result: { content: [{ type: 'text', text: expect.stringContaining('Article title') }] },
+      result: {
+        content: [{ type: 'text', text: expect.stringContaining('Article title') }],
+        structuredContent: {
+          data: {
+            tabs: expect.arrayContaining([expect.objectContaining({ title: 'Article title' })]),
+          },
+        },
+      },
     });
     const longIdError = (
       await mcp({

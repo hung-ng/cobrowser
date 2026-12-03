@@ -10,6 +10,7 @@ import { extensionBuildRevision } from '../../src/shared/extension-build.js';
 import { PROTOCOL_VERSION, VERSION } from '../../src/shared/constants.js';
 import {
   pdfFixture,
+  pdfInlineImagePage,
   pdfTextPage,
   type PdfOutlineFixture,
   type PdfPageFixture,
@@ -246,6 +247,15 @@ test('reads page content streams through an indirect PDF array in order', async 
   expect(page.text).not.toContain('Title page');
   const found = await pdf.request('find', { id, query: 'Second stream' });
   expect(found.data.matches).toEqual([{ line: 'Second stream', section: '2' }]);
+});
+
+test('reads and finds captions after an inline PDF image', async ({ pdf }) => {
+  const id = pdf.add([pdfInlineImagePage('/W 1 /H 1 /BPC 8 /CS /G', '(')]);
+  const page = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(page.text).toContain('Caption before image\n\nCaption after image');
+  expect(page.data.note).toBeUndefined();
+  const found = await pdf.request('find', { id, query: 'Caption after image' });
+  expect(found.data.matches).toEqual([{ line: 'Caption after image', section: '1' }]);
 });
 
 test('extracts captions when PDF image streams exceed the text decode budget', async ({ pdf }) => {
