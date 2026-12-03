@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -177,7 +177,7 @@ test('setup rejects shared native-host directories before changing working regis
   });
 });
 
-test('setup reloads only changed extension files while always restarting helpers', async () => {
+test('doctor flags a stale extension and setup reloads it while restarting the helper', async () => {
   await withInstall(async ({ home, hosts, run }) => {
     expect((await run('setup', '--browser', 'chrome', '--native-hosts-dir', hosts)).code).toBe(0);
     await mkdir(path.join(home, 'run'));
@@ -186,6 +186,8 @@ test('setup reloads only changed extension files while always restarting helpers
       await readFile(path.join(home, 'extension/service-worker.js'), 'utf8'),
     )?.[1];
     expect(revision).toBeTruthy();
+    const version = (await run('--version')).stdout.trim();
+    let connected = true;
     let reportedRevision: string | undefined = revision;
     const server = createServer((request, response) => {
       let body = '';
@@ -198,22 +200,50 @@ test('setup reloads only changed extension files while always restarting helpers
           JSON.stringify({
             ok: true,
             ...(request.url === '/v1/status'
-              ? { data: { connected: true, extensionRevision: reportedRevision } }
+              ? {
+                  data: {
+                    connected,
+                    version,
+                    protocol: 1,
+                    extensionRevision: reportedRevision,
+                  },
+                }
               : {}),
           }),
         );
       });
     });
-    await new Promise<void>((resolve) =>
-      server.listen(path.join(home, 'run/chrome.sock'), resolve),
-    );
+    const socket = path.join(home, 'run/chrome.sock');
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
     try {
+      await chmod(socket, 0o600);
+      const current = await run('doctor', '--json');
+      expect(current.code, current.stdout).toBe(0);
+      expect(current.stdout).toContain('ok chrome helper and extension are connected');
       expect((await run('setup', '--browser', 'chrome')).code).toBe(0);
       expect(restarts).toEqual([{ reloadExtension: false }]);
       reportedRevision = '0'.repeat(64);
+      const stale = await run('doctor', '--json');
+      expect(stale.code, stale.stdout).toBe(1);
+      expect(stale.stdout).toContain(
+        'cobrowser setup --browser chrome to reload the stale extension',
+      );
+      expect(stale.stdout).not.toContain('ok chrome helper and extension are connected');
+      connected = false;
+      const rejected = await run('doctor', '--json');
+      expect(rejected.code, rejected.stdout).toBe(1);
+      expect(rejected.stdout).toContain(
+        'cobrowser setup --browser chrome to reload the stale extension',
+      );
+      expect(rejected.stdout).not.toContain('check the extension connection in its popup');
       expect((await run('setup', '--browser', 'chrome')).code).toBe(0);
       expect(restarts.at(-1)).toEqual({ reloadExtension: true });
       reportedRevision = undefined;
+      const disconnected = await run('doctor', '--json');
+      expect(disconnected.code, disconnected.stdout).toBe(1);
+      expect(disconnected.stdout).toContain('check the extension connection in its popup');
+      connected = true;
+      expect((await run('doctor', '--json')).code).toBe(0);
       expect((await run('setup', '--browser', 'chrome')).code).toBe(0);
       expect(restarts.at(-1)).toEqual({ reloadExtension: true });
       reportedRevision = revision;

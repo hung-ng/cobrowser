@@ -374,10 +374,6 @@ function readCommand(tabIds: number[], params: RequestBody, browser?: string): s
   return args.join(' ');
 }
 
-function continuationCommand(text: string): string | undefined {
-  return /\n\n(?:next|more): ([^\n]+)$/.exec(text)?.[1];
-}
-
 function tabsCommand(offset: number, params: RequestBody, browser?: string): string {
   const args = [...commandPrefix(browser), 'tabs'];
   if (params.match) {
@@ -441,7 +437,18 @@ interface RenderedRead {
   text: string;
   pages?: number;
   pageSize?: number;
+  nextCommand?: string;
   retryCommand?: string;
+}
+
+function renderReadContinuation(
+  prefix: string,
+  command: string,
+  cap: number,
+  label = 'next',
+): Pick<RenderedRead, 'text' | 'nextCommand'> {
+  const text = withContinuation(prefix, command, cap, label);
+  return { text, nextCommand: text.endsWith(`\n\n${label}: ${command}`) ? command : undefined };
 }
 
 function pagedText(
@@ -482,7 +489,7 @@ function pagedText(
     const largerCap = { ...params, maxChars: continuationMaxChars(maxCharsFor(params.maxChars)) };
     const retryCommand = pageCommand(tabId, section, pageNumber ?? 1, largerCap, browser);
     return {
-      text: withContinuation('', retryCommand, cap, 'more'),
+      ...renderReadContinuation('', retryCommand, cap, 'more'),
       ...fixedPaging,
       retryCommand,
     };
@@ -528,7 +535,7 @@ function pagedText(
   const base = `${prefix}${pages[start]}${noteText}`;
   if (jsonTextSize(base + (next ? `\n\nnext: ${next}` : '')) > cap) return retryWithLargerCap();
   return {
-    text: next ? withNext(base, next, cap) : capText(base, cap).text,
+    ...(next ? renderReadContinuation(base, next, cap) : { text: base }),
     pages: pages.length,
     pageSize: pageParams.pageSize,
   };
@@ -541,15 +548,6 @@ function withNext(text: string, command: string, cap: number): string {
 function withContinuation(text: string, command: string, cap: number, label: string): string {
   const rendered = `${text}\n\n${label}: ${command}`;
   return capText(rendered, cap, command, label).text;
-}
-
-function withAdditionalNext(text: string, command: string, cap: number): string | undefined {
-  const continuation = /\n\n(next|more): ([^\n]+)$/.exec(text);
-  if (!continuation || continuation[2] === command) return withNext(text, command, cap);
-  const suffix = `\n\n${continuation[1]}: ${continuation[2]}\n\nalso: ${command}`;
-  if (jsonTextSize(suffix) > cap) return undefined;
-  const prefix = text.slice(0, continuation.index);
-  return `${capText(prefix, cap - jsonTextSize(suffix)).text}${suffix}`;
 }
 
 function readBody(markdown: string, params: RequestBody): string {
@@ -727,7 +725,7 @@ function formatRead(
   const hasHeadings = page.sections.some((section) => section.level > 0);
   if (!hasHeadings) {
     return {
-      text: withNext(
+      ...renderReadContinuation(
         `${prefix}${rendered.pages === undefined ? 'Read a page with a larger character cap.' : `${rendered.pages} pages`}${note ? `\n\n${note}` : ''}`,
         rendered.retryCommand ??
           pageCommand(tab.id, undefined, 1, { ...params, pageSize: rendered.pageSize }, browser),
@@ -743,7 +741,7 @@ function formatRead(
       ? pageCommand(tab.id, undefined, 1, params, browser)
       : readCommand([tab.id], { ...params, section: firstSection }, browser);
   return {
-    text: withNext(`${prefix}${outline}${note ? `\n\n${note}` : ''}`, next, cap),
+    ...renderReadContinuation(`${prefix}${outline}${note ? `\n\n${note}` : ''}`, next, cap),
     pages: rendered.pages,
   };
 }
@@ -1246,9 +1244,10 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const guardUrls: string[] = [];
           const guardTabs: GuardTab[] = [];
           let text = '';
+          let nextCommand: string | undefined;
           let remaining: string | undefined;
           for (let index = 0; index < ids.length; index++) {
-            if (index > 0 && continuationCommand(text)) {
+            if (nextCommand) {
               remaining = readCommand(ids.slice(index), body, commandBrowser);
               break;
             }
@@ -1269,11 +1268,11 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             guardUrls.push(item.page.url, ...item.sourceUrls);
             guardTabs.push({ id: item.id, url: item.page.url, documentEpoch: item.documentEpoch });
             text = candidate;
+            nextCommand = rendered.nextCommand;
           }
-          if (remaining && continuationCommand(text) !== remaining) {
-            const combined = withAdditionalNext(text, remaining, textCap);
-            const original = text.replace(/\n\n(?:next|more): [^\n]+$/, '');
-            if (combined !== undefined && combined.startsWith(original)) text = combined;
+          if (remaining && nextCommand !== remaining) {
+            const combined = `${text}\n\n${nextCommand ? 'also' : 'next'}: ${remaining}`;
+            if (jsonTextSize(combined) <= textCap) text = combined;
             else
               text = withNext(
                 '',
@@ -1284,7 +1283,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 ),
                 textCap,
               );
-          } else text = capText(text, textCap).text;
+          }
           await ensureActive(guardUrls, guardTabs);
           for (const item of items)
             await recordRead({

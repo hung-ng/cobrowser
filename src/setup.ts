@@ -959,6 +959,9 @@ export async function doctor(): Promise<DoctorResult> {
   }
   if (!(await checkMcpRegistration('claude', runtime, lines))) ok = false;
   if (!(await checkMcpRegistration('codex', runtime, lines))) ok = false;
+  const installedRevision = extensionReady
+    ? extensionBuildRevision(path.dirname(extension))
+    : undefined;
   const run = path.join(root, 'run');
   try {
     const sockets = (await fsp.readdir(run)).filter(
@@ -985,11 +988,17 @@ export async function doctor(): Promise<DoctorResult> {
         } else if (status.version !== VERSION || status.protocol !== PROTOCOL_VERSION) {
           lines.push(`fix run cobrowser setup to update the ${browser} helper`);
           ok = false;
-        } else if (status.connected) lines.push(`ok ${browser} helper and extension are connected`);
-        else {
+        } else if (
+          installedRevision &&
+          status.extensionRevision &&
+          installedRevision !== status.extensionRevision
+        ) {
+          lines.push(`fix run cobrowser setup --browser ${browser} to reload the stale extension`);
+          ok = false;
+        } else if (!status.connected) {
           lines.push(`fix open ${browser} and check the extension connection in its popup`);
           ok = false;
-        }
+        } else lines.push(`ok ${browser} helper and extension are connected`);
       }
     }
   } catch {

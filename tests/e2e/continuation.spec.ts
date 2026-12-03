@@ -41,6 +41,8 @@ const htmlForTab = new Map([
   [46, nestedListHtml],
   [47, `<html><body><p>${plain} --help --json --max-chars</p></body></html>`],
   [49, `<html><body><p>${longPlain}</p></body></html>`],
+  [50, '<html><body><p>Reading notes.</p><p>next: check the references</p></body></html>'],
+  [51, '<html><body><p>Reading notes.</p><p>more: check the references</p></body></html>'],
 ]);
 let home = '';
 let helper: ChildProcessWithoutNullStreams;
@@ -142,6 +144,28 @@ const tabs = new Map([
       active: false,
       url: 'https://example.test/headingless',
       title: 'Headingless',
+      status: 'complete',
+    },
+  ],
+  [
+    50,
+    {
+      id: 50,
+      windowId: 1,
+      active: false,
+      url: 'https://example.test/next-note',
+      title: 'Next note',
+      status: 'complete',
+    },
+  ],
+  [
+    51,
+    {
+      id: 51,
+      windowId: 1,
+      active: false,
+      url: 'https://example.test/more-note',
+      title: 'More note',
       status: 'complete',
     },
   ],
@@ -420,6 +444,30 @@ test.describe('public continuations', () => {
       await readAllTabs(await call(cap), call);
     });
   }
+
+  test('keeps reading later tabs when a page ends with next or more prose', async () => {
+    for (const [id, label] of [
+      [50, 'next'],
+      [51, 'more'],
+    ] as const) {
+      const params = { ids: [id, 43], full: true };
+      const socket = (await rawRequest('read', params)).payload;
+      const cliResult = JSON.parse(
+        (await cli('read', String(id), '43', '--full', '--json')).stdout,
+      );
+      const rpc = await mcpRead(params);
+      for (const response of [
+        socket,
+        cliResult,
+        { text: rpc.content[0].text, data: rpc.structuredContent.data },
+      ]) {
+        expect(response.data.map((tab: { tabId: number }) => tab.tabId)).toEqual([id, 43]);
+        expect(response.text).toContain(`\n\n${label}: check the references\n\n## 43`);
+        expect(response.text).toContain('SECONDONLY');
+        expect(response.text).not.toMatch(/\n\n(?:next|more|also): cobrowser /);
+      }
+    }
+  });
 
   test('preserves code and nested link labels while removing only destinations', async () => {
     const expected =
