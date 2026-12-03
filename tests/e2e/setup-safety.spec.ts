@@ -985,6 +985,39 @@ test('setup keeps the working extension when the source worker has a syntax erro
   });
 });
 
+for (const ownership of ['managed', 'user-owned']) {
+  test(`setup keeps the ${ownership} skill when the packaged skill is invalid`, async () => {
+    await withInstall(async (install) => {
+      const user = path.join(install.root, 'user');
+      const skill = path.join(user, '.agents/skills/cobrowser');
+      if (ownership === 'user-owned') {
+        await rm(path.join(skill, '.cobrowser-managed'));
+        await writeFile(path.join(skill, 'SKILL.md'), '---\nname: cobrowser\n---\nUser skill.\n');
+      }
+      const before = await filesUnder(skill);
+      const broken = path.join(install.root, 'broken-source');
+      await cp(currentSource, broken, { recursive: true });
+      await writeFile(
+        path.join(broken, 'skills/cobrowser/SKILL.md'),
+        '---\nname: wrong-skill\n---\n',
+      );
+      const claudeLink = path.join(user, '.claude/skills/cobrowser');
+      await rm(claudeLink);
+
+      const result = await install.run(setupArgs(install.root, 'second'), { source: broken });
+      expect(result.code, result.stderr).toBe(0);
+      expect(await filesUnder(skill)).toEqual(before);
+      expect(result.stdout).toContain(
+        ownership === 'managed' ? 'packaged cobrowser agent skill' : 'left the existing skill',
+      );
+      expect(result.stdout).not.toContain('cobrowser skill installed');
+      expect((await lstat(claudeLink)).isSymbolicLink()).toBe(true);
+      await assertRegistrations(install, ['original', 'second'], currentVersion);
+      expect((await install.run(['doctor', '--json'])).code).toBe(0);
+    });
+  });
+}
+
 test('staged manifest validation rejects corruption before core replacement', async () => {
   await withInstall(async (install) => {
     const before = await filesUnder(install.home);

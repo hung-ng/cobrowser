@@ -863,12 +863,19 @@ async function installSkill(messages: string[]) {
       await fsp.rm(staging, { recursive: true, force: true });
       try {
         await fsp.cp(source, staging, { recursive: true, force: true });
-        await writeFileAtomic(path.join(staging, SKILL_MARKER), SKILL_MARKER_CONTENT, 0o600);
-        await replaceDirectory(staging, canonical);
+        if (isCobrowserSkill(path.join(staging, 'SKILL.md'))) {
+          await writeFileAtomic(path.join(staging, SKILL_MARKER), SKILL_MARKER_CONTENT, 0o600);
+          await replaceDirectory(staging, canonical);
+          messages.push(`cobrowser skill installed in ${canonicalRoot}`);
+        } else {
+          messages.push(
+            `The packaged cobrowser agent skill at ${source} is invalid, so reinstall cobrowser and run setup again.`,
+          );
+          if (!isCobrowserSkill(path.join(canonical, 'SKILL.md'))) return;
+        }
       } finally {
         await fsp.rm(staging, { recursive: true, force: true });
       }
-      messages.push(`cobrowser skill installed in ${canonicalRoot}`);
     }
   } catch {
     return;

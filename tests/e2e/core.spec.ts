@@ -2358,6 +2358,26 @@ test.describe.serial('core loop', () => {
     await (await worker()).evaluate(() => chrome.storage.local.set({ paused: false }));
   });
 
+  test('reports a missing window when a screenshot cannot be captured there', async () => {
+    const ids = await (
+      await worker()
+    ).evaluate(async () => (await chrome.windows.getAll()).map((window) => window.id ?? 0));
+    const missingWindow = Math.max(0, ...ids) + 1;
+    const output = path.join(home, 'missing-window.png');
+    const result = await failedCommand(
+      '--browser',
+      'chromium',
+      'screenshot',
+      '--window',
+      String(missingWindow),
+      '--out',
+      output,
+    );
+    expect(result.stderr).toContain('TAB_NOT_FOUND');
+    expect(result.stderr).toContain('choose an open window');
+    expect(existsSync(output)).toBe(false);
+  });
+
   test('redacts credentials from returned page content', async () => {
     const page = await context.newPage();
     await page.goto(url('credentials.test', '/links'));

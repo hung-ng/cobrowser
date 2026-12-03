@@ -1452,12 +1452,16 @@ async function selection(tabId?: number) {
 }
 
 async function screenshot(windowId?: number) {
-  const window =
+  const window = await (
     windowId === undefined
-      ? await chrome.windows.getLastFocused({ windowTypes: ['normal'] })
-      : await chrome.windows.get(windowId);
-  if (window.id === undefined)
-    throw Object.assign(new Error('No browser window was found.'), { code: 'TAB_NOT_FOUND' });
+      ? chrome.windows.getLastFocused({ windowTypes: ['normal'] })
+      : chrome.windows.get(windowId)
+  ).catch(() => undefined);
+  if (window?.id === undefined)
+    throw Object.assign(
+      new Error('The browser window was not found, so choose an open window and try again.'),
+      { code: 'TAB_NOT_FOUND' },
+    );
   const expectedActivation = activationVersions.get(window.id) ?? 0;
   const active = await chrome.tabs.query({ windowId: window.id, active: true });
   const tab = active[0];

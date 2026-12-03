@@ -22,16 +22,22 @@ describe('extracted code whitespace', () => {
     expect(page.markdown).toContain('```\n\nAfter.');
   });
 
-  it('keeps bare and highlighted preformatted text literal in reads and search', () => {
+  it('keeps preformatted text literal in reads and search', () => {
     const source =
       'Status: *literal* [name](type)  \n\n# literal heading\n    keep spacing\n  ```\nLast line';
     const highlighted = source
       .replace('Status:', '<span class="token">Status:</span>')
       .replace('\n    keep spacing', '<br>    keep spacing');
-    for (const pre of [source, highlighted]) {
+    for (const [pre, language] of [
+      [source, ''],
+      [highlighted, ''],
+      [`<code class="sample language-md">${source}</code>`, 'md'],
+    ]) {
       const page = converted(`<h1>Output</h1><pre>${pre}</pre><h2>After</h2>`);
       const read = plainLinks(page.markdown);
-      expect(read).toBe(['# Output', '', '````', source, '````', '', '## After'].join('\n'));
+      expect(read).toBe(
+        ['# Output', '', '````' + language, source, '````', '', '## After'].join('\n'),
+      );
       expect(
         flattenSections(page.sections).map(({ number, title }) => ({ number, title })),
       ).toEqual([
@@ -44,6 +50,7 @@ describe('extracted code whitespace', () => {
       expect(findInMarkdown(read, '[name](type)')).toEqual([
         { line: 'Status: *literal* [name](type)  ', section: '1' },
       ]);
+      expect(findInMarkdown(read, 'After')).toEqual([{ line: 'After', section: '1.1' }]);
     }
   });
 });

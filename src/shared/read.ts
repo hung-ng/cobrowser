@@ -76,19 +76,22 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
   }
   turndown.use(gfm);
   turndown.addRule('preformattedText', {
-    filter: (node) => node.nodeName === 'PRE' && node.firstChild?.nodeName !== 'CODE',
+    filter: 'pre',
     replacement: (_content, node) => {
-      let pre = node;
-      if (node.querySelector('br')) {
-        pre = node.cloneNode(true) as typeof node;
-        for (const lineBreak of Array.from(pre.querySelectorAll('br'))) lineBreak.replaceWith('\n');
+      const code = node.firstChild?.nodeName === 'CODE' ? node.firstElementChild : null;
+      const language = code?.getAttribute('class')?.match(/language-(\S+)/)?.[1] ?? '';
+      let source = code ?? node;
+      if (!code && node.querySelector('br')) {
+        source = node.cloneNode(true) as typeof node;
+        for (const lineBreak of Array.from(source.querySelectorAll('br')))
+          lineBreak.replaceWith('\n');
       }
-      const text = pre.textContent ?? '';
+      const text = source.textContent ?? '';
       let fenceLength = 3;
       for (const match of text.matchAll(/^ {0,3}(`{3,})/gm))
         fenceLength = Math.max(fenceLength, match[1].length + 1);
       const fence = '`'.repeat(fenceLength);
-      return `\n\n${fence}\n${text.replace(/\n$/, '')}\n${fence}\n\n`;
+      return `\n\n${fence}${language}\n${text.replace(/\n$/, '')}\n${fence}\n\n`;
     },
   });
   turndown.addRule('retainedTable', {
