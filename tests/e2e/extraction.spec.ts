@@ -9,6 +9,7 @@ const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
 const code = 'const message = `alpha\n\n\nomega`;\n\n\nconst literal = "[name](type) a_b *keep*";';
 const ordinary = '<p>Ordinary context words.</p>'.repeat(30);
+const outlineSource = `https://example.test/outline-source/${'reference-'.repeat(30)}`;
 const exportedCode = [
   '# Root',
   '',
@@ -70,7 +71,7 @@ const fixtures: Record<string, string> = {
   unicode: `<h1>Turkish notes</h1><p>${'İstanbul '.repeat(150)}NEEDLETARGET ${'tail '.repeat(50)}</p><p>${'🐈'.repeat(91)}SCALARMATCH${'🐈'.repeat(100)}</p><p>${'İstanbul '.repeat(150)}ΟΣ ${'tail '.repeat(50)}</p>${ordinary}`,
   sections:
     '<h1>Costs</h1><p>Plans.</p><h2>Monthly price</h2><p>$10</p><h2>Yearly price</h2><p>$100</p><h3>Cancellation is free</h3><p>Terms.</p><h1>Unselected sibling</h1><p>Other plan.</p>',
-  outline: `<h1>Outline root</h1><p>Root intro.</p><h2><del>~</del> Outline child <a href="https://example.test/outline-source">source</a></h2><p>${'content '.repeat(1550)}</p><h1>Outline sibling</h1><p>Sibling only.</p>`,
+  outline: `<h1>Outline root</h1><p>Root intro.</p><h2><del>~</del> Outline child <a href="${outlineSource}">source</a></h2><p>${'content '.repeat(1550)}</p><h1>Outline sibling</h1><p>Sibling only.</p>`,
   query:
     '<h1>Query controls</h1><div id="first" class="pick">First<br>line two<span hidden>Hidden extra</span></div><div id="empty" class="pick"><span style="display:none">Unavailable option</span></div><svg><text id="svg-text">Vector text</text></svg>',
 };
@@ -468,9 +469,13 @@ test.describe('extraction correctness', () => {
       expect(outline.text).toContain(`${heading.number}. ~~~ Outline child source`);
       expect(outline.text).not.toContain('outline-source');
       const withLinks = await call(seam, 'read', { id: ids.outline, links: true });
-      const linkedTitle = '~~~ Outline child [source](https://example.test/outline-source)';
+      const linkedTitle = `~~~ Outline child [source](${outlineSource})`;
       expect(withLinks.text).toContain(`${heading.number}. ${linkedTitle}`);
       expect(withLinks.data.sections).toContainEqual({ ...heading, title: linkedTitle });
+      const sized = await call(seam, 'read', { id: ids.outline, pageSize: 120 });
+      expect(sized.text).toContain(
+        `next: cobrowser read ${ids.outline} --section ${sized.data.sections[0].number} --page-size 120`,
+      );
       const selected = await call(seam, 'read', { id: ids.outline, section: heading.number });
       expect(body(selected.text)).toContain('## ~~~ Outline child source');
       expect(body(selected.text)).not.toContain('Sibling only.');

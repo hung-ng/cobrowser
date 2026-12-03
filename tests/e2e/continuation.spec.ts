@@ -554,6 +554,20 @@ test.describe('public continuations', () => {
     expect(next).toMatch(/--page 1 --page-size \d+/);
   });
 
+  test('raises the cap in the first command when the outline cannot fit a page', async () => {
+    const maxChars = 155;
+    for (const pageSize of [undefined, 350]) {
+      const outline = await rawRequest('read', { id: 49, maxChars, pageSize });
+      expect(outline.body.length).toBeLessThanOrEqual(maxChars);
+      const { next } = splitContinuation(outline.payload.text);
+      expect(next).toMatch(/--page 1/);
+      const nextCap = Number(/--max-chars (\d+)$/.exec(next ?? '')?.[1]);
+      expect(nextCap).toBeGreaterThan(maxChars);
+      if (pageSize === undefined) expect(await follow(next!)).toContain('word0 word1');
+      else expect(next).toContain(`--page-size ${pageSize}`);
+    }
+  });
+
   test('keeps an outline with one page whole across continuation cap changes', async () => {
     const rpc = await mcpRead({ id: 49 });
     expect(rpc.structuredContent.data.pages).toBe(1);

@@ -390,6 +390,7 @@ function sectionCommand(
   browser?: string,
 ): string {
   const args = [...commandPrefix(browser), 'read', String(tabId), '--section', section];
+  if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize));
   if (params.full) args.push('--full');
   if (params.links) args.push('--links');
   if (params.maxChars !== undefined) args.push('--max-chars', commandArg(params.maxChars));
@@ -459,6 +460,7 @@ interface RenderedRead {
   text: string;
   pages?: number;
   pageSize?: number;
+  retryCommand?: string;
 }
 
 function pagedText(
@@ -495,21 +497,21 @@ function pagedText(
       pageSize: physicalPages ? undefined : Math.max(1, jsonTextSize(text)),
     };
   }
-  const largerCap = { ...params, maxChars: continuationMaxChars(maxCharsFor(params.maxChars)) };
+  function retryWithLargerCap(): RenderedRead {
+    const largerCap = { ...params, maxChars: continuationMaxChars(maxCharsFor(params.maxChars)) };
+    const retryCommand = pageCommand(tabId, section, pageNumber ?? 1, largerCap, browser);
+    return {
+      text: withContinuation('', retryCommand, cap, 'more'),
+      ...fixedPaging,
+      retryCommand,
+    };
+  }
   if (
     jsonTextSize(
       prefix + noteText + `\n\nnext: ${pageCommand(tabId, section, 2, params, browser)}`,
     ) >= cap
   )
-    return {
-      text: withContinuation(
-        '',
-        pageCommand(tabId, section, pageNumber || 1, largerCap, browser),
-        cap,
-        'more',
-      ),
-      ...fixedPaging,
-    };
+    return retryWithLargerCap();
   let budget = params.pageSize ?? Math.max(1, cap - jsonTextSize(prefix + noteText) - 80);
   let pages: string[] = fixedPages || [];
   if (!physicalPages && params.pageSize === undefined)
@@ -543,16 +545,7 @@ function pagedText(
       ? pageCommand(tabId, section, start + 2, pageParams, browser)
       : undefined;
   const base = `${prefix}${pages[start]}${noteText}`;
-  if (jsonTextSize(base + (next ? `\n\nnext: ${next}` : '')) > cap)
-    return {
-      text: withContinuation(
-        '',
-        pageCommand(tabId, section, start + 1, largerCap, browser),
-        cap,
-        'more',
-      ),
-      ...fixedPaging,
-    };
+  if (jsonTextSize(base + (next ? `\n\nnext: ${next}` : '')) > cap) return retryWithLargerCap();
   return {
     text: next ? withNext(base, next, cap) : capText(base, cap).text,
     pages: pages.length,
@@ -755,7 +748,8 @@ function formatRead(
     return {
       text: withNext(
         `${prefix}${rendered.pages === undefined ? 'Read a page with a larger character cap.' : `${rendered.pages} pages`}${note ? `\n\n${note}` : ''}`,
-        pageCommand(tab.id, undefined, 1, { ...params, pageSize: rendered.pageSize }, browser),
+        rendered.retryCommand ??
+          pageCommand(tab.id, undefined, 1, { ...params, pageSize: rendered.pageSize }, browser),
         cap,
       ),
       pages: rendered.pages,
@@ -792,13 +786,14 @@ function pageData(
   pages: number | undefined,
   params: RequestBody,
 ): Record<string, unknown> {
+  const sectionTitleLimit = params.links ? responseCap(params) : 200;
   return {
     url: safeUrl(page.url),
     title: oneLine(pdfSafeText(page.title), 200),
     words: page.words,
     sections: flattenSections(page.sections).map(({ number, title, level, words }) => ({
       number,
-      title: oneLine(pdfSafeText(readSectionTitle(title, params)), 200),
+      title: oneLine(pdfSafeText(readSectionTitle(title, params)), sectionTitleLimit),
       level,
       words,
     })),
