@@ -702,6 +702,76 @@ test.describe('public continuations', () => {
     expect((await rawRequest('read', { ...params, section: '2' })).payload.data.pages).toBe(1);
   });
 
+  test('keeps the fixed page count when the complete section list exceeds the cap', async () => {
+    const params = { id: 53, section: '1', page: 1, pageSize: 120, full: true };
+    const readCli = async (maxChars: number) => {
+      const { stdout } = await cli(
+        'read',
+        '53',
+        '--section',
+        '1',
+        '--page',
+        '1',
+        '--page-size',
+        '120',
+        '--full',
+        '--max-chars',
+        String(maxChars),
+        '--json',
+      );
+      expect(stdout.length).toBeLessThanOrEqual(maxChars);
+      return JSON.parse(stdout);
+    };
+    const fullCap = 10_000;
+    const full = (await rawRequest('read', { ...params, maxChars: fullCap })).payload;
+    const { sections, ...metadata } = full.data;
+    expect(sections).toHaveLength(22);
+    expect(metadata.pages).toBeGreaterThan(1);
+    expect(await readCli(fullCap)).toEqual(full);
+    expect((await mcpRead({ ...params, maxChars: fullCap })).structuredContent.data).toEqual(
+      full.data,
+    );
+
+    const maxChars = 600;
+    const socket = await rawRequest('read', { ...params, maxChars });
+    const fromCli = await readCli(maxChars);
+    const fromMcp = await mcpRead({ ...params, maxChars });
+    expect(socket.body.length).toBeLessThanOrEqual(maxChars);
+    const text = full.text.replace(/--max-chars 10000$/, '--max-chars 600');
+    for (const reply of [socket.payload, fromCli]) {
+      expect(reply.text).toBe(text);
+      expect.soft(reply.data).toEqual(metadata);
+    }
+    expect(fromMcp.content).toEqual([{ type: 'text', text }]);
+    expect.soft(fromMcp.structuredContent?.data).toEqual(metadata);
+
+    const rpcId = '"\\'.repeat(40);
+    const completeRpcResult = (cap: number) => ({
+      content: [
+        {
+          type: 'text',
+          text: full.text.replace(/--max-chars 10000$/, `--max-chars ${cap}`),
+        },
+      ],
+      structuredContent: { data: full.data },
+    });
+    const exactCap = JSON.stringify({
+      jsonrpc: '2.0',
+      id: rpcId,
+      result: completeRpcResult(1_000),
+    }).length;
+    expect(exactCap).toBeGreaterThanOrEqual(1_000);
+    expect(exactCap).toBeLessThan(10_000);
+    expect(await mcpTool('read_tab', { ...params, maxChars: exactCap }, rpcId)).toEqual(
+      completeRpcResult(exactCap),
+    );
+    const tightened = await mcpTool('read_tab', { ...params, maxChars: exactCap - 1 }, rpcId);
+    expect(tightened).toEqual({
+      ...completeRpcResult(exactCap - 1),
+      structuredContent: { data: metadata },
+    });
+  });
+
   test('returns the last fixed page when only the page itself fits', async () => {
     const params = { id: 43, full: true, page: 2, pageSize: 9 };
     const uncapped = (await rawRequest('read', params)).payload;
@@ -732,6 +802,15 @@ test.describe('public continuations', () => {
     const result = { content: [{ type: 'text', text: uncapped.text }] };
     const mcpCap = JSON.stringify({ jsonrpc: '2.0', id: 1, result }).length;
     expect(await mcpRead({ ...params, maxChars: mcpCap })).toEqual(result);
+
+    const withCount = { ...expected, data: { pages: 2 } };
+    const countCap = JSON.stringify(withCount).length;
+    expect
+      .soft((await rawRequest('read', { ...params, maxChars: countCap })).payload)
+      .toEqual(withCount);
+    const resultWithCount = { ...result, structuredContent: { data: withCount.data } };
+    const mcpCountCap = JSON.stringify({ jsonrpc: '2.0', id: 1, result: resultWithCount }).length;
+    expect.soft(await mcpRead({ ...params, maxChars: mcpCountCap })).toEqual(resultWithCount);
   });
 
   test('counts the pages reached by whole-body and link-preserving continuations', async () => {

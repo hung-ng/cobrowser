@@ -12,6 +12,7 @@ type ExtractionOptions =
 export function extractPage(options: ExtractionOptions) {
   const htmlNamespace = 'http://www.w3.org/1999/xhtml';
   const htmlSyntax = document.contentType === 'text/html';
+  const urlAttribute = /^(?:action|cite|data|formaction|href|poster|src)$/i;
   let detachedDocument: Document | undefined;
   let rawNoscript: boolean | undefined;
 
@@ -36,17 +37,39 @@ export function extractPage(options: ExtractionOptions) {
       return (element as HTMLTemplateElement).content;
   }
 
-  function hasPasswordValue(root: Element): boolean {
+  function outputAttributeValue(attribute: Attr, passwordInput: boolean): string | undefined {
+    if (passwordInput && attributeIs(attribute, 'value')) return undefined;
+    const value = attribute.value;
+    if (!value.includes('@') || !urlAttribute.test(attribute.localName)) return value;
+    // Use the browser's URL parsing rules while keeping unrelated attributes as written.
+    const address = value.replace(/[\t\r\n]/g, '').replace(/^[\u0000-\u0020]+/, '');
+    const relative = /^[/\\]{2}/.test(address);
+    if (!relative && !/^https?:/i.test(address)) return value;
+    try {
+      const element = attribute.ownerElement;
+      const baseHref = element instanceof HTMLBaseElement && attributeIs(attribute, 'href');
+      // Template contents can have an inert owner document with no usable base URL.
+      const base = element?.ownerDocument === document ? element.baseURI : document.baseURI;
+      const url = baseHref ? new URL(element.href) : new URL(value, base);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return value;
+      if (!url.username && !url.password) return value;
+      url.username = '';
+      url.password = '';
+      return relative ? url.toString().slice(url.protocol.length) : url.toString();
+    } catch {
+      return value;
+    }
+  }
+
+  function hasPrivateAttributes(root: Element): boolean {
     const roots: Array<Element | DocumentFragment> = [root];
     while (roots.length) {
       const elements = document.createNodeIterator(roots.pop()!, NodeFilter.SHOW_ELEMENT);
       for (let node = elements.nextNode(); node; node = elements.nextNode()) {
         const element = node as Element;
-        if (
-          isPasswordInput(element) &&
-          Array.from(element.attributes).some((attribute) => attributeIs(attribute, 'value'))
-        )
-          return true;
+        const passwordInput = isPasswordInput(element);
+        for (const attribute of element.attributes)
+          if (outputAttributeValue(attribute, passwordInput) !== attribute.value) return true;
         const contents = templateContents(element);
         if (contents) roots.push(contents);
       }
@@ -63,10 +86,14 @@ export function extractPage(options: ExtractionOptions) {
       name === name.toLowerCase()
         ? target.createElement(name)
         : target.createElementNS(source.namespaceURI, name);
-    const redactValue = isPasswordInput(source);
-    for (const attribute of source.attributes)
-      if (!redactValue || !attributeIs(attribute, 'value'))
-        copy.setAttributeNodeNS(target.importNode(attribute, false));
+    const passwordInput = isPasswordInput(source);
+    for (const attribute of source.attributes) {
+      const value = outputAttributeValue(attribute, passwordInput);
+      if (value === undefined) continue;
+      const copied = target.importNode(attribute, false);
+      if (copied.value !== value) copied.value = value;
+      copy.setAttributeNodeNS(copied);
+    }
     return copy;
   }
 
@@ -104,7 +131,7 @@ export function extractPage(options: ExtractionOptions) {
   }
 
   function redactedHtml(element: Element): string {
-    if (!hasPasswordValue(element)) return element.outerHTML;
+    if (!hasPrivateAttributes(element)) return element.outerHTML;
     const detached = (detachedDocument ??= htmlSyntax
       ? document.implementation.createHTMLDocument()
       : document.implementation.createDocument(null, ''));

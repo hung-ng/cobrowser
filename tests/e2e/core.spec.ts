@@ -435,7 +435,10 @@ test.describe.serial('core loop', () => {
             'https://user:pass@example.test/title',
             `<h1>Credential links</h1><p><a href="https://user:pass@example.test/private">private link</a></p>
             <p><a href="//user:relative-secret@relative.test/private">relative link</a></p>
-            <p><a href="https://user:pa'ss@quoted.test/private">quoted link</a></p>`,
+            <p><a href="https://user:pa'ss@quoted.test/private">quoted link</a></p>
+            <p><a href="https://fixture-user:tab-&#9;marker@wrapped.test/path?q=1&amp;mode=2">tabbed URL</a></p>
+            <p><a href="//relative-user:line-&#10;marker@relative-wrapped.test/path">wrapped relative URL</a></p>
+            <p><a href="/contact?email=owner@example.test">ordinary relative link</a></p>`,
           ),
         );
         return;
@@ -2593,6 +2596,20 @@ test.describe.serial('core loop', () => {
     expect(queried.stdout).toContain('https://quoted.test/private');
     expect(queried.stdout).not.toContain('relative-secret');
     expect(queried.stdout).not.toContain("pa'ss");
+
+    const raw = await helperRequest('query', { id: Number(id), selector: 'a', html: true });
+    const [rpc] = await mcp({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'query_tab', arguments: { id: Number(id), selector: 'a', html: true } },
+    });
+    for (const output of [queried.stdout, JSON.stringify(raw), JSON.stringify(rpc)]) {
+      expect.soft(output).toContain('https://wrapped.test/path?q=1&amp;mode=2');
+      expect.soft(output).toContain('//relative-wrapped.test/path');
+      expect.soft(output).toContain('/contact?email=owner@example.test');
+      expect.soft(output).not.toMatch(/fixture-user|relative-user|tab-|line-/);
+    }
   });
 
   test('guards a tab with credentials and a long URL without redacting its identity', async () => {

@@ -25,6 +25,8 @@ const passwordMarkup =
   '<form id="credential-markup"><label>Password <input id="password" type="PASSWORD" value="synthetic-direct"></label>' +
   '<input type="text" value="ordinary-value" x-on:click="keep" @change="keep"><input type="password" placeholder="empty password">' +
   '<template id="credential-template"><template><input type="password" value="synthetic-template">' +
+  '<a href="https://synthetic-user:split-&#9;value@native-link.test/path">Template link</a>' +
+  '<a href="//synthetic-user:relative-&#9;value@native-relative.test/path">Relative template link</a>' +
   '<noscript><p>Template & fallback text.</p></noscript></template></template>' +
   '<noscript id="script-disabled"><p>Keep & raw fallback text.</p></noscript>' +
   '<snapshot-probe>Keep custom content.</snapshot-probe></form>';
@@ -458,6 +460,9 @@ test.describe.serial('browser privacy', () => {
     const { page, id } = await privatePage('/password-markup');
     try {
       const scopedRegistry = await page.evaluate(() => {
+        const base = document.createElement('base');
+        base.href = 'https:synthetic-base:synthetic-value@native-base.test/base/';
+        document.head.append(base);
         const body = document.body;
         const uppercase = document.createElementNS('http://www.w3.org/1999/xhtml', 'INPUT');
         uppercase.setAttributeNS(null, 'TYPE', 'PASSWORD');
@@ -508,8 +513,19 @@ test.describe.serial('browser privacy', () => {
       });
       expect(before.html).toContain('data-constructions="1"');
       if (scopedRegistry) expect(before.html).toContain('data-scoped-constructions="1"');
+      const privateHref = 'https://synthetic-user:split-\tvalue@native-link.test/path';
+      const privateRelativeHref = '//synthetic-user:relative-\tvalue@native-relative.test/path';
+      expect(before.template).toContain(privateHref);
+      expect(before.template).toContain(privateRelativeHref);
       const redacted = (html: string) =>
-        html.replaceAll(/ value="synthetic-(?:direct|template|noscript|uppercase)"/gi, '');
+        html
+          .replaceAll(/ value="synthetic-(?:direct|template|noscript|uppercase)"/gi, '')
+          .replaceAll(privateHref, 'https://native-link.test/path')
+          .replaceAll(privateRelativeHref, '//native-relative.test/path')
+          .replaceAll(
+            'https:synthetic-base:synthetic-value@native-base.test/base/',
+            'https://native-base.test/base/',
+          );
       const snapshot = path.join(home, 'privacy-snapshot');
       await writeFile(snapshot, '');
       await unchanged(async () => {
@@ -521,8 +537,18 @@ test.describe.serial('browser privacy', () => {
           selector: '#credential-template',
           html: true,
         });
+        const numberedTemplate = `1. ${redacted(before.template)}`;
+        const offset = numberedTemplate.indexOf('native-link.test');
+        expect(offset).toBeGreaterThan(0);
+        const continued = await socket('query', {
+          id,
+          selector: '#credential-template',
+          html: true,
+          offset,
+        });
         const text = await socket('query', { id, selector: '#credential-markup' });
         expect.soft(await readFile(snapshot, 'utf8')).toBe(redacted(before.html));
+        expect.soft(continued.text).toBe(numberedTemplate.slice(offset));
         expect.soft(html.data.values).toEqual([redacted(before.form)]);
         expect.soft(direct.data.values).toEqual(['<input id="password" type="PASSWORD">']);
         expect.soft(template.data.values).toEqual([redacted(before.template)]);

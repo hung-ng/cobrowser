@@ -379,7 +379,10 @@ export class CobrowserClient {
     if (!/^[a-z][a-z0-9-]*$/i.test(command))
       throw Object.assign(new Error('Use a supported cobrowser command.'), { code: 'BAD_REQUEST' });
     const serializedBody = serializeClientRequest(body);
-    const socketPath = await this.socketPath();
+    const socketPath = await this.socketPath().catch((error: unknown) => {
+      if (signal?.aborted) throw cancelledRequest();
+      throw error;
+    });
     if (signal?.aborted) throw cancelledRequest();
     const responseTimeoutMs =
       this.responseTimeoutMs ??

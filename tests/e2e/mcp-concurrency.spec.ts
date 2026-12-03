@@ -886,3 +886,19 @@ test('a cancelled client request never reaches the helper', async () => {
     await f.close();
   }
 });
+
+test('a request cancelled during browser discovery reports cancellation', async () => {
+  const home = await mkdtemp('/tmp/cb-cancel-discovery-');
+  try {
+    const { CobrowserClient } = await import(clientUrl);
+    const client = new CobrowserClient({ home });
+    const controller = new AbortController();
+    const pending = client.request('tabs', {}, { signal: controller.signal });
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError', code: 'CANCELLED' });
+    await expect(client.request('tabs')).rejects.toMatchObject({ code: 'BROWSER_OFFLINE' });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

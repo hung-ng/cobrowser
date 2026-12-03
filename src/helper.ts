@@ -830,11 +830,7 @@ function compactTab(tab: TabInfo): Record<string, unknown> {
   };
 }
 
-function pageData(
-  page: ConvertedPage,
-  pages: number | undefined,
-  params: RequestBody,
-): Record<string, unknown> {
+function pageData(page: ConvertedPage, pages: number | undefined, params: RequestBody) {
   const sectionTitleLimit = params.links ? responseCap(params) : 200;
   return {
     url: safeUrl(page.url),
@@ -849,6 +845,36 @@ function pageData(
     pages,
     note: page.note,
   };
+}
+
+function boundedReadData(
+  text: string,
+  items: Array<ReturnType<typeof pageData> & { tabId?: number }>,
+  multiple: boolean,
+  cap: number,
+) {
+  const envelope = JSON.stringify({ ok: true, text, data: null }).length - 'null'.length;
+  const budget = cap - envelope;
+  const shape = (entries: Record<string, unknown>[]) => (multiple ? entries : entries[0]);
+  const fits = (entries: Record<string, unknown>[]) => {
+    const data = shape(entries);
+    return data !== undefined && JSON.stringify(data).length <= budget;
+  };
+  if (fits(items)) return shape(items);
+
+  const selected: Record<string, unknown>[] = items.map(({ tabId, pages }) => ({ tabId, pages }));
+  if (!fits(selected)) return undefined;
+  // Keep page counts and tab identities before adding optional fields.
+  for (const key of ['url', 'title', 'words', 'note', 'sections'] as const) {
+    for (const [index, item] of items.entries()) {
+      if (item[key] === undefined) continue;
+      selected[index][key] = item[key];
+      if (!fits(selected)) delete selected[index][key];
+    }
+  }
+  return selected.some((item) => Object.values(item).some((value) => value !== undefined))
+    ? shape(selected)
+    : undefined;
 }
 
 function error(code: string, message: string): Error {
@@ -1395,12 +1421,22 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             body.pageSize = integerParam(body.pageSize, 'pageSize', 1, 1);
           body.full = optionalBoolean(body.full, 'full');
           body.links = optionalBoolean(body.links, 'links');
-          const maxChars = responseCap(body);
+          const socketCap = responseCap(body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const structuredCap = Math.min(
+            socketCap,
+            maxCharsFor(body.maxChars) - structuredOverhead,
+          );
           const budget = responseTextBudget(body);
           const textCap = budget.available;
           const items: Array<{
             id: number;
-            data: Record<string, unknown>;
+            data: ReturnType<typeof pageData>;
             url: string;
             chars: number;
           }> = [];
@@ -1459,20 +1495,14 @@ function createHelperServer(options: HelperServerOptions): http.Server {
               chars: item.chars,
             });
           await ensureActive(guardUrls, guardTabs);
-          return send(
-            200,
-            capResponse(
-              {
-                ok: true,
-                text,
-                data:
-                  ids.length === 1
-                    ? items[0].data
-                    : items.map((item) => ({ tabId: item.id, ...item.data })),
-              },
-              maxChars,
-            ),
+          const multiple = ids.length > 1;
+          const data = boundedReadData(
+            text,
+            items.map(({ id, data }) => (multiple ? { tabId: id, ...data } : data)),
+            multiple,
+            structuredCap,
           );
+          return send(200, { ok: true, text, data });
         }
         if (command === 'find') {
           const id = numericParam(body.id, 'tab id');
