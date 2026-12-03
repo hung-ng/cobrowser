@@ -443,11 +443,108 @@ test('physical home aliases wait on the same setup lock', async () => {
     for (const result of await Promise.all([first.done, second.done]))
       expect(result.code, result.stderr).toBe(0);
     await assertRegistrations(install, ['original', 'alpha', 'beta'], nextVersion);
-    expect(
-      JSON.parse(
-        (await install.run(['doctor', '--json'], { source: nextSource, home: alias })).stdout,
-      ).ok,
-    ).toBe(true);
+    const manifest = JSON.parse(
+      await readFile(path.join(install.root, 'beta hosts/cobrowser.json'), 'utf8'),
+    );
+    expect(manifest.path).toBe(path.join(install.home, 'hosts/beta'));
+    const installed = await second.done;
+    expect(installed.stdout).toContain(path.join(install.home, 'runtime', nextVersion, 'cli.js'));
+    expect(installed.stdout).toContain(`"COBROWSER_HOME": "${install.home}"`);
+    for (const home of [install.home, alias])
+      expect((await install.run(['doctor', '--json'], { source: nextSource, home })).code).toBe(0);
+    await rm(alias);
+    expect((await install.run(['doctor', '--json'], { source: nextSource })).code).toBe(0);
+    expect(await exists(manifest.path)).toBe(true);
+  });
+});
+
+test('doctor recognizes and setup repairs an older registration through an alias', async () => {
+  await withInstall(async (install) => {
+    const alias = path.join(install.root, 'old-alias');
+    await symlink(install.home, alias, 'dir');
+    const manifestFile = path.join(install.hosts, 'cobrowser.json');
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+    const launcher = manifest.path;
+    await writeFile(
+      manifestFile,
+      JSON.stringify({ ...manifest, path: path.join(alias, 'hosts/original') }),
+    );
+    await writeFile(launcher, (await readFile(launcher, 'utf8')).replaceAll(install.home, alias));
+    const doctor = await install.run(['doctor', '--json'], { home: alias });
+    expect(doctor.code, doctor.stdout).toBe(0);
+
+    const repaired = await install.run(['setup', '--browser', 'original'], { home: alias });
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(JSON.parse(await readFile(manifestFile, 'utf8')).path).toBe(launcher);
+    await rm(alias);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
+test('doctor recognizes a built-in alias registration without a saved browser registry', async () => {
+  await withInstall(async (install) => {
+    const alias = path.join(install.root, 'legacy-chrome');
+    await symlink(install.home, alias, 'dir');
+    const setup = await install.run(['setup', '--browser', 'chrome']);
+    expect(setup.code, setup.stderr).toBe(0);
+    const hostDirectory =
+      process.platform === 'darwin'
+        ? 'Library/Application Support/Google/Chrome/NativeMessagingHosts'
+        : '.config/google-chrome/NativeMessagingHosts';
+    const manifestFile = path.join(install.root, 'user', hostDirectory, 'cobrowser.json');
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+    await writeFile(
+      manifestFile,
+      JSON.stringify({ ...manifest, path: path.join(alias, 'hosts/chrome') }),
+    );
+    const launcher = path.join(install.home, 'hosts/chrome');
+    await writeFile(launcher, (await readFile(launcher, 'utf8')).replaceAll(install.home, alias));
+    await rm(path.join(install.home, 'config.json'));
+
+    const doctor = await install.run(['doctor', '--json'], { home: alias });
+    expect(doctor.code, doctor.stdout).toBe(0);
+    expect(doctor.stdout).toContain('ok chrome native host is installed');
+  });
+});
+
+test('setup remembers custom host directories after the install alias is removed', async () => {
+  await withInstall(async (install) => {
+    const alias = path.join(install.root, 'alias');
+    await symlink(install.home, alias, 'dir');
+    const hostDirectory = 'profile/NativeMessagingHosts';
+    const setup = await install.run(
+      ['setup', '--browser', 'profile', '--native-hosts-dir', path.join(alias, hostDirectory)],
+      { home: alias },
+    );
+    expect(setup.code, setup.stderr).toBe(0);
+    await rm(alias);
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code, doctor.stdout).toBe(0);
+    const manifest = path.join(install.home, hostDirectory, 'cobrowser.json');
+    await rm(manifest);
+    const repaired = await install.run(['setup', '--browser', 'profile']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(JSON.parse(await readFile(manifest, 'utf8')).path).toBe(
+      path.join(install.home, 'hosts/profile'),
+    );
+    expect(await exists(alias)).toBe(false);
+  });
+});
+
+test('setup keeps a short alias when the physical socket path is too long', async () => {
+  await withInstall(async (install) => {
+    const alias = path.join(install.root, 'short');
+    const physicalHome = path.join(install.root, 'deep'.repeat(30));
+    await mkdir(physicalHome);
+    await symlink(physicalHome, alias, 'dir');
+    const result = await install.run(setupArgs(install.root, 'short'), { home: alias });
+    expect(result.code, result.stderr).toBe(0);
+    const manifest = JSON.parse(
+      await readFile(path.join(install.root, 'short hosts/cobrowser.json'), 'utf8'),
+    );
+    expect(manifest.path).toBe(path.join(alias, 'hosts/short'));
+    const doctor = await install.run(['doctor', '--json'], { home: alias });
+    expect(doctor.code, doctor.stdout).toBe(0);
   });
 });
 

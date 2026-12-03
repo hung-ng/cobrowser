@@ -53,7 +53,7 @@ const fixtures: Record<string, string> = {
     '<pre><code>![Fenced sample](fenced.png)</code></pre>' +
     ordinary,
   imageTable:
-    '<h1>Image table</h1><table><tr><td><img alt="Map &lt;stage&gt; &amp; key" src="/map.png">' +
+    '<h1>Image table</h1><table><tr><td><img alt="Use [Map](stage) &lt;stage&gt; &amp; key" src="/map.png">' +
     '<img src="/decoration.png"></td><td>Other cell</td></tr></table>',
   search: `<h1>Literal punctuation</h1><p>Literal a_b and a*b.</p><p>Please <em>do not</em> enter.</p><p>Use <strong>bold and <em>nested</em></strong> labels.</p><p>Inline <code>a_b *keep* [name](type)</code> stays literal.</p>${ordinary}`,
   backticks:
@@ -351,7 +351,7 @@ test.describe('extraction correctness', () => {
     test(`${seam} describes images in tables without header rows`, async () => {
       const result = await call(seam, 'read', { id: ids.imageTable, full: true });
       const content = body(result.text);
-      expect(content).toContain('<td>[image: Map &lt;stage&gt; &amp; key]</td>');
+      expect(content).toContain('<td>[image: Use \\[Map\\](stage) &lt;stage&gt; &amp; key]</td>');
       expect(content).toContain('<td>Other cell</td>');
       expect(content).not.toMatch(/<img|map\.png|decoration\.png/);
     });

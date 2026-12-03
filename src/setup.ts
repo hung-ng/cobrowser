@@ -105,6 +105,26 @@ export function detectBrowsers(): SupportedBrowser[] {
 function home(): string {
   return path.resolve(process.env.COBROWSER_HOME || path.join(userHome(), '.cobrowser'));
 }
+
+function socketPathsFit(root: string, browsers: Iterable<string>): boolean {
+  for (const browser of browsers)
+    if (Buffer.byteLength(path.join(root, 'run', `${browser}.sock`), 'utf8') >= 104) return false;
+  return true;
+}
+
+function stableInstallRoot(
+  requestedRoot: string,
+  physicalRoot: string,
+  browsers: Iterable<string>,
+): string {
+  // Keep macOS's standard short paths for temporary homes.
+  const stableRoot =
+    process.platform === 'darwin'
+      ? physicalRoot.replace(/^\/private(?=\/(?:tmp|var)(?:\/|$))/, '')
+      : physicalRoot;
+  return socketPathsFit(stableRoot, browsers) ? stableRoot : requestedRoot;
+}
+
 function setupConfigPath(root: string): string {
   return path.join(root, 'config.json');
 }
@@ -447,15 +467,16 @@ export async function setup(
   if (options.nativeHostsDir && browsers.length !== 1)
     throw new Error('Use --native-hosts-dir with one browser.');
   const root = home();
-  return withSetupLock(root, () => installSetup(root, browsers, options));
+  return withSetupLock(root, (physicalRoot) => installSetup(root, physicalRoot, browsers, options));
 }
 
 async function installSetup(
-  root: string,
+  requestedRoot: string,
+  physicalRoot: string,
   browsers: string[],
   options: { nativeHostsDir?: string },
 ): Promise<string[]> {
-  const savedHosts = nativeHostRecords(root);
+  const savedHosts = nativeHostRecords(physicalRoot);
   const directories = new Map(savedHosts.map((record) => [record.browser, record.directory]));
   const unsupported = browsers.filter((browser) => !directories.has(browser));
   if (unsupported.length && !options.nativeHostsDir)
@@ -467,7 +488,7 @@ async function installSetup(
     throw new Error('Arc setup is supported only on macOS.');
   const nativeHostsDir = options.nativeHostsDir ? path.resolve(options.nativeHostsDir) : undefined;
   const requestedBrowsers = new Set(browsers);
-  const configuredBrowsers = configuredNativeHostBrowsers(root);
+  const configuredBrowsers = configuredNativeHostBrowsers(physicalRoot);
   for (const browser of browsers) configuredBrowsers.add(browser);
   // All configured browsers load the same extension folder, so their helpers must upgrade together.
   browsers = [
@@ -479,21 +500,21 @@ async function installSetup(
       ),
     ),
   ];
-  const longSocket = browsers.find(
-    (browser) => Buffer.byteLength(path.join(root, 'run', `${browser}.sock`), 'utf8') >= 104,
-  );
-  if (longSocket)
+  if (!socketPathsFit(requestedRoot, browsers))
     throw new Error(
       'The cobrowser home path is too long for a Unix socket. Set COBROWSER_HOME to a shorter path and try again.',
     );
+  const root = stableInstallRoot(requestedRoot, physicalRoot, browsers);
   const runtimeRoot = path.join(root, 'runtime');
   const runtime = path.join(runtimeRoot, VERSION);
   const extension = path.join(root, 'extension');
-  const nativeHosts = browsers.map((browser) => ({
-    browser,
-    directory:
-      nativeHostsDir && requestedBrowsers.has(browser) ? nativeHostsDir : directories.get(browser)!,
-  }));
+  const nativeHosts = browsers.map((browser) => {
+    const directory =
+      nativeHostsDir && requestedBrowsers.has(browser) ? nativeHostsDir : directories.get(browser)!;
+    const relative = path.relative(requestedRoot, directory);
+    const insideRoot = relative !== '..' && !relative.startsWith(`..${path.sep}`);
+    return { browser, directory: insideRoot ? path.join(root, relative) : directory };
+  });
   await validateSourceBuild(sourceDist());
   await validateNativeHostDirectories(root, nativeHosts);
   const mergedNativeHosts = new Map(savedHosts.map((record) => [record.browser, record] as const));
@@ -797,6 +818,29 @@ export interface DoctorResult {
   ok: boolean;
   lines: string[];
 }
+
+async function doctorInstallRoot(requestedRoot: string): Promise<string> {
+  const physicalRoot = await fsp.realpath(requestedRoot).catch(() => requestedRoot);
+  const browsers = configuredNativeHostBrowsers(physicalRoot);
+  const stableRoot = stableInstallRoot(requestedRoot, physicalRoot, browsers);
+  if (stableRoot === requestedRoot) return stableRoot;
+  let installedThroughAlias = false;
+  for (const { browser, directory } of nativeHostRecords(physicalRoot)) {
+    try {
+      const manifest = JSON.parse(
+        await fsp.readFile(path.join(directory, 'cobrowser.json'), 'utf8'),
+      );
+      if (isNativeHostManifest(manifest, path.join(stableRoot, 'hosts', browser)))
+        return stableRoot;
+      if (isNativeHostManifest(manifest, path.join(requestedRoot, 'hosts', browser)))
+        installedThroughAlias = true;
+    } catch {
+      // Doctor reports missing and invalid manifests below.
+    }
+  }
+  return installedThroughAlias ? requestedRoot : stableRoot;
+}
+
 export async function doctor(): Promise<DoctorResult> {
   const lines: string[] = [];
   let ok = true;
@@ -806,7 +850,7 @@ export async function doctor(): Promise<DoctorResult> {
     lines.push(`fix Node 20 or newer is required, found ${process.versions.node}`);
     ok = false;
   }
-  const root = home();
+  const root = await doctorInstallRoot(home());
   const runtime = path.join(root, 'runtime', VERSION);
   let runtimeReady = false;
   try {

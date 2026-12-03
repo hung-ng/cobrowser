@@ -24,6 +24,8 @@ cobrowser setup --browser opera --native-hosts-dir "$HOME/Library/Application Su
 
 Setup remembers that directory. Later repairs can use `cobrowser setup --browser opera`. A failed upgrade restores the prior installation. If restoration fails, setup keeps recovery copies and prints their paths.
 
+Setup resolves a symlink in `COBROWSER_HOME` before registering the helper and MCP server. Keep the symlink if the resolved path is too long for a Unix socket.
+
 When setup confirms the running extension matches its files, it restarts only the helper and keeps settings tabs open.
 
 Use `cobrowser doctor` when a connection does not work. It checks Node, the native host, the extension build, and the helper socket.

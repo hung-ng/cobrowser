@@ -69,7 +69,9 @@ async function recoverDeadOwner(directory: string): Promise<void> {
   }
 }
 
-async function acquire(root: string): Promise<() => Promise<void>> {
+async function acquire(
+  root: string,
+): Promise<{ physicalRoot: string; release: () => Promise<void> }> {
   let candidate: string | undefined;
   let acquired = false;
   let timedOut = false;
@@ -88,7 +90,7 @@ async function acquire(root: string): Promise<() => Promise<void>> {
         // Publishing the marker with the directory leaves no ownerless acquisition window.
         await fs.rename(candidate, directory);
         acquired = true;
-        return () => removeOwner(directory, owner, identity);
+        return { physicalRoot, release: () => removeOwner(directory, owner, identity) };
       } catch (error) {
         if (!hasCode(error, 'EEXIST', 'ENOTEMPTY')) throw error;
       }
@@ -112,11 +114,14 @@ async function acquire(root: string): Promise<() => Promise<void>> {
   }
 }
 
-export async function withSetupLock<T>(root: string, action: () => Promise<T>): Promise<T> {
-  const release = await acquire(root);
+export async function withSetupLock<T>(
+  root: string,
+  action: (physicalRoot: string) => Promise<T>,
+): Promise<T> {
+  const { physicalRoot, release } = await acquire(root);
   let completed = false;
   try {
-    const result = await action();
+    const result = await action(physicalRoot);
     completed = true;
     return result;
   } finally {
