@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { physicalPath } from './install-transaction.js';
 
 const exec = promisify(execFile);
 export type AgentCommand = 'claude' | 'codex';
@@ -355,10 +356,8 @@ export async function updateAgentRegistration(
   let staging: string | undefined;
   try {
     const configuredFile = configFile(command);
-    const target = await fs.realpath(configuredFile).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return configuredFile;
-      throw error;
-    });
+    const pathOptions = { followDanglingLinks: true };
+    const target = await physicalPath(configuredFile, pathOptions);
     const original = await readOptional(target);
     const claude = command === 'claude' ? json(original ?? '{}') : undefined;
     const previous = claude ? claudeEntry(claude) : undefined;
@@ -429,6 +428,8 @@ export async function updateAgentRegistration(
     } else if (!codexMatches(await codexEntry(file, env), runtime, root)) {
       throw new Error('Invalid MCP registration.');
     }
+    if ((await physicalPath(configuredFile, pathOptions)) !== target)
+      throw new Error('Agent config path changed during setup.');
     await installConfig(target, original, updated);
     messages.push(`${command} MCP registration updated`);
   } catch {

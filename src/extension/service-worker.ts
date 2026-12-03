@@ -30,7 +30,7 @@ let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let reconnectDelay = 1000;
 let openTimes: OpenTimes = {};
 let openTimesLoaded = false;
-const pendingOpenTimes = new Map<string, number | undefined>();
+const pendingOpenTimeChanges: Array<(times: OpenTimes) => void> = [];
 let openTimesReady = Promise.resolve();
 let openTimesSaveQueue: Promise<void> = Promise.resolve();
 let inFlight = 0;
@@ -159,12 +159,9 @@ async function loadOpenTimes() {
   } catch {
     /* Session storage is optional on older Chromium builds. */
   }
-  openTimes = { ...persisted };
-  for (const [tabId, openedAt] of pendingOpenTimes) {
-    if (openedAt === undefined) delete openTimes[tabId];
-    else openTimes[tabId] = openedAt;
-  }
-  pendingOpenTimes.clear();
+  openTimes = persisted;
+  for (const change of pendingOpenTimeChanges) change(openTimes);
+  pendingOpenTimeChanges.length = 0;
   openTimesLoaded = true;
   await saveOpenTimes().catch(() => undefined);
 }
@@ -181,6 +178,16 @@ async function saveOpenTimes() {
     });
   await openTimesSaveQueue;
 }
+
+function changeOpenTimes(change: (times: OpenTimes) => void) {
+  if (!openTimesLoaded) {
+    pendingOpenTimeChanges.push(change);
+    return;
+  }
+  change(openTimes);
+  void saveOpenTimes();
+}
+
 async function denyPatterns(): Promise<string[]> {
   const result = await chrome.storage.local.get({ denylist: DEFAULT_DENYLIST });
   return normalizeDenylist(result.denylist);
@@ -1622,9 +1629,9 @@ chrome.tabs.onCreated.addListener((tab) => {
   if (tab.id !== undefined) {
     const tabId = String(tab.id);
     const openedAt = Date.now();
-    openTimes[tabId] = openedAt;
-    if (openTimesLoaded) void saveOpenTimes();
-    else pendingOpenTimes.set(tabId, openedAt);
+    changeOpenTimes((times) => {
+      times[tabId] = openedAt;
+    });
     send({ event: 'tab_created', data: { tabId: tab.id } });
   }
 });
@@ -1635,31 +1642,20 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   const oldKey = String(removedTabId);
   const newKey = String(addedTabId);
-  const openedAt = openTimes[oldKey];
-  delete openTimes[oldKey];
-  if (openedAt === undefined) {
-    delete openTimes[newKey];
-    if (openTimesLoaded) void saveOpenTimes();
-    else {
-      pendingOpenTimes.set(oldKey, undefined);
-      pendingOpenTimes.set(newKey, undefined);
-    }
-  } else {
-    openTimes[newKey] = openedAt;
-    if (openTimesLoaded) void saveOpenTimes();
-    else {
-      pendingOpenTimes.set(oldKey, undefined);
-      pendingOpenTimes.set(newKey, openedAt);
-    }
-  }
+  changeOpenTimes((times) => {
+    const openedAt = times[oldKey];
+    delete times[oldKey];
+    if (openedAt === undefined) delete times[newKey];
+    else times[newKey] = openedAt;
+  });
   send({ event: 'tab_closed', data: { tabId: removedTabId } });
   send({ event: 'tab_changed', data: { tabId: addedTabId } });
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   const key = String(tabId);
-  delete openTimes[key];
-  if (openTimesLoaded) void saveOpenTimes();
-  else pendingOpenTimes.set(key, undefined);
+  changeOpenTimes((times) => {
+    delete times[key];
+  });
   send({ event: 'tab_closed', data: { tabId } });
 });
 chrome.runtime.onStartup.addListener(() => void connect());

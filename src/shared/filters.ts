@@ -36,10 +36,11 @@ export function filterTabs(tabs: TabInfo[], filter: TabFilter, frontWindowId?: n
     .filter((tab) => cutoff === undefined || (tab.openedAt !== undefined && tab.openedAt >= cutoff))
     .filter((tab) => words.every((word) => `${tab.title} ${tab.url}`.toLowerCase().includes(word)))
     .sort((a, b) => {
-      if (a.openedAt !== undefined && b.openedAt !== undefined && a.openedAt !== b.openedAt)
+      if (a.openedAt !== b.openedAt) {
+        if (a.openedAt === undefined) return 1;
+        if (b.openedAt === undefined) return -1;
         return b.openedAt - a.openedAt;
-      if (a.openedAt !== undefined) return -1;
-      if (b.openedAt !== undefined) return 1;
+      }
       const access = (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0);
       return access || b.id - a.id;
     });

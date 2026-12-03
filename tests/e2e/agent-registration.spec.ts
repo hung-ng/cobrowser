@@ -481,6 +481,27 @@ test('updates a symlinked Claude config and preserves its link', async () => {
   }
 });
 
+for (const agent of ['claude', 'codex'] as const) {
+  test(`creates a missing ${agent} config through relative symlinks`, async () => {
+    const f = await fixture([agent]);
+    try {
+      const config = f.files[agent];
+      const alias = path.join(f.directory, `${agent}-config-alias`);
+      const target = path.join(f.directory, 'dotfiles', agent, path.basename(config));
+      await symlink(path.relative(f.directory, target), alias);
+      await symlink(path.relative(path.dirname(config), alias), config);
+
+      expect((await f.setup()).stdout).toContain(`${agent} MCP registration updated`);
+      expect((await lstat(config)).isSymbolicLink()).toBe(true);
+      expect((await lstat(alias)).isSymbolicLink()).toBe(true);
+      expect(await readFile(target, 'utf8')).toBe(await readFile(config, 'utf8'));
+      expect((await f.doctor()).lines).toContain(`ok ${agent} MCP registration is current`);
+    } finally {
+      await f.close();
+    }
+  });
+}
+
 test('keeps Codex policy tables, comments and a disabled server during an upgrade', async () => {
   const f = await fixture(['codex']);
   try {

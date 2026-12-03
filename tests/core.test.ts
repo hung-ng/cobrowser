@@ -116,6 +116,18 @@ describe('filters', () => {
 
     expect(result.slice(1, 3).map((tab) => tab.id)).toEqual([2, 1]);
   });
+
+  it('breaks simultaneous tab opens by last access and tab id', () => {
+    const simultaneous = [
+      { ...tabs[0], openedAt: 25, lastAccessed: 35 },
+      { ...tabs[1], openedAt: 25, lastAccessed: 35 },
+      tabs[2],
+      { ...tabs[1], id: 4, lastAccessed: 80 },
+    ];
+    for (const input of [simultaneous, [...simultaneous].reverse()]) {
+      expect(filterTabs(input, {}).map((tab) => tab.id)).toEqual([2, 1, 3, 4]);
+    }
+  });
 });
 
 describe('sections', () => {

@@ -18,19 +18,30 @@ function isMissing(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT');
 }
 
-export async function physicalPath(file: string): Promise<string> {
+export async function physicalPath(
+  file: string,
+  options: { followDanglingLinks?: boolean } = {},
+): Promise<string> {
   try {
     return await fsp.realpath(file);
   } catch (error) {
     if (!isMissing(error)) throw error;
-    // A dangling symlink is not a directory that setup can create.
-    if (
-      await fsp.lstat(file).catch((cause) => (isMissing(cause) ? undefined : Promise.reject(cause)))
-    )
-      throw new Error(`The path ${file} is a broken link; fix it and run setup again.`);
     const parent = path.dirname(file);
-    if (parent === file) throw error;
-    return path.join(await physicalPath(parent), path.basename(file));
+    const name = path.basename(file);
+    if (parent === file || name === '..') throw error;
+    const stat = await fsp
+      .lstat(file)
+      .catch((cause) => (isMissing(cause) ? undefined : Promise.reject(cause)));
+    if (stat) {
+      if (!options.followDanglingLinks || !stat.isSymbolicLink())
+        throw new Error(`The path ${file} is a broken link; fix it and run setup again.`);
+      const link = await fsp.readlink(file);
+      const target = path.isAbsolute(link)
+        ? link
+        : `${await fsp.realpath(parent)}${path.sep}${link}`;
+      return physicalPath(target, options);
+    }
+    return path.join(await physicalPath(parent, options), name);
   }
 }
 

@@ -177,12 +177,13 @@ const originalTabs = [...tabs.values()].map(({ id, active, windowId, url }) => (
   url,
 }));
 let forbiddenCalls = 0;
+const replacedTabOpenedAt = 1_700_000_000_000;
 const timers = new Set<ReturnType<typeof setTimeout>>();
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const environment = () => ({ ...process.env, COBROWSER_HOME: home });
-function event() {
-  const listeners: ((value: any) => void)[] = [];
-  return { listeners, addListener: (fn: (value: any) => void) => listeners.push(fn) };
+function event<Args extends unknown[] = [any]>() {
+  const listeners: ((...args: Args) => void)[] = [];
+  return { listeners, addListener: (fn: (...args: Args) => void) => listeners.push(fn) };
 }
 function rawRequest(
   command: string,
@@ -290,6 +291,11 @@ test.describe('public continuations', () => {
       env: environment(),
     });
     const onMessage = event();
+    const onReplaced = event<[number, number]>();
+    let restoreOpenTimes!: (times: Record<string, number>) => void;
+    const savedOpenTimes = new Promise<Record<string, number>>((resolve) => {
+      restoreOpenTimes = resolve;
+    });
     const noop = async () => {};
     const storage = {
       get: async (defaults: any) => (typeof defaults === 'string' ? {} : defaults),
@@ -329,7 +335,11 @@ test.describe('public continuations', () => {
         onInstalled: event(),
         onMessage: event(),
       },
-      storage: { local: storage, session: storage, onChanged: event() },
+      storage: {
+        local: storage,
+        session: { ...storage, get: async () => ({ openTimes: await savedOpenTimes }) },
+        onChanged: event(),
+      },
       webRequest: {
         onBeforeRequest: event(),
         onBeforeSendHeaders: event(),
@@ -347,7 +357,7 @@ test.describe('public continuations', () => {
         query: async () => [...tabs.values()],
         onCreated: event(),
         onUpdated: event(),
-        onReplaced: event(),
+        onReplaced,
         onRemoved: event(),
         onActivated: event(),
         update: forbid,
@@ -397,6 +407,8 @@ test.describe('public continuations', () => {
       await readFile(path.join(root, 'dist/extension/service-worker.js'), 'utf8'),
       context,
     );
+    for (const listener of onReplaced.listeners) listener(42, 41);
+    restoreOpenTimes({ 41: replacedTabOpenedAt });
     await expect
       .poll(async () => {
         try {
@@ -418,6 +430,13 @@ test.describe('public continuations', () => {
     expect(
       [...tabs.values()].map(({ id, active, windowId, url }) => ({ id, active, windowId, url })),
     ).toEqual(originalTabs);
+  });
+
+  test('keeps a replaced tab open time when replacement happens during startup', async () => {
+    const result = (await rawRequest('tabs', { match: 'plain' })).payload;
+    expect(result.data.tabs).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: 42, openedAt: replacedTabOpenedAt })]),
+    );
   });
 
   for (const cap of [64, 90, 100, 110, 120, 180, 350]) {
