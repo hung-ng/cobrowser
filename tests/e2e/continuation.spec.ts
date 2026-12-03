@@ -719,6 +719,18 @@ test.describe('public continuations', () => {
     expect(await follow(next!)).not.toContain('BAD_REQUEST');
   });
 
+  test('includes a reserved response envelope when suggesting a larger cap', async () => {
+    const selector = `[data-label="${'long '.repeat(28)}"]`;
+    const params = { id: 43, selector, maxChars: 390, responseOverhead: 285 };
+    const first = await rawRequest('query', params);
+    expect(first.body.length + params.responseOverhead).toBeLessThanOrEqual(params.maxChars);
+    const larger = Number(/^Raise maxChars to (\d+) and retry\.$/.exec(first.payload.text)?.[1]);
+    expect(larger).toBeGreaterThan(params.maxChars);
+    const second = await rawRequest('query', { ...params, maxChars: larger });
+    expect(second.body.length + params.responseOverhead).toBeLessThanOrEqual(larger);
+    expect(splitContinuation(second.payload.text).next).toContain(selector);
+  });
+
   test('finds flag-shaped text literally and follows its capped retry', async () => {
     for (const query of ['--help', '--json', '--max-chars']) {
       const result = await cli('find', '47', '--json', '--', query);

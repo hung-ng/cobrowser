@@ -25,7 +25,13 @@ import {
 import { filterTabs } from '../src/shared/filters.js';
 import { shellCommandArg } from '../src/shared/command.js';
 import { NativeFrameDecoder, encodeFrame } from '../src/shared/native.js';
-import { capResponse, capText, jsonTextSize, splitPages } from '../src/shared/paging.js';
+import {
+  capContinuationText,
+  capResponse,
+  capText,
+  jsonTextSize,
+  splitPages,
+} from '../src/shared/paging.js';
 import { convertSnapshot, convertSpecialSnapshot } from '../src/shared/read.js';
 import {
   buildSectionTree,
@@ -213,6 +219,17 @@ describe('paging', () => {
     const capped = capText(source, 24, 'next', 'more', jsonTextSize);
     expect(jsonTextSize(capped.text)).toBeLessThanOrEqual(24);
     expect(capped.text).toContain('more: next');
+  });
+
+  it('keeps both read commands within a JSON text budget', () => {
+    const commands = '\n\nnext: cobrowser read 1 --page 2\n\nalso: cobrowser read 2';
+    const text = `a😀body${commands}`;
+    expect(capContinuationText(text, jsonTextSize(commands) + 2, jsonTextSize)).toBe(
+      `a${commands}`,
+    );
+    expect(capContinuationText(text, jsonTextSize(commands) - 1, jsonTextSize)).toMatch(
+      /^Raise maxChars/,
+    );
   });
 
   it('caps structured responses after dropping oversized metadata', () => {

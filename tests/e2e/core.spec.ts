@@ -1132,6 +1132,61 @@ test.describe.serial('core loop', () => {
     }
   });
 
+  test('continues a front-window tab list after focus moves to another window', async () => {
+    const older = await context.newPage();
+    const newer = await context.newPage();
+    let otherWindowId: number | undefined;
+    try {
+      const olderUrl = url('article.test', '/front-pagination-older');
+      const newerUrl = url('article.test', '/front-pagination-newer');
+      await older.goto(olderUrl);
+      await newer.goto(newerUrl);
+      await newer.bringToFront();
+      const originalWindowId = (await invariant()).focusedWindowId;
+      const first = JSON.parse(
+        (
+          await command(
+            '--browser',
+            'chromium',
+            'tabs',
+            '--match',
+            'front-pagination',
+            '--window',
+            'front',
+            '--limit',
+            '1',
+            '--json',
+          )
+        ).stdout,
+      );
+      expect(first.data.tabs).toMatchObject([{ url: newerUrl }]);
+      const continuation = /\n\nmore: cobrowser tabs (.+)$/.exec(first.text)?.[1];
+      expect(continuation).toBeDefined();
+      otherWindowId = await (
+        await worker()
+      ).evaluate(
+        async (targetUrl) => {
+          const created = await chrome.windows.create({ focused: true, url: targetUrl });
+          return created?.id;
+        },
+        url('article.test', '/front-pagination-other'),
+      );
+      expect(otherWindowId).toBeDefined();
+      expect(otherWindowId).not.toBe(originalWindowId);
+      await expect.poll(async () => (await invariant()).focusedWindowId).toBe(otherWindowId);
+      const second = JSON.parse(
+        (await command('--browser', 'chromium', 'tabs', ...continuation!.split(' '), '--json'))
+          .stdout,
+      );
+      expect(second.data.tabs).toMatchObject([{ url: olderUrl, windowId: originalWindowId }]);
+    } finally {
+      if (otherWindowId !== undefined)
+        await (await worker()).evaluate((id) => chrome.windows.remove(id), otherWindowId);
+      await newer.close();
+      await older.close();
+    }
+  });
+
   test('filters tabs and keeps newest opened first', async () => {
     const github = await context.newPage();
     await github.goto(url('article.test', '/github'));

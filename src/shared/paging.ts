@@ -42,32 +42,34 @@ export function capText(
   nextCommand?: string,
   label = 'more',
   size = characterCount,
+  responseOverhead = 0,
 ): { text: string; truncated: boolean } {
   if (size(text) <= maxChars) return { text, truncated: false };
   const suffix = nextCommand ? `\n\n${label}: ${nextCommand}` : '';
-  if (size(suffix) > maxChars)
+  const suffixLength = size(suffix);
+  if (suffixLength > maxChars)
     return {
       text: boundedPrefix(
-        `Raise maxChars to ${size(suffix) + 128} and retry.`,
+        `Raise maxChars to ${suffixLength + responseOverhead + 128} and retry.`,
         Math.max(0, maxChars),
         size,
       ),
       truncated: true,
     };
-  const take = Math.max(0, maxChars - size(suffix));
+  const take = Math.max(0, maxChars - suffixLength);
   return { text: `${boundedPrefix(text, take, size)}${suffix}`, truncated: true };
 }
 
-export function capContinuationText(text: string, maxChars: number): string {
-  const continuation = /\n\n(next|more): ([^\n]+)$/.exec(text);
-  if (!continuation) return boundedPrefix(text, maxChars, characterCount);
-  const prefix = text.slice(0, continuation.index);
-  return capText(
-    prefix + `\n\n${continuation[1]}: ${continuation[2]}`,
-    maxChars,
-    continuation[2],
-    continuation[1],
-  ).text;
+export function capContinuationText(
+  text: string,
+  maxChars: number,
+  size = characterCount,
+  responseOverhead = 0,
+): string {
+  if (size(text) <= maxChars) return text;
+  const continuation = /\n\n(next|more): ([^\n]+(?:\n\nalso: [^\n]+)?)$/.exec(text);
+  if (!continuation) return boundedPrefix(text, maxChars, size);
+  return capText(text, maxChars, continuation[2], continuation[1], size, responseOverhead).text;
 }
 
 /** Keep structured responses within the same cap as their human-readable text. */

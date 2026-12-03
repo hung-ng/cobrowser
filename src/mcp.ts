@@ -7,7 +7,7 @@ import {
 } from './shared/constants.js';
 import { MAX_SECTION_NUMBER_CHARS } from './shared/sections.js';
 import { parseDuration } from './shared/duration.js';
-import { capText } from './shared/paging.js';
+import { capContinuationText, capText, jsonTextSize } from './shared/paging.js';
 import { redactEmbeddedUrls } from './shared/url.js';
 
 interface RpcRequest {
@@ -322,22 +322,16 @@ function boundedTextResponse(
   text: string,
   maxChars: number,
   make: (text: string) => string,
-  cap = (value: string, limit: number) => value.slice(0, limit),
+  preserveContinuation = false,
 ): string {
   const full = make(text);
   if (full.length <= maxChars) return full;
-  let low = 0;
-  let high = text.length;
-  let best = make('');
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = make(cap(text, middle));
-    if (candidate.length <= maxChars) {
-      best = candidate;
-      low = middle + 1;
-    } else high = middle - 1;
-  }
-  return best;
+  const overhead = make('').length;
+  const budget = maxChars - overhead;
+  const capped = preserveContinuation
+    ? capContinuationText(text, budget, jsonTextSize, overhead)
+    : capText(text, budget, undefined, undefined, jsonTextSize).text;
+  return make(capped);
 }
 
 function boundedFailure(
@@ -348,13 +342,6 @@ function boundedFailure(
 ): string {
   if (failure(id, '', code).length > maxChars) return failure(id, message, code);
   return boundedTextResponse(message, maxChars, (text) => failure(id, text, code));
-}
-
-function continuationCappedText(text: string, maxChars: number): string {
-  const continuation = /\n\n(next|more): ([^\n]+)$/.exec(text);
-  if (!continuation) return text.slice(0, maxChars);
-  return capText(text.slice(0, continuation.index), maxChars, continuation[2], continuation[1])
-    .text;
 }
 
 function boundedToolResponse(
@@ -374,7 +361,7 @@ function boundedToolResponse(
   const noData = withoutData(text);
   if (noData.length <= maxChars) return noData;
 
-  return boundedTextResponse(text, maxChars, withoutData, continuationCappedText);
+  return boundedTextResponse(text, maxChars, withoutData, true);
 }
 
 function boundedToolErrorResponse(

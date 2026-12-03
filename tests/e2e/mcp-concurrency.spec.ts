@@ -18,7 +18,13 @@ interface Received {
   closed: boolean;
 }
 
-async function fixture(screenshot?: Rpc) {
+async function fixture({
+  screenshot,
+  tabsText = 'Fast tab list.',
+}: {
+  screenshot?: Rpc;
+  tabsText?: string;
+} = {}) {
   const home = await mkdtemp('/tmp/cb-mcp-');
   await mkdir(path.join(home, 'run'));
   const requests: Received[] = [];
@@ -44,7 +50,7 @@ async function fixture(screenshot?: Rpc) {
       if (received.command === 'screenshot' && screenshot)
         response.end(JSON.stringify({ ok: true, text: '', data: screenshot }));
       else if (received.command !== 'read')
-        response.end(JSON.stringify({ ok: true, text: 'Fast tab list.' }));
+        response.end(JSON.stringify({ ok: true, text: tabsText }));
     });
   });
   server.listen(path.join(home, 'run/fixture.sock'));
@@ -331,7 +337,7 @@ test('MCP keeps the screenshot when only its metadata exceeds the cap', async ()
   const png =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=';
   const metadata = { tabId: 17, url: 'https://example.test/screenshot' };
-  const f = await fixture({ ...metadata, dataUrl: `data:image/png;base64,${png}` });
+  const f = await fixture({ screenshot: { ...metadata, dataUrl: `data:image/png;base64,${png}` } });
   try {
     const result = { content: [{ type: 'image', data: png, mimeType: 'image/png' }] };
     const imageOnly = { jsonrpc: '2.0', id: 2, result };
@@ -350,6 +356,47 @@ test('MCP keeps the screenshot when only its metadata exceeds the cap', async ()
       { type: 'text', text: expect.stringContaining('screenshot was omitted') },
     ]);
     expect(JSON.stringify(omitted).length).toBeLessThan(imageLength);
+  } finally {
+    await f.close();
+  }
+});
+
+test('MCP keeps a complete continuation when shortening helper output', async () => {
+  const next = '\n\nmore: cobrowser tabs --offset 3';
+  const f = await fixture({ tabsText: `A short page 😀 with one row.${next}` });
+  try {
+    const maxChars = 125;
+    f.send(tool(1, 'list_tabs', { maxChars }));
+    const reply = await f.next(() => true);
+    expect(JSON.stringify(reply).length).toBeLessThanOrEqual(maxChars);
+    expect(reply).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [{ type: 'text', text: expect.stringContaining(next) }] },
+    });
+    expect(reply.result?.content[0].text).toMatch(/^A short page 😀/u);
+  } finally {
+    await f.close();
+  }
+});
+
+test('MCP includes a long serialized request id in its retry cap', async () => {
+  const suffix = '\n\nnext: cobrowser read 4 --page 2\n\nalso: cobrowser read 5';
+  const f = await fixture({ tabsText: `Page content.${suffix}` });
+  try {
+    const id = '"'.repeat(100);
+    const maxChars = 310;
+    f.send(tool(id, 'list_tabs', { maxChars }));
+    const reply = await f.next((message) => message.id === id);
+    expect(JSON.stringify(reply).length).toBeLessThanOrEqual(maxChars);
+    const larger = Number(
+      /^Raise maxChars to (\d+) and retry\.$/.exec(reply.result.content[0].text)?.[1],
+    );
+    expect(larger).toBeGreaterThan(maxChars);
+    f.send(tool(id, 'list_tabs', { maxChars: larger }));
+    const next = await f.next((message) => message.result?.content[0].text.endsWith(suffix));
+    expect(next.id).toBe(id);
+    expect(JSON.stringify(next).length).toBeLessThanOrEqual(larger);
   } finally {
     await f.close();
   }

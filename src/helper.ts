@@ -78,8 +78,13 @@ const MAX_SEARCH_CHARS = 10_000;
 const MAX_READ_TABS = 200;
 const MIN_SOCKET_CHARS = 64;
 
-function capText(text: string, cap: number, next?: string, label = 'more') {
-  return measuredCapText(text, cap, next, label, jsonTextSize);
+interface ResponseTextBudget {
+  available: number;
+  overhead: number;
+}
+
+function capText(text: string, cap: number, next?: string, label = 'more', overhead = 0) {
+  return measuredCapText(text, cap, next, label, jsonTextSize, overhead);
 }
 
 function responseCap(params: RequestBody): number {
@@ -90,8 +95,13 @@ function responseCap(params: RequestBody): number {
   return cap - overhead;
 }
 
-function responseTextCap(params: RequestBody): number {
-  return Math.max(0, responseCap(params) - JSON.stringify({ ok: true, text: '' }).length);
+function responseTextBudget(params: RequestBody): ResponseTextBudget {
+  const socketCap = responseCap(params);
+  const envelope = JSON.stringify({ ok: true, text: '' }).length;
+  return {
+    available: Math.max(0, socketCap - envelope),
+    overhead: maxCharsFor(params.maxChars) - socketCap + envelope,
+  };
 }
 
 function oneLine(value: unknown, maxLength = 200): string {
@@ -444,16 +454,16 @@ interface RenderedRead {
 function renderReadContinuation(
   prefix: string,
   command: string,
-  cap: number,
+  budget: ResponseTextBudget,
   label = 'next',
 ): Pick<RenderedRead, 'text' | 'nextCommand'> {
-  const text = withContinuation(prefix, command, cap, label);
+  const text = withContinuation(prefix, command, budget, label);
   return { text, nextCommand: text.endsWith(`\n\n${label}: ${command}`) ? command : undefined };
 }
 
 function pagedText(
   text: string,
-  cap: number,
+  responseBudget: ResponseTextBudget,
   prefix: string,
   note: string,
   tabId: number,
@@ -463,6 +473,7 @@ function pagedText(
   browser?: string,
   documentPages?: string[],
 ): RenderedRead {
+  const cap = responseBudget.available;
   const noteText = note ? `\n\n${note}` : '';
   const physicalPages = documentPages?.length ? documentPages : undefined;
   const fixedPages =
@@ -489,7 +500,7 @@ function pagedText(
     const largerCap = { ...params, maxChars: continuationMaxChars(maxCharsFor(params.maxChars)) };
     const retryCommand = pageCommand(tabId, section, pageNumber ?? 1, largerCap, browser);
     return {
-      ...renderReadContinuation('', retryCommand, cap, 'more'),
+      ...renderReadContinuation('', retryCommand, responseBudget, 'more'),
       ...fixedPaging,
       retryCommand,
     };
@@ -535,19 +546,24 @@ function pagedText(
   const base = `${prefix}${pages[start]}${noteText}`;
   if (jsonTextSize(base + (next ? `\n\nnext: ${next}` : '')) > cap) return retryWithLargerCap();
   return {
-    ...(next ? renderReadContinuation(base, next, cap) : { text: base }),
+    ...(next ? renderReadContinuation(base, next, responseBudget) : { text: base }),
     pages: pages.length,
     pageSize: pageParams.pageSize,
   };
 }
 
-function withNext(text: string, command: string, cap: number): string {
-  return withContinuation(text, command, cap, 'next');
+function withNext(text: string, command: string, budget: ResponseTextBudget): string {
+  return withContinuation(text, command, budget, 'next');
 }
 
-function withContinuation(text: string, command: string, cap: number, label: string): string {
+function withContinuation(
+  text: string,
+  command: string,
+  budget: ResponseTextBudget,
+  label: string,
+): string {
   const rendered = `${text}\n\n${label}: ${command}`;
-  return capText(rendered, cap, command, label).text;
+  return capText(rendered, budget.available, command, label, budget.overhead).text;
 }
 
 function readBody(markdown: string, params: RequestBody): string {
@@ -671,7 +687,7 @@ function formatRead(
   const title = oneLine(page.title || tab.title || '(untitled)');
   const url = safeUrl(page.url);
   const header = `## ${tab.id} · ${siteForUrl(url)} · ${title}\n${url}\n${page.words.toLocaleString()} words · ${sectionCount} sections`;
-  const cap = responseTextCap(params);
+  const budget = responseTextBudget(params);
   const prefix = `${header}\n\n`;
   const sectionNumber = params.section === undefined ? undefined : String(params.section);
   if (sectionNumber !== undefined && !isSectionNumber(sectionNumber))
@@ -694,7 +710,7 @@ function formatRead(
       );
     return pagedText(
       readBody(section.text, params),
-      cap,
+      budget,
       prefix,
       note,
       tab.id,
@@ -708,7 +724,7 @@ function formatRead(
   const text = readBody(page.markdown, params);
   const rendered = pagedText(
     text,
-    cap,
+    budget,
     prefix,
     note,
     tab.id,
@@ -729,7 +745,7 @@ function formatRead(
         `${prefix}${rendered.pages === undefined ? 'Read a page with a larger character cap.' : `${rendered.pages} pages`}${note ? `\n\n${note}` : ''}`,
         rendered.retryCommand ??
           pageCommand(tab.id, undefined, 1, { ...params, pageSize: rendered.pageSize }, browser),
-        cap,
+        budget,
       ),
       pages: rendered.pages,
     };
@@ -741,7 +757,7 @@ function formatRead(
       ? pageCommand(tab.id, undefined, 1, params, browser)
       : readCommand([tab.id], { ...params, section: firstSection }, browser);
   return {
-    ...renderReadContinuation(`${prefix}${outline}${note ? `\n\n${note}` : ''}`, next, cap),
+    ...renderReadContinuation(`${prefix}${outline}${note ? `\n\n${note}` : ''}`, next, budget),
     pages: rendered.pages,
   };
 }
@@ -1062,7 +1078,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const offset = integerParam(body.offset, 'offset', 0, 0);
           const limit = integerParam(body.limit, 'limit', 50, 1, 200);
           const maxChars = responseCap(body);
-          const textCap = responseTextCap(body);
+          const budget = responseTextBudget(body);
+          const textCap = budget.available;
           const result = await extensionRequest('tabs', body);
           assertRequestActive();
           const tabs = result.tabs as TabInfo[];
@@ -1071,10 +1088,15 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             { match: body.match, sinceMs: body.sinceMs, window: body.window, active: body.active },
             result.frontWindowId,
           );
+          const continuationParams =
+            body.window === 'front' ? { ...body, window: result.frontWindowId } : body;
           const visible = selected.slice(offset, offset + limit);
           const render = () => {
             const end = offset + visible.length;
-            const next = end < selected.length ? tabsCommand(end, body, commandBrowser) : undefined;
+            const next =
+              end < selected.length
+                ? tabsCommand(end, continuationParams, commandBrowser)
+                : undefined;
             return (
               [
                 ...visible.map(formatTabLine),
@@ -1092,10 +1114,13 @@ function createHelperServer(options: HelperServerOptions): http.Server {
               'The character cap is too small to list a tab.',
               tabsCommand(
                 offset,
-                { ...body, maxChars: continuationMaxChars(maxCharsFor(body.maxChars)) },
+                {
+                  ...continuationParams,
+                  maxChars: continuationMaxChars(maxCharsFor(body.maxChars)),
+                },
                 commandBrowser,
               ),
-              textCap,
+              budget,
             );
           else text = capText(text, textCap).text;
           const payload = capResponse(
@@ -1234,7 +1259,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           body.full = optionalBoolean(body.full, 'full');
           body.links = optionalBoolean(body.links, 'links');
           const maxChars = responseCap(body);
-          const textCap = responseTextCap(body);
+          const budget = responseTextBudget(body);
+          const textCap = budget.available;
           const items: Array<{
             id: number;
             data: Record<string, unknown>;
@@ -1281,7 +1307,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   { ...body, maxChars: continuationMaxChars(maxCharsFor(body.maxChars)) },
                   commandBrowser,
                 ),
-                textCap,
+                budget,
               );
           }
           await ensureActive(guardUrls, guardTabs);
@@ -1316,7 +1342,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const query = (boundedText(body.query, 'query', MAX_SEARCH_CHARS) || '').trim();
           if (!query) throw error('BAD_REQUEST', 'A search phrase is required.');
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const { available: textCap, overhead } = responseTextBudget(body);
           const item = await readOne(id);
           const matches = findInMarkdown(readBody(item.page.markdown, {}), query);
           const text = matches.length
@@ -1354,6 +1380,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   textCap,
                   findCommand(id, query, maxChars, commandBrowser),
                   'next',
+                  overhead,
                 ).text,
                 data: { matches },
               },
@@ -1373,7 +1400,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const html = optionalBoolean(body.html, 'html') || false;
           const limit = integerParam(body.limit, 'limit', 20, 1, 100);
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const budget = responseTextBudget(body);
           const offset = integerParam(body.offset, 'offset', 0, 0);
           const tab = (await extensionRequest('tab', { id })) as TabInfo;
           const result = await extensionRequest(
@@ -1403,7 +1430,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           let text =
             output || (offset ? 'No more query text.' : 'No elements matched the selector.');
           let nextOffset: number | undefined;
-          if (hasMore || jsonTextSize(text) > textCap) {
+          if (hasMore || jsonTextSize(text) > budget.available) {
             const reserve = queryCommand(
               id,
               selector,
@@ -1411,8 +1438,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
               maxChars,
               commandBrowser,
             );
-            const budget = textCap - jsonTextSize(`\n\nnext: ${reserve}`);
-            const fragment = capText(output, Math.max(0, budget)).text;
+            const fragmentBudget = budget.available - jsonTextSize(`\n\nnext: ${reserve}`);
+            const fragment = capText(output, Math.max(0, fragmentBudget)).text;
             if (fragment) {
               nextOffset = offset + fragment.length;
               text = withNext(
@@ -1424,7 +1451,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   maxChars,
                   commandBrowser,
                 ),
-                textCap,
+                budget,
               );
             } else {
               text = withNext(
@@ -1436,7 +1463,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   continuationMaxChars(maxChars),
                   commandBrowser,
                 ),
-                textCap,
+                budget,
               );
             }
           }
@@ -1488,7 +1515,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
         if (command === 'selection') {
           const id = body.id === undefined ? undefined : numericParam(body.id, 'tab id');
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const { available: textCap, overhead } = responseTextBudget(body);
           const result = await extensionRequest(
             'selection',
             id === undefined ? {} : { id },
@@ -1551,6 +1578,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                   textCap,
                   selectionCommand(safeResult.tabId, maxChars, commandBrowser),
                   'next',
+                  overhead,
                 ).text,
                 data: safeResult,
               },
@@ -1630,7 +1658,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
         if (command === 'log') {
           const limit = integerParam(body.limit, 'limit', 20, 1, 200);
           const maxChars = maxCharsFor(body.maxChars);
-          const textCap = responseTextCap(body);
+          const { available: textCap, overhead } = responseTextBudget(body);
           await extensionRequest('tabs', {});
           assertRequestActive();
           let entries: Record<string, unknown>[] = [];
@@ -1667,8 +1695,13 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             capResponse(
               {
                 ok: true,
-                text: capText(text, textCap, logCommand(limit, maxChars, commandBrowser), 'next')
-                  .text,
+                text: capText(
+                  text,
+                  textCap,
+                  logCommand(limit, maxChars, commandBrowser),
+                  'next',
+                  overhead,
+                ).text,
                 data: entries,
               },
               responseCap(body),
