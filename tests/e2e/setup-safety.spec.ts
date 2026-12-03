@@ -17,6 +17,7 @@ import {
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { READ_LOG_LOCK_NAME } from '../../src/shared/constants.js';
+import { browserHostDirectory, type SupportedBrowser } from '../../src/setup.js';
 
 const exec = promisify(execFile);
 const project = path.resolve(import.meta.dirname, '../..');
@@ -92,6 +93,8 @@ async function withInstall(check: (install: Install) => Promise<void>) {
     COBROWSER_HOME: home,
     CLAUDE_CONFIG_DIR: path.join(root, 'claude'),
     CODEX_HOME: path.join(root, 'codex'),
+    CHROME_CONFIG_HOME: undefined,
+    XDG_CONFIG_HOME: undefined,
     PATH: bin,
     NODE_OPTIONS: '',
     FORCE_COLOR: undefined,
@@ -507,6 +510,69 @@ test('doctor recognizes a built-in alias registration without a saved browser re
     expect(doctor.stdout).toContain('ok chrome native host is installed');
   });
 });
+
+for (const hasRegistry of [true, false]) {
+  const legacy = hasRegistry ? 'a legacy registry' : 'no browser registry';
+  test(`targeted setup refreshes its built-in browsers with ${legacy}`, async () => {
+    await withInstall(async (install) => {
+      const manifestFile = (browser: SupportedBrowser) =>
+        path.join(
+          browserHostDirectory(browser, path.join(install.root, 'user'), process.platform, {}),
+          'cobrowser.json',
+        );
+      const foreignRoot = path.join(install.root, 'other install');
+      const foreign = await install.run(['setup', '--browser', 'brave'], { home: foreignRoot });
+      expect(foreign.code, foreign.stderr).toBe(0);
+      const foreignManifest = await readFile(manifestFile('brave'), 'utf8');
+
+      const setup = await install.run(['setup', '--browser', 'chrome,chromium']);
+      expect(setup.code, setup.stderr).toBe(0);
+      const configFile = path.join(install.home, 'config.json');
+      const saved = JSON.parse(await readFile(configFile, 'utf8'));
+      if (hasRegistry)
+        await writeFile(
+          configFile,
+          JSON.stringify({ version: saved.version, nativeHosts: saved.nativeHosts }),
+        );
+      else await rm(configFile);
+
+      const alias = path.join(install.root, 'legacy install');
+      await symlink(install.home, alias, 'dir');
+      const legacyVersion = `${currentVersion}-legacy`;
+      const runtimeRoot = path.join(install.home, 'runtime');
+      await cp(path.join(runtimeRoot, currentVersion), path.join(runtimeRoot, legacyVersion), {
+        recursive: true,
+      });
+      for (const browser of ['chrome', 'chromium'] as const) {
+        const launcher = path.join(install.home, 'hosts', browser);
+        const original = await readFile(launcher, 'utf8');
+        await writeFile(
+          launcher,
+          original.replace(`/runtime/${currentVersion}/`, `/runtime/${legacyVersion}/`),
+        );
+      }
+      const chromiumManifest = JSON.parse(await readFile(manifestFile('chromium'), 'utf8'));
+      await writeFile(
+        manifestFile('chromium'),
+        JSON.stringify({ ...chromiumManifest, path: path.join(alias, 'hosts/chromium') }),
+      );
+
+      const upgraded = await install.run(['setup', '--browser', 'chrome']);
+      expect(upgraded.code, upgraded.stderr).toBe(0);
+      const config = JSON.parse(await readFile(configFile, 'utf8'));
+      expect(config.configuredBrowsers).toEqual(
+        hasRegistry ? ['chrome', 'chromium', 'original'] : ['chrome', 'chromium'],
+      );
+      for (const browser of ['chrome', 'chromium'])
+        expect(await readFile(path.join(install.home, 'hosts', browser), 'utf8')).toContain(
+          `/runtime/${currentVersion}/helper.js`,
+        );
+      expect(await readFile(manifestFile('brave'), 'utf8')).toBe(foreignManifest);
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(0);
+    });
+  });
+}
 
 for (const separateAlias of [false, true]) {
   const aliasKind = separateAlias ? 'a separate alias' : 'the install alias';

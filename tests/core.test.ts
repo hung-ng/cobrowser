@@ -915,6 +915,18 @@ describe('search and special documents', () => {
       }),
     ).not.toThrow();
   });
+
+  it('converts and pages a large Sheets export without losing the final row', () => {
+    const result = convertSpecialSnapshot({
+      url: 'https://docs.google.com/spreadsheets/d/fixture/edit',
+      title: 'Long sheet',
+      html: '',
+      special: { kind: 'google-sheet', text: `Name\n${'x\n'.repeat(150_000)}Final,Note` },
+    });
+    expect(result.markdown).toMatch(/^\| Name \|  \|\n\| --- \| --- \|/);
+    expect(result.pages.length).toBeGreaterThan(1);
+    expect(result.pages.at(-1)).toContain('| Final | Note |');
+  });
 });
 
 describe('setup files', () => {

@@ -173,35 +173,46 @@ function explicitNativeHostBrowsers(value: unknown): Set<string> | undefined {
   );
 }
 
+function ownsLegacyNativeHost(root: string, { browser, directory }: NativeHostRecord): boolean {
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(directory, 'cobrowser.json'), 'utf8'),
+    ) as { path?: unknown } | null;
+    const launcher = manifest?.path;
+    return (
+      typeof launcher === 'string' &&
+      path.isAbsolute(launcher) &&
+      isNativeHostManifest(manifest, launcher) &&
+      fs.realpathSync(launcher) === path.join(fs.realpathSync(root), 'hosts', browser)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function configuredNativeHostBrowsers(root: string): Set<string> {
   try {
     const parsed = JSON.parse(fs.readFileSync(setupConfigPath(root), 'utf8')) as {
-      nativeHosts?: unknown;
       configuredBrowsers?: unknown;
     };
     const explicit = explicitNativeHostBrowsers(parsed.configuredBrowsers);
     if (explicit) return explicit;
-    const configured = new Set<string>();
-    if (!Array.isArray(parsed.nativeHosts)) return configured;
-    for (const browser of parsed.nativeHosts.flatMap((value) => {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
-      const browser = (value as { browser?: unknown }).browser;
-      if (typeof browser !== 'string' || !isSimpleBrowserName(browser)) return [];
-      const normalizedBrowser = browser.toLowerCase();
-      if (!(SUPPORTED_BROWSERS as readonly string[]).includes(normalizedBrowser))
-        return [normalizedBrowser];
-      // Setup records built-in defaults too, so a custom directory identifies an explicit install.
-      const directory = (value as { directory?: unknown }).directory;
-      return typeof directory === 'string' &&
-        path.resolve(directory) !== browserHostDirectory(normalizedBrowser as SupportedBrowser)
-        ? [normalizedBrowser]
-        : [];
-    }))
-      configured.add(browser);
-    return configured;
   } catch {
-    return new Set();
+    /* Older installs may have no registry. */
   }
+  const configured = new Set<string>();
+  for (const record of nativeHostRecords(root)) {
+    const { browser, directory } = record;
+    const builtIn = SUPPORTED_BROWSERS.find((name) => name === browser);
+    // Legacy registries also listed defaults for browsers setup had never configured.
+    if (
+      !builtIn ||
+      path.resolve(directory) !== browserHostDirectory(builtIn) ||
+      ownsLegacyNativeHost(root, record)
+    )
+      configured.add(browser);
+  }
+  return configured;
 }
 
 async function writeFileAtomic(file: string, data: string, mode: number) {
