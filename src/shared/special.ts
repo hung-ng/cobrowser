@@ -20,6 +20,12 @@ export function googleExportUrl(rawUrl: string): GoogleExport | undefined {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
   if (url.hostname !== 'docs.google.com') return undefined;
+  // Published HTML is already in the tab and has a separate publication ID.
+  if (
+    /^\/document\/(?:u\/\d+\/)?d\/e\/[^/]+\/pub\/?$/.test(url.pathname) ||
+    /^\/spreadsheets\/(?:u\/\d+\/)?d\/e\/[^/]+\/pubhtml\/?$/.test(url.pathname)
+  )
+    return undefined;
   if (url.pathname.startsWith('/document/')) {
     const id = googleId(url, 'document');
     return id

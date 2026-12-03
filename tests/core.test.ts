@@ -767,6 +767,20 @@ describe('search and special documents', () => {
     expect(isPdfUrl('https://example.test/document/d/abc/export?format=pdf')).toBe(false);
   });
 
+  it('uses ordinary HTML reads for published Google Docs and Sheets pages', () => {
+    for (const url of [
+      'https://docs.google.com/document/d/e/2PACX-doc-fixture/pub?embedded=true',
+      'https://docs.google.com/spreadsheets/d/e/2PACX-sheet-fixture/pubhtml?gid=42',
+    ]) {
+      expect(googleExportUrl(url)).toBeUndefined();
+      expect(specialKind(url, 'text/html')).toBeUndefined();
+    }
+    expect(specialKind('https://docs.google.com/document/d/e/edit')).toBe('google-doc');
+    expect(specialKind('https://docs.google.com/spreadsheets/d/e/edit?gid=42')).toBe(
+      'google-sheet',
+    );
+  });
+
   it('extracts simple PDF text and turns CSV exports into a table', () => {
     const pdf = Buffer.from(
       'BT (Hello PDF) Tj (Oct\\101) Tj (Line\\\nBreak) Tj (Nested (PDF)) Tj <4> Tj [<FEFF00480069>] TJ ET',

@@ -6,6 +6,7 @@ import { CobrowserClient, browserStatuses } from './client.js';
 import {
   MAX_CHARS,
   MAX_SCREENSHOT_CHARS,
+  MIN_SOCKET_CHARS,
   normalizeErrorCode,
   VERSION,
 } from './shared/constants.js';
@@ -50,6 +51,14 @@ function minimalJson(maxChars: number, array = false, ok?: boolean): string {
   const empty = array ? '[]' : '{}';
   return empty.length <= maxChars ? empty : '0';
 }
+
+function capCliResponseText(text: string, budget: number, maxChars: number): string {
+  // The helper turns generated continuations into retry advice at its minimum cap.
+  return maxChars < MIN_SOCKET_CHARS
+    ? capText(text, budget).text
+    : capContinuationText(text, budget);
+}
+
 function jsonOutput(result: any, maxChars: number): string {
   const full = JSON.stringify(result, null, 2);
   if (full.length <= maxChars) return full;
@@ -68,17 +77,16 @@ function jsonOutput(result: any, maxChars: number): string {
   if (!text) {
     return maxChars < 2 ? '0' : JSON.stringify(capResponse(result, maxChars));
   }
-  const textForCap = (value: string, cap: number) => {
-    const continuation = /\n\n(next|more): (.+)$/.exec(value);
-    if (!continuation) return value.slice(0, cap);
-    return capText(value.slice(0, continuation.index), cap, continuation[2], continuation[1]).text;
-  };
   let low = 0;
   let high = text.length;
   let best = '';
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
-    const candidate = JSON.stringify({ ...result, text: textForCap(text, middle) }, null, 2);
+    const candidate = JSON.stringify(
+      { ...result, text: capCliResponseText(text, middle, maxChars) },
+      null,
+      2,
+    );
     if (candidate.length <= maxChars) {
       best = candidate;
       low = middle + 1;
@@ -167,7 +175,7 @@ function print(result: any, json: boolean, maxChars = MAX_CHARS) {
     process.stdout.write(output.length < maxChars ? `${output}\n` : output);
     if (!result.ok) process.exitCode = 1;
   } else if (result.ok) {
-    const output = capContinuationText(safeTerminalText(result.text || ''), maxChars);
+    const output = capCliResponseText(safeTerminalText(result.text || ''), maxChars, maxChars);
     process.stdout.write(output.length < maxChars ? `${output}\n` : output);
   } else
     throw Object.assign(new Error(result.error?.message || 'The request failed. Try again.'), {
@@ -316,7 +324,7 @@ async function main() {
     if (limit !== undefined) body.limit = parseIntegerFlag(limit, '--limit');
     const offset = takeFlag(args, '--offset');
     if (offset !== undefined) body.offset = parseIntegerFlag(offset, '--offset', 0);
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs(args);
     print(
       await new CobrowserClient({ browser }).request('tabs', body),
@@ -346,7 +354,7 @@ async function main() {
     if (pageSize !== undefined) body.pageSize = parseIntegerFlag(pageSize, '--page-size');
     if (hasFlag(args, '--full')) body.full = true;
     if (hasFlag(args, '--links')) body.links = true;
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs(args);
     print(
       await new CobrowserClient({ browser }).request('read', body),
@@ -367,7 +375,7 @@ async function main() {
     if (!Number.isSafeInteger(id) || !query)
       throw Object.assign(new Error('Usage: cobrowser find <id> "text".'), { code: 'BAD_REQUEST' });
     const body: Record<string, unknown> = { id, query };
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     print(
       await new CobrowserClient({ browser }).request('find', body),
       json,
@@ -391,7 +399,7 @@ async function main() {
     if (html) body.html = true;
     if (offset !== undefined) body.offset = parseIntegerFlag(offset, '--offset', 0);
     if (limit !== undefined) body.limit = parseIntegerFlag(limit, '--limit');
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs([...args, ...literal]);
     print(
       await new CobrowserClient({ browser }).request('query', body),
@@ -413,7 +421,7 @@ async function main() {
         throw Object.assign(new Error('Usage: cobrowser selection [id].'), { code: 'BAD_REQUEST' });
       body.id = id;
     }
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs([...args, ...literal]);
     print(
       await new CobrowserClient({ browser }).request('selection', body),
@@ -489,7 +497,7 @@ async function main() {
     const limit = takeFlag(args, '--limit');
     const body: Record<string, unknown> = {};
     if (limit !== undefined) body.limit = parseIntegerFlag(limit, '--limit');
-    if (maxCharsValue !== undefined) body.maxChars = Math.max(64, maxCharsValue);
+    if (maxCharsValue !== undefined) body.maxChars = Math.max(MIN_SOCKET_CHARS, maxCharsValue);
     ensureNoArgs(args);
     print(
       await new CobrowserClient({ browser }).request('log', body),

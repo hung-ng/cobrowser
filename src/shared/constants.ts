@@ -6,6 +6,7 @@ export const EXTENSION_REVISION =
   typeof COBROWSER_EXTENSION_REVISION === 'string' ? COBROWSER_EXTENSION_REVISION : undefined;
 export const PROTOCOL_VERSION = 1;
 export const MAX_CHARS = 20_000;
+export const MIN_SOCKET_CHARS = 64;
 export const TAB_LOAD_TIMEOUT_MS = 15_000;
 export const SPECIAL_FETCH_TIMEOUT_MS = 15_000;
 // A snapshot can spend both browser budgets before the native reply is ready.

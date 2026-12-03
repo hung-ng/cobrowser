@@ -20,6 +20,7 @@ import {
   MAX_CHARS,
   MAX_GUARD_URL_CHARS,
   MAX_SCREENSHOT_CHARS,
+  MIN_SOCKET_CHARS,
   NATIVE_READ_TIMEOUT_MS,
   normalizeErrorCode,
   PROTOCOL_VERSION,
@@ -86,7 +87,6 @@ const MAX_CACHE_BYTES = 128 * 1024 * 1024;
 const MAX_SELECTOR_CHARS = 10_000;
 const MAX_SEARCH_CHARS = 10_000;
 const MAX_READ_TABS = 200;
-const MIN_SOCKET_CHARS = 64;
 
 interface ResponseTextBudget {
   available: number;
