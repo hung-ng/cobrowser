@@ -104,16 +104,29 @@ function cssKeyword(value: string | undefined): string {
 
 function renderedTableCells(html: string): string[] {
   const { document } = parseHTML(html);
-  for (const element of document.querySelectorAll<HTMLElement>('[hidden], [style]')) {
-    const visibility = cssKeyword(element.style?.visibility);
+  const invisible = new Set<Element>();
+  for (const element of document.querySelectorAll<HTMLElement>('*')) {
+    if (!element.isConnected) continue;
+    const style = element.hasAttribute('style') ? element.style : undefined;
+    const visibility = style && cssKeyword(style.visibility);
     if (
       element.hasAttribute('hidden') ||
-      cssKeyword(element.style?.display) === 'none' ||
-      visibility === 'hidden' ||
+      (style && cssKeyword(style.display) === 'none') ||
       visibility === 'collapse'
-    )
+    ) {
       element.remove();
+      continue;
+    }
+    const inheritsHidden = element.parentElement && invisible.has(element.parentElement);
+    const overridesHidden = visibility === 'visible' || visibility === 'initial';
+    if (visibility === 'hidden' || (inheritsHidden && !overridesHidden)) {
+      invisible.add(element);
+      for (const child of [...element.childNodes])
+        if (child.nodeType !== child.ELEMENT_NODE) child.remove();
+    }
   }
+  for (const element of [...invisible].reverse()) if (!element.hasChildNodes()) element.remove();
+
   const visible = Array.from(document.querySelectorAll<HTMLElement>('caption, th, td')).flatMap(
     (cell) => {
       for (const nested of cell.querySelectorAll('table')) nested.replaceWith('\n');

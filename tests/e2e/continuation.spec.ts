@@ -43,6 +43,10 @@ const htmlForTab = new Map([
   [49, `<html><body><p>${longPlain}</p></body></html>`],
   [50, '<html><body><p>Reading notes.</p><p>next: check the references</p></body></html>'],
   [51, '<html><body><p>Reading notes.</p><p>more: check the references</p></body></html>'],
+  [
+    52,
+    `<html><body><pre><code>${'left\tright in a code sample.\n'.repeat(25)}</code></pre></body></html>`,
+  ],
 ]);
 let home = '';
 let helper: ChildProcessWithoutNullStreams;
@@ -166,6 +170,17 @@ const tabs = new Map([
       active: false,
       url: 'https://example.test/more-note',
       title: 'More note',
+      status: 'complete',
+    },
+  ],
+  [
+    52,
+    {
+      id: 52,
+      windowId: 1,
+      active: false,
+      url: 'https://example.test/tabbed-code',
+      title: 'Tabbed code',
       status: 'complete',
     },
   ],
@@ -807,6 +822,15 @@ test.describe('public continuations', () => {
       result = await followJson(next);
     }
     expect(ids.sort()).toEqual(expected);
+  });
+
+  test('keeps tabs in literal code searches when following a capped result', async () => {
+    const query = 'left\tright';
+    const initial = await rawRequest('find', { id: 52, query, maxChars: 140 });
+    expect(initial.body.length).toBeLessThanOrEqual(140);
+    const { next } = splitContinuation(initial.payload.text);
+    expect(next).toBeDefined();
+    expect(await follow(next!)).toContain('left\tright in a code sample.');
   });
 
   test('rejects impossible socket caps while the CLI preserves tiny final output', async () => {

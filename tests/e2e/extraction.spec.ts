@@ -65,6 +65,9 @@ const fixtures: Record<string, string> = {
     '<span style="visibility: hidden">vishidden</span> line</td>' +
     '<td><pre><code>  let value  = 1;\n\n  done()</code></pre></td>' +
     '<td><a href="https://example.test/table-source" title="Table reference">Source label</a></td>' +
+    '<td id="visibility-override"><span style="visibility: hidden">concealed phrase ' +
+    '<b style="visibility: visible">Restored phrase</b></span>' +
+    '<span style="display: none"><b style="visibility: visible">unrendered phrase</b></span></td>' +
     '</tr>\n</table>' +
     '<h2>After the table</h2><pre><code>&lt;table&gt;literal code&lt;/table&gt;</code></pre>',
   linkedTable:
@@ -379,11 +382,17 @@ test.describe('extraction correctness', () => {
     });
 
     test(`${seam} searches rendered cells in a retained HTML table`, async () => {
+      const visible = await call(seam, 'query', {
+        id: ids.imageTable,
+        selector: '#visibility-override',
+      });
+      expect(visible.data.values).toEqual(['Restored phrase']);
       for (const [query, line, section] of [
         ['Read this first', 'Read this first', '1'],
         ['< 100', '< 100', '1'],
         ['`alpha` *beta* [name](type)', 'Keep `alpha` *beta* [name](type) literal.', '1'],
         ['Visible line', 'Visible line', '1'],
+        ['Restored phrase', 'Restored phrase', '1'],
         ['value  =', '  let value  = 1;', '1'],
         ['done()', '  done()', '1'],
         ['literal code', '<table>literal code</table>', '1.1'],
@@ -395,7 +404,14 @@ test.describe('extraction correctness', () => {
       expect(alt.data.matches).toEqual([
         { line: '[image: Use [Map](stage) <stage> & key]', section: '1' },
       ]);
-      for (const query of ['draft', 'private', 'priorityhidden', 'vishidden']) {
+      for (const query of [
+        'draft',
+        'private',
+        'priorityhidden',
+        'vishidden',
+        'concealed phrase',
+        'unrendered phrase',
+      ]) {
         const hidden = await call(seam, 'find', { id: ids.imageTable, query });
         expect(hidden.data.matches).toEqual([]);
       }
