@@ -3,7 +3,19 @@ type Container = { kind: 'quote' } | { kind: 'list'; indent: number };
 interface MarkdownLine {
   raw: string;
   content: string;
-  kind: 'prose' | 'code' | 'fence';
+  kind: 'prose' | 'code' | 'fence' | 'html-table';
+}
+
+function htmlTableEnd(markdown: string, start: number): number | undefined {
+  const tag = /<!--[\s\S]*?-->|<(\/?)([a-z][\w:-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>/gi;
+  tag.lastIndex = start;
+  let depth = 0;
+  for (let match = tag.exec(markdown); match; match = tag.exec(markdown)) {
+    if (match[2]?.toLowerCase() !== 'table') continue;
+    depth += match[1] ? -1 : 1;
+    if (depth === 0) return tag.lastIndex;
+  }
+  return undefined;
 }
 
 function removeIndent(text: string, amount: number): string | undefined {
@@ -26,7 +38,12 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
   let containers: Container[] = [];
   let fence: { marker: string; length: number } | undefined;
   let paragraph = false;
+  let offset = 0;
+  let tableEnd = 0;
+  let unclosedTable = false;
   for (const raw of markdown.match(/[^\n]*\n|[^\n]+$/g) || []) {
+    const lineStart = offset;
+    offset += raw.length;
     const line = raw.replace(/\r?\n$/, '');
     let content = line;
     let matched = 0;
@@ -45,6 +62,10 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
       fence = undefined;
       if (line.trim()) containers = containers.slice(0, matched);
       paragraph = false;
+    }
+    if (lineStart < tableEnd) {
+      yield { raw, content, kind: 'html-table' };
+      continue;
     }
     if (fence) {
       const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
@@ -99,6 +120,17 @@ export function* markdownLines(markdown: string): Generator<MarkdownLine> {
       paragraph = false;
       yield { raw, content, kind: 'fence' };
       continue;
+    }
+    if (!unclosedTable && /^ {0,3}<table(?=[\s>]|$)/i.test(content)) {
+      const start = lineStart + raw.indexOf(content.trimStart());
+      const end = htmlTableEnd(markdown, start);
+      if (end === undefined) unclosedTable = true;
+      else {
+        tableEnd = end;
+        paragraph = false;
+        yield { raw, content, kind: 'html-table' };
+        continue;
+      }
     }
     paragraph = !/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:=+|-+)[ \t]*$|(?:[-*_][ \t]*){3,}$)/.test(content);
     yield { raw, content, kind: 'prose' };

@@ -129,6 +129,11 @@ function setupConfigPath(root: string): string {
   return path.join(root, 'config.json');
 }
 
+function relativeWithin(directory: string, file: string): string | undefined {
+  const relative = path.relative(directory, file);
+  return relative === '..' || relative.startsWith(`..${path.sep}`) ? undefined : relative;
+}
+
 export function isCobrowserSkill(file: string): boolean {
   try {
     const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(
@@ -423,12 +428,14 @@ async function sameDirectoryFiles(first: string, second: string): Promise<boolea
   }
 }
 
-async function validateNativeHostDirectories(
+async function resolveNativeHostDirectories(
   root: string,
   records: NativeHostRecord[],
-): Promise<void> {
+): Promise<NativeHostRecord[]> {
   const directories = new Map<string, string>();
-  const lock = path.join(await physicalPath(root), SETUP_LOCK_NAME);
+  const physicalRoot = await physicalPath(root);
+  const lock = path.join(physicalRoot, SETUP_LOCK_NAME);
+  const resolved: NativeHostRecord[] = [];
   for (const { browser, directory } of records) {
     let physical: string;
     try {
@@ -453,7 +460,13 @@ async function validateNativeHostDirectories(
         `The ${browser} and ${otherBrowser} native-host directories are the same; choose a separate directory for each browser and run setup again.`,
       );
     directories.set(physical, browser);
+    const relative = relativeWithin(physicalRoot, physical);
+    resolved.push({
+      browser,
+      directory: relative === undefined ? directory : path.join(root, relative),
+    });
   }
+  return resolved;
 }
 
 export async function setup(
@@ -508,15 +521,14 @@ async function installSetup(
   const runtimeRoot = path.join(root, 'runtime');
   const runtime = path.join(runtimeRoot, VERSION);
   const extension = path.join(root, 'extension');
-  const nativeHosts = browsers.map((browser) => {
+  const plannedHosts = browsers.map((browser) => {
     const directory =
       nativeHostsDir && requestedBrowsers.has(browser) ? nativeHostsDir : directories.get(browser)!;
-    const relative = path.relative(requestedRoot, directory);
-    const insideRoot = relative !== '..' && !relative.startsWith(`..${path.sep}`);
-    return { browser, directory: insideRoot ? path.join(root, relative) : directory };
+    const relative = relativeWithin(requestedRoot, directory);
+    return { browser, directory: relative === undefined ? directory : path.join(root, relative) };
   });
   await validateSourceBuild(sourceDist());
-  await validateNativeHostDirectories(root, nativeHosts);
+  const nativeHosts = await resolveNativeHostDirectories(root, plannedHosts);
   const mergedNativeHosts = new Map(savedHosts.map((record) => [record.browser, record] as const));
   for (const record of nativeHosts) mergedNativeHosts.set(record.browser, record);
   const config = setupConfigPath(root);
@@ -576,7 +588,7 @@ async function installSetup(
     }
     await validateSourceBuild(runtimeStaging);
     await validateExtensionBuild(transaction.staged(extension));
-    await validateNativeHostDirectories(root, nativeHosts);
+    await resolveNativeHostDirectories(root, nativeHosts);
     // A helper restart can keep open options and popup tabs when the worker files match.
     reloadExtension = !(await sameDirectoryFiles(extension, transaction.staged(extension)));
     await transaction.commit();

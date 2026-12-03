@@ -507,29 +507,41 @@ test('doctor recognizes a built-in alias registration without a saved browser re
   });
 });
 
-test('setup remembers custom host directories after the install alias is removed', async () => {
-  await withInstall(async (install) => {
-    const alias = path.join(install.root, 'alias');
-    await symlink(install.home, alias, 'dir');
-    const hostDirectory = 'profile/NativeMessagingHosts';
-    const setup = await install.run(
-      ['setup', '--browser', 'profile', '--native-hosts-dir', path.join(alias, hostDirectory)],
-      { home: alias },
-    );
-    expect(setup.code, setup.stderr).toBe(0);
-    await rm(alias);
-    const doctor = await install.run(['doctor', '--json']);
-    expect(doctor.code, doctor.stdout).toBe(0);
-    const manifest = path.join(install.home, hostDirectory, 'cobrowser.json');
-    await rm(manifest);
-    const repaired = await install.run(['setup', '--browser', 'profile']);
-    expect(repaired.code, repaired.stderr).toBe(0);
-    expect(JSON.parse(await readFile(manifest, 'utf8')).path).toBe(
-      path.join(install.home, 'hosts/profile'),
-    );
-    expect(await exists(alias)).toBe(false);
+for (const separateAlias of [false, true]) {
+  const aliasKind = separateAlias ? 'a separate alias' : 'the install alias';
+  test(`setup keeps a custom host directory after removing ${aliasKind}`, async () => {
+    await withInstall(async (install) => {
+      const alias = path.join(install.root, 'alias');
+      const hostAlias = separateAlias ? path.join(install.root, 'host-alias') : alias;
+      await symlink(install.home, alias, 'dir');
+      if (separateAlias) await symlink(install.home, hostAlias, 'dir');
+      const hostDirectory = 'profile/NativeMessagingHosts';
+      const setup = await install.run(
+        [
+          'setup',
+          '--browser',
+          'profile',
+          '--native-hosts-dir',
+          path.join(hostAlias, hostDirectory),
+        ],
+        { home: alias },
+      );
+      expect(setup.code, setup.stderr).toBe(0);
+      await rm(alias);
+      if (separateAlias) await rm(hostAlias);
+      const doctor = await install.run(['doctor', '--json']);
+      expect(doctor.code, doctor.stdout).toBe(0);
+      const manifest = path.join(install.home, hostDirectory, 'cobrowser.json');
+      await rm(manifest);
+      const repaired = await install.run(['setup', '--browser', 'profile']);
+      expect(repaired.code, repaired.stderr).toBe(0);
+      expect(JSON.parse(await readFile(manifest, 'utf8')).path).toBe(
+        path.join(install.home, 'hosts/profile'),
+      );
+      expect(await exists(hostAlias)).toBe(false);
+    });
   });
-});
+}
 
 test('setup keeps a short alias when the physical socket path is too long', async () => {
   await withInstall(async (install) => {

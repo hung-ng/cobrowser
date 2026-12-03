@@ -358,14 +358,7 @@ function pageCommand(
   params: RequestBody,
   browser?: string,
 ): string {
-  const args = [...commandPrefix(browser), 'read', String(tabId)];
-  if (section !== undefined) args.push('--section', section);
-  args.push('--page', String(page));
-  if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize));
-  if (params.full) args.push('--full');
-  if (params.links) args.push('--links');
-  if (params.maxChars !== undefined) args.push('--max-chars', commandArg(params.maxChars));
-  return args.join(' ');
+  return readCommand([tabId], { ...params, section, page }, browser);
 }
 
 function readCommand(tabIds: number[], params: RequestBody, browser?: string): string {
@@ -381,20 +374,6 @@ function readCommand(tabIds: number[], params: RequestBody, browser?: string): s
 
 function continuationCommand(text: string): string | undefined {
   return /\n\n(?:next|more): ([^\n]+)$/.exec(text)?.[1];
-}
-
-function sectionCommand(
-  tabId: number,
-  section: string,
-  params: RequestBody,
-  browser?: string,
-): string {
-  const args = [...commandPrefix(browser), 'read', String(tabId), '--section', section];
-  if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize));
-  if (params.full) args.push('--full');
-  if (params.links) args.push('--links');
-  if (params.maxChars !== undefined) args.push('--max-chars', commandArg(params.maxChars));
-  return args.join(' ');
 }
 
 function tabsCommand(offset: number, params: RequestBody, browser?: string): string {
@@ -760,7 +739,7 @@ function formatRead(
   const next =
     firstSection === undefined
       ? pageCommand(tab.id, undefined, 1, params, browser)
-      : sectionCommand(tab.id, firstSection, params, browser);
+      : readCommand([tab.id], { ...params, section: firstSection }, browser);
   return {
     text: withNext(`${prefix}${outline}${note ? `\n\n${note}` : ''}`, next, cap),
     pages: rendered.pages,

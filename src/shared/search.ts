@@ -94,68 +94,49 @@ function inlineText(text: string): string {
     .join('');
 }
 
-function htmlTableEnd(markdown: string, start: number): number | undefined {
-  const tag = /<!--[\s\S]*?-->|<(\/?)([a-z][\w:-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>/gi;
-  tag.lastIndex = start;
-  let depth = 0;
-  for (let match = tag.exec(markdown); match; match = tag.exec(markdown)) {
-    if (match[2]?.toLowerCase() !== 'table') continue;
-    depth += match[1] ? -1 : 1;
-    if (depth === 0) return tag.lastIndex;
-  }
-  return undefined;
-}
-
 function renderedTableCells(html: string): string[] {
   const { document } = parseHTML(html);
-  return Array.from(document.querySelectorAll<HTMLElement>('caption, th, td')).flatMap((cell) => {
-    for (const nested of cell.querySelectorAll('table')) nested.replaceWith('\n');
-    return cell.innerText
-      .split(/\r?\n/)
-      .map((line) => redactEmbeddedUrls(inlineText(line.trim())))
-      .filter(Boolean);
-  });
+  for (const element of document.querySelectorAll<HTMLElement>('[hidden], [style]'))
+    if (element.hasAttribute('hidden') || element.style.display?.toLowerCase() === 'none')
+      element.remove();
+  const visible = Array.from(document.querySelectorAll<HTMLElement>('caption, th, td')).flatMap(
+    (cell) => {
+      for (const nested of cell.querySelectorAll('table')) nested.replaceWith('\n');
+      cell.normalize();
+      return cell.innerText.split(/\r?\n/);
+    },
+  );
+  for (const node of document.childNodes)
+    if (node.nodeType === 3 && node.textContent) visible.push(node.textContent);
+  return visible.map((line) => redactEmbeddedUrls(line.trim())).filter(Boolean);
 }
 
-function* renderedLines(markdown: string): Generator<string[]> {
-  const lines = markdownLines(markdown);
-  let offset = 0;
-  let unclosedTable = false;
-  for (const line of lines) {
-    const lineStart = offset;
-    offset += line.raw.length;
-    if (line.kind === 'fence') {
-      yield [];
+function* renderedLines(markdown: string): Generator<{ sourceIndex: number; lines: string[] }> {
+  let index = 0;
+  let tableStart = 0;
+  let table: string[] = [];
+  for (const line of markdownLines(markdown)) {
+    const sourceIndex = index++;
+    if (line.kind === 'html-table') {
+      if (!table.length) tableStart = sourceIndex;
+      table.push(line.content);
       continue;
     }
+    if (table.length) {
+      yield { sourceIndex: tableStart, lines: renderedTableCells(table.join('\n')) };
+      table = [];
+    }
+    if (line.kind === 'fence') continue;
     if (line.kind === 'code') {
-      yield [line.content];
+      yield { sourceIndex, lines: [line.content] };
       continue;
     }
     let content = line.content.trimStart();
-    if (!unclosedTable && /^ {0,3}<table(?=[\s>]|$)/i.test(line.content)) {
-      const end = htmlTableEnd(markdown, lineStart + line.raw.indexOf(content));
-      unclosedTable = end === undefined;
-      if (end !== undefined) {
-        const table = [content];
-        while (offset < end) {
-          const next = lines.next();
-          if (next.done) break;
-          table.push(next.value.content);
-          offset += next.value.raw.length;
-        }
-        const visible = renderedTableCells(table.join('\n'));
-        const suffix = markdown.slice(end, offset).trim();
-        if (suffix) visible.push(inlineText(suffix));
-        yield visible;
-        for (let index = 1; index < table.length; index++) yield [];
-        continue;
-      }
-    }
     if (/^ {0,3}#{1,6}[\t ]+/.test(line.content))
       content = content.replace(/^#{1,6}[\t ]+/, '').replace(/[\t ]+#+[\t ]*$/, '');
-    yield [inlineText(content)];
+    yield { sourceIndex, lines: [inlineText(content)] };
   }
+  if (table.length) yield { sourceIndex: tableStart, lines: renderedTableCells(table.join('\n')) };
 }
 
 // Scalar widths map offsets without replacing contextual whole-line lowercase matching.
@@ -193,9 +174,8 @@ export function findInMarkdown(markdown: string, query: string, limit = 20): Sea
   let section = '0';
   const stack: Array<{ level: number; number: string; children: number }> = [];
   let roots = 0;
-  let lineIndex = 0;
-  for (const lines of renderedLines(markdown)) {
-    const heading = headings.get(lineIndex++);
+  for (const { sourceIndex, lines } of renderedLines(markdown)) {
+    const heading = headings.get(sourceIndex);
     if (heading) {
       const { level } = heading;
       while (stack.length && stack[stack.length - 1].level >= level) stack.pop();

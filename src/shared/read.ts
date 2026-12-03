@@ -67,14 +67,14 @@ export function convertSnapshot(snapshot: PageSnapshot, full = false): Converted
       return `\n\n${node.outerHTML}\n\n`;
     },
   });
-  function describeImage(image: HTMLElement): string {
+  function describeImage(image: HTMLElement, formatAlt: (alt: string) => string = String): string {
     const alt = (image.getAttribute('alt') ?? '').replace(/\s+/g, ' ').trim();
-    return alt ? `[image: ${turndown.escape(alt)}]` : '';
+    return alt ? `[image: ${formatAlt(alt)}]` : '';
   }
   turndown.use(gfm);
   turndown.addRule('imageDescription', {
     filter: 'img',
-    replacement: (_content, node) => describeImage(node),
+    replacement: (_content, node) => describeImage(node, (alt) => turndown.escape(alt)),
   });
   const markdown = redactEmbeddedUrls(stripUnsafeControls(turndown.turndown(content).trim()));
   const words = markdown ? markdown.split(/\s+/).length : 0;
