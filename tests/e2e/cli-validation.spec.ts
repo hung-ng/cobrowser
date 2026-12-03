@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -8,18 +8,20 @@ const exec = promisify(execFile);
 const cli = path.resolve(import.meta.dirname, '../../dist/cli.js');
 const env = { ...process.env, FORCE_COLOR: undefined, NO_COLOR: undefined };
 
+const isolatedEnv = (home: string) => ({
+  ...env,
+  HOME: home,
+  CLAUDE_CONFIG_DIR: home,
+  CODEX_HOME: home,
+  COBROWSER_HOME: home,
+  CHROME_CONFIG_HOME: home,
+  XDG_CONFIG_HOME: home,
+  PATH: '',
+});
+
 test('uses compact JSON when it fits more complete browser rows and doctor lines', async () => {
   const home = await mkdtemp('/tmp/cb-cli-json-');
-  const fixtureEnv = {
-    ...env,
-    HOME: home,
-    CLAUDE_CONFIG_DIR: home,
-    CODEX_HOME: home,
-    COBROWSER_HOME: home,
-    CHROME_CONFIG_HOME: home,
-    XDG_CONFIG_HOME: home,
-    PATH: '',
-  };
+  const fixtureEnv = isolatedEnv(home);
   try {
     const browsers = ['arc', 'brave'];
     await writeFile(
@@ -61,6 +63,41 @@ test('uses compact JSON when it fits more complete browser rows and doctor lines
       expect(capped.stdout.length).toBeLessThanOrEqual(cap);
       expect(JSON.parse(capped.stdout)).toEqual(expected);
     }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('keeps an actionable doctor repair when the full report exceeds the cap', async () => {
+  const home = await mkdtemp('/tmp/cb-cli-doctor-');
+  const fixtureEnv = isolatedEnv(home);
+  try {
+    await exec(
+      process.execPath,
+      [cli, 'setup', '--browser', 'fixture', '--native-hosts-dir', path.join(home, 'native')],
+      { env: fixtureEnv },
+    );
+    const run = path.join(home, 'run');
+    await mkdir(run, { recursive: true });
+    await chmod(run, 0o755);
+    const doctor = (...args: string[]) =>
+      exec(process.execPath, [cli, 'doctor', ...args], { env: fixtureEnv }).catch((error) => error);
+    const repair =
+      'fix run cobrowser setup --browser fixture to restore the helper run directory permissions to 700';
+    const full = await doctor('--json');
+    expect(full.code).toBe(1);
+    const report = JSON.parse(full.stdout);
+    expect(report.ok).toBe(false);
+    expect(report.lines[0]).toMatch(/^ok Node /);
+    expect(report.lines.at(-1)).toBe(repair);
+
+    const plain = await doctor('--max-chars', String(repair.length));
+    expect(plain.code).toBe(1);
+    expect.soft(plain.stdout).toBe(repair);
+    const expected = { ok: false, lines: [repair] };
+    const json = await doctor('--json', '--max-chars', String(JSON.stringify(expected).length));
+    expect(json.code).toBe(1);
+    expect.soft(json.stdout).toBe(JSON.stringify(expected));
   } finally {
     await rm(home, { recursive: true, force: true });
   }

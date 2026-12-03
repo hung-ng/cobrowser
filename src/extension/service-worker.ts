@@ -1163,8 +1163,7 @@ async function snapshot(tabId: number) {
   if (tab.discarded || !tab.url || tab.status === 'unloaded') {
     const loaded = waitForLoaded(tabId);
     try {
-      await reloadTab(tabId);
-      await loaded.promise;
+      await Promise.all([reloadTab(tabId), loaded.promise]);
     } finally {
       loaded.cancel();
     }

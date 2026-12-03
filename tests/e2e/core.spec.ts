@@ -1577,55 +1577,60 @@ test.describe.serial('core loop', () => {
     }
   });
 
-  test('returns immediately when a reloading tab closes', async () => {
+  test('returns immediately when a reloading tab closes before Chrome acknowledges the reload', async () => {
     const stalled = await context.newPage();
     const stalledUrl = url('article.test', '/reload-close');
     await stalled.goto(stalledUrl);
     const other = await context.newPage();
     await other.goto(url('article.test', '/article?reload-close=1'));
-    const id = await (
-      await worker()
-    ).evaluate(async (href: string) => {
-      return (await chrome.tabs.query({ url: href }))[0]?.id?.toString();
+    type ReloadScope = typeof globalThis & {
+      releaseReload?: () => void;
+      restoreReload: () => void;
+    };
+    const serviceWorker = await worker();
+    const id = await serviceWorker.evaluate(async (href) => {
+      const scope = globalThis as ReloadScope;
+      const id = (await chrome.tabs.query({ url: href }))[0].id!;
+      const discarded = (await chrome.tabs.discard(id))!;
+      const reload = chrome.tabs.reload;
+      chrome.tabs.reload = (async (tabId: number) => {
+        const reply = new Promise<void>((resolve) => (scope.releaseReload = resolve));
+        await Promise.all([reload.bind(chrome.tabs)(tabId), reply]);
+      }) as typeof reload;
+      scope.restoreReload = () => {
+        chrome.tabs.reload = reload;
+        scope.releaseReload?.();
+        delete scope.releaseReload;
+      };
+      return discarded.id!;
     }, stalledUrl);
-    expect(id).toBeTruthy();
-    const discardedId = await (
-      await worker()
-    ).evaluate(async (tabId: number) => {
-      return (await chrome.tabs.discard(tabId))?.id?.toString();
-    }, Number(id));
-    expect(discardedId).toBeTruthy();
 
-    const readPromise = cli('--browser', 'chromium', 'read', discardedId!).catch((error) => error);
-    await expect
-      .poll(
-        async () =>
-          (await (
-            await worker()
-          ).evaluate(async (tabId: number) => {
-            try {
-              const tab = await chrome.tabs.get(tabId);
-              return `${Boolean(tab.discarded)}:${tab.status || ''}`;
-            } catch {
-              return 'missing';
-            }
-          }, Number(discardedId))) || 'missing',
-        { timeout: 5_000 },
-      )
-      .toMatch(/false:loading/);
-
-    await (
-      await worker()
-    ).evaluate(async (tabId: number) => {
-      await chrome.tabs.remove(tabId);
-    }, Number(discardedId));
-    await expect.poll(() => stalled.isClosed()).toBe(true);
-    const afterClose = await invariant();
-    const error = await readPromise;
-    expect(error.code).not.toBe(0);
-    expect(error.stderr).toContain('TAB_NOT_FOUND');
-    expectInvariantUnchanged(afterClose, await invariant());
-    await other.close();
+    let observed: { stderr: string } | undefined;
+    const pending = cli('--browser', 'chromium', 'read', String(id)).catch((error) => {
+      observed = error;
+    });
+    try {
+      await expect
+        .poll(async () => ({
+          reloadPending: await serviceWorker.evaluate(() =>
+            Boolean((globalThis as ReloadScope).releaseReload),
+          ),
+          stderr: observed?.stderr,
+        }))
+        .toEqual({ reloadPending: true, stderr: undefined });
+      await serviceWorker.evaluate((tabId) => chrome.tabs.remove(tabId), id);
+      await expect.poll(() => stalled.isClosed()).toBe(true);
+      const afterClose = await invariant();
+      await expect
+        .poll(() => observed?.stderr ?? '', { timeout: 3_000 })
+        .toContain('TAB_NOT_FOUND');
+      expectInvariantUnchanged(afterClose, await invariant());
+    } finally {
+      await serviceWorker.evaluate(() => (globalThis as ReloadScope).restoreReload());
+      await pending;
+      await stalled.close();
+      await other.close();
+    }
   });
 
   test('reports a closed tab when read, query, or selection cannot inject', async () => {

@@ -952,6 +952,37 @@ for (const [name, corrupt] of corruptions) {
   });
 }
 
+test('setup keeps the working runtime when the source helper has a syntax error', async () => {
+  await withInstall(async (install) => {
+    const helper = path.join(install.home, 'runtime', currentVersion, 'helper.js');
+    const original = await readFile(helper, 'utf8');
+    const truncated = 'import {\n';
+    const broken = path.join(install.root, 'broken-source');
+    await cp(currentSource, broken, { recursive: true });
+    await writeFile(path.join(broken, 'dist/helper.js'), truncated);
+
+    const before = await filesUnder(install.home);
+    const rejected = await install.run(['setup', '--browser', 'original'], { source: broken });
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain('runtime script helper.js is invalid');
+    expect(await filesUnder(install.home)).toEqual(before);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+
+    await writeFile(helper, truncated);
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(doctor.stdout).toContain(
+      `fix run cobrowser setup --browser original to install runtime ${currentVersion}`,
+    );
+    expect(doctor.stdout).not.toContain(`ok runtime ${currentVersion} is installed`);
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    expect(await readFile(helper, 'utf8')).toBe(original);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
+  });
+});
+
 test('setup keeps the working extension when the source worker has a syntax error', async () => {
   await withInstall(async (install) => {
     const worker = path.join(install.home, 'extension/service-worker.js');

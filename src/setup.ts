@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -26,6 +26,7 @@ import { extensionBuildRevision } from './shared/extension-build.js';
 const SKILL_MARKER = '.cobrowser-managed';
 const SKILL_MARKER_CONTENT = 'cobrowser\n';
 const RUN_DIRECTORY_MODE = 0o700;
+const RUNTIME_SCRIPTS = ['cli.js', 'client.js', 'helper.js'];
 export const SUPPORTED_BROWSERS = [
   'arc',
   'chrome',
@@ -392,8 +393,34 @@ async function validateBuildFiles(directory: string, files: string[]): Promise<v
 }
 
 async function validateSourceBuild(directory: string): Promise<void> {
-  await validateBuildFiles(directory, ['cli.js', 'client.js', 'helper.js']);
+  await validateBuildFiles(directory, RUNTIME_SCRIPTS);
   await validateExtensionBuild(path.join(directory, 'extension'));
+}
+
+async function validateRuntimeScripts(directory: string): Promise<void> {
+  for (const script of RUNTIME_SCRIPTS) {
+    try {
+      const input = await fsp.open(path.join(directory, script), 'r');
+      try {
+        // Node checks the ESM syntax without executing the runtime or resolving its imports.
+        const valid = await new Promise<boolean>((resolve) => {
+          const child = spawn(process.execPath, ['--input-type=module', '--check', '-'], {
+            env: { ...process.env, NODE_OPTIONS: '' },
+            stdio: [input.fd, 'ignore', 'ignore'],
+          });
+          child.once('error', () => resolve(false));
+          child.once('close', (code) => resolve(code === 0));
+        });
+        if (!valid) throw new Error('Invalid runtime syntax.');
+      } finally {
+        await input.close();
+      }
+    } catch {
+      throw new Error(
+        `The cobrowser runtime script ${script} is invalid, so reinstall cobrowser and run setup again.`,
+      );
+    }
+  }
 }
 
 function validExtensionManifest(value: unknown): boolean {
@@ -633,6 +660,7 @@ async function installSetup(
       );
     }
     await validateSourceBuild(runtimeStaging);
+    await validateRuntimeScripts(runtimeStaging);
     await validateExtensionBuild(transaction.staged(extension));
     await resolveNativeHostDirectories(root, nativeHosts);
     // A helper restart can keep open options and popup tabs when the worker files match.
@@ -1009,6 +1037,7 @@ export async function doctor(): Promise<DoctorResult> {
   try {
     await validateBuildFiles(runtime, ['package.json']);
     await validateSourceBuild(runtime);
+    await validateRuntimeScripts(runtime);
     const metadata = JSON.parse(fs.readFileSync(path.join(runtime, 'package.json'), 'utf8'));
     runtimeReady = metadata?.type === 'module' && metadata.version === VERSION;
   } catch {

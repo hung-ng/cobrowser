@@ -15,7 +15,14 @@ import { parseDuration } from './shared/duration.js';
 import { redactEmbeddedUrls } from './shared/url.js';
 import { runMcp } from './mcp.js';
 import { isSectionNumber } from './shared/sections.js';
-import { detectBrowsers, doctor, isSimpleBrowserName, setup, SUPPORTED_BROWSERS } from './setup.js';
+import {
+  detectBrowsers,
+  doctor,
+  isSimpleBrowserName,
+  setup,
+  SUPPORTED_BROWSERS,
+  type DoctorResult,
+} from './setup.js';
 
 let jsonRequested = false;
 let jsonMaxChars = MAX_CHARS;
@@ -128,6 +135,21 @@ function boundedJson(value: unknown, maxChars: number): string {
   }
   const empty = stringify(null);
   return empty.length <= maxChars ? empty : '0';
+}
+
+function doctorLines(result: DoctorResult, json: boolean, maxChars: number): string[] {
+  const fits = (lines: string[]) =>
+    (json ? JSON.stringify({ ...result, lines }).length : lines.join('\n').length) <= maxChars;
+  if (result.ok || fits(result.lines)) return result.lines;
+
+  const isRepair = (line: string) => line.startsWith('fix ');
+  const repairs = result.lines.filter(isRepair);
+  const kept: string[] = [];
+  for (const line of repairs) if (fits([...kept, line])) kept.push(line);
+  if (!kept.length) return result.lines;
+
+  for (const line of result.lines) if (!isRepair(line) && fits([...kept, line])) kept.push(line);
+  return kept;
 }
 
 function safeTerminalText(value: string): string {
@@ -265,10 +287,11 @@ async function main() {
   if (command === 'doctor') {
     ensureNoArgs(args);
     const result = await doctor();
+    const lines = doctorLines(result, json, outputMaxChars);
     if (json) {
-      const output = boundedJson(result, maxCharsValue ?? MAX_CHARS);
-      process.stdout.write(output.length < (maxCharsValue ?? MAX_CHARS) ? `${output}\n` : output);
-    } else writeBoundedText(result.lines.join('\n'), maxCharsValue ?? MAX_CHARS);
+      const output = boundedJson({ ...result, lines }, outputMaxChars);
+      process.stdout.write(output.length < outputMaxChars ? `${output}\n` : output);
+    } else writeBoundedText(lines.join('\n'), outputMaxChars);
     if (!result.ok) process.exitCode = 1;
     return;
   }
