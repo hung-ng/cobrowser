@@ -13,6 +13,7 @@ export interface PdfPageFixture {
   compressed?: boolean;
   filter?: string;
   indirectContents?: boolean;
+  indirectStreamLength?: boolean;
   indirectParentKids?: boolean;
   images?: { width: number; height: number; compressedPixels: Buffer }[];
 }
@@ -66,10 +67,13 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
         ? deflateSync(Buffer.from(source, 'latin1'))
         : Buffer.from(source, 'latin1');
       const filter = page.filter || (page.compressed ? 'FlateDecode' : undefined);
+      const lengthId = page.indirectStreamLength ? nextId++ : undefined;
+      const length = lengthId === undefined ? bytes.length : `${lengthId} 0 R`;
       objects.set(
         id,
-        `<< /Length ${bytes.length}${filter ? ` /Filter /${filter}` : ''} >>\nstream\n${bytes.toString('latin1')}\nendstream`,
+        `<< /Length ${length}${filter ? ` /Filter /${filter}` : ''} >>\nstream\n${bytes.toString('latin1')}\nendstream`,
       );
+      if (lengthId !== undefined) objects.set(lengthId, `${bytes.length} % Content stream bytes`);
     }
     let contentsEntry = `[${contents.map((id) => `${id} 0 R`).join(' ')}]`;
     if (page.indirectContents) {

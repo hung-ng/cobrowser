@@ -1043,8 +1043,16 @@ test.describe('public continuations', () => {
       expect(result.status).toBe(200);
       expect(result.body.length).toBeLessThanOrEqual(12);
     }
-    const overhead = await rawRequest('read', { id: 42, maxChars: 100, responseOverhead: 89 });
-    expect(overhead.status).toBe(400);
+    for (const cap of [64, 100]) {
+      const overhead = await rawRequest('read', {
+        id: 42,
+        maxChars: cap,
+        responseOverhead: cap - 11,
+      });
+      expect(overhead.status).toBe(400);
+      expect(overhead.body.length).toBeLessThanOrEqual(cap);
+      expect(overhead.payload).toMatchObject({ ok: false, error: { code: 'BAD_REQUEST' } });
+    }
     for (const cap of [1, 10]) {
       for (const json of [false, true]) {
         const result = await cli(

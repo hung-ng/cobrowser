@@ -22,6 +22,7 @@ const root = path.resolve(import.meta.dirname, '../..');
 interface PdfHelper {
   add: (pages: PdfPageFixture[], outline?: PdfOutlineFixture[]) => number;
   cli: (...args: string[]) => Promise<string>;
+  mcp: (name: string, args: Record<string, unknown>) => Promise<any>;
   request: (command: string, params: Record<string, unknown>) => Promise<any>;
 }
 
@@ -180,6 +181,30 @@ const test = base.extend<{ pdf: PdfHelper }>({
             )
           ).stdout;
         },
+        async mcp(name, args) {
+          const server = spawn(
+            process.execPath,
+            [path.join(root, 'dist/cli.js'), '--browser', 'pdf', 'mcp'],
+            { env, timeout: 10_000 },
+          );
+          let output = '';
+          let errors = '';
+          server.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk));
+          server.stderr.setEncoding('utf8').on('data', (chunk) => (errors += chunk));
+          const exited = once(server, 'close');
+          server.stdin.on('error', () => undefined);
+          server.stdin.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name, arguments: args },
+            }) + '\n',
+          );
+          const [status] = await exited;
+          if (status !== 0) throw new Error(errors || 'The PDF MCP server did not exit normally.');
+          return JSON.parse(output);
+        },
         request,
       });
       expect([...tabs.values()]).toEqual(originalTabs);
@@ -230,6 +255,31 @@ test('preserves PDF text containing operator and object terminators', async ({ p
   const second = await pdf.request('read', { id, page: 2 });
   expect(second.text).toContain('METHODS and results');
   expect(second.text).not.toContain('BETA report');
+});
+
+test('preserves literal PDF marker lines with direct and indirect stream lengths', async ({
+  pdf,
+}) => {
+  const markers = 'Stream syntax reference:\nendstream\nendobj\n';
+  const directText = markers + 'Direct length caption.';
+  const indirectText = markers + 'Indirect length caption.';
+  const id = pdf.add([
+    pdfTextPage(directText),
+    { ...pdfTextPage(indirectText), indirectStreamLength: true },
+  ]);
+
+  const direct = JSON.parse(await pdf.cli('read', String(id), '--page', '1', '--json'));
+  expect(direct.text).toContain(directText);
+  const indirect = await pdf.request('read', { id, page: 2 });
+  expect(indirect.ok).toBe(true);
+  expect(indirect.text).toContain(indirectText);
+  expect(indirect.data.note).toBeUndefined();
+  const result = await pdf.request('find', { id, query: 'Indirect length caption.' });
+  expect(result.data.matches).toEqual([{ line: 'Indirect length caption.', section: '2' }]);
+  const mcp = await pdf.mcp('read_tab', { id, page: 2 });
+  expect(mcp.error).toBeUndefined();
+  expect(mcp.result.isError).not.toBe(true);
+  expect(mcp.result.content[0].text).toContain(indirectText);
 });
 
 test('reads page content streams through an indirect PDF array in order', async ({ pdf }) => {

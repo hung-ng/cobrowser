@@ -3,7 +3,9 @@ import { execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
+  access,
   chmod,
+  constants,
   cp,
   lstat,
   mkdir,
@@ -750,6 +752,26 @@ test('doctor asks for a browser when the install owns no native hosts', async ()
         'fix run cobrowser setup --browser <browser> to restore the extension files',
       ]),
     );
+  });
+});
+
+test('doctor detects when the native host launcher is not executable by the owner', async () => {
+  test.skip(process.getuid?.() === 0, 'Root can execute files without the owner execute bit.');
+  await withInstall(async (install) => {
+    const launcher = path.join(install.home, 'hosts/original');
+    await chmod(launcher, 0o655);
+    await expect(access(launcher, constants.X_OK)).rejects.toMatchObject({ code: 'EACCES' });
+
+    const doctor = await install.run(['doctor', '--json']);
+    expect(doctor.code).toBe(1);
+    expect(JSON.parse(doctor.stdout).lines).toContain(
+      'fix recreate the original launcher with cobrowser setup --browser original',
+    );
+
+    const repaired = await install.run(['setup', '--browser', 'original']);
+    expect(repaired.code, repaired.stderr).toBe(0);
+    await access(launcher, constants.X_OK);
+    expect((await install.run(['doctor', '--json'])).code).toBe(0);
   });
 });
 

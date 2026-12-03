@@ -1976,6 +1976,98 @@ test.describe.serial('core loop', () => {
     await (await worker()).evaluate(() => chrome.storage.local.remove('denylist'));
   });
 
+  test('checks the private path of a shortened historical URL against the current denylist', async () => {
+    const longPath = `/${'%61'.repeat(750)}/private-log-tail`;
+    const denyPattern = `temporary.test/${'a'.repeat(750)}/private-log-tail`;
+    const logUrl = url('temporary.test', longPath);
+    const target = new URL(logUrl);
+    target.username = 'synthetic-log-user';
+    target.password = 'synthetic-log-password';
+    target.search = '?q=extra-log-query';
+    target.hash = '#extra-log-fragment';
+    const page = await context.newPage();
+    const serviceWorker = await worker();
+    const readsLog = path.join(home, 'logs/reads.jsonl');
+    const { denylist } = await serviceWorker.evaluate(() => chrome.storage.local.get('denylist'));
+    try {
+      await page.goto(target.href);
+      const id = await serviceWorker.evaluate(
+        (pathname) =>
+          chrome.tabs
+            .query({})
+            .then(
+              (tabs) => tabs.find((tab) => tab.url && new URL(tab.url).pathname === pathname)?.id,
+            ),
+        longPath,
+      );
+      expect(id).toBeDefined();
+      await command('--browser', 'chromium', 'read', String(id));
+      const record = (await readFile(readsLog, 'utf8')).trim().split('\n').at(-1)!;
+      expect.soft(JSON.parse(record)).toMatchObject({
+        tabId: id,
+        url: logUrl.slice(0, 2_000),
+        denylistUrl: logUrl,
+      });
+      expect(record).not.toMatch(/synthetic-log-|extra-log-query|extra-log-fragment/);
+
+      const legacy = { ...JSON.parse(record), tabId: 999_999, denylistUrl: undefined };
+      await writeFile(readsLog, `${JSON.stringify(legacy)}\n${'x'.repeat(5_000_001)}\n`, {
+        flag: 'a',
+      });
+      await page.goto(url('temporary.test', `/ordinary-log?q=${'y'.repeat(2100)}`));
+      await command('--browser', 'chromium', 'read', String(id));
+      const current = JSON.parse((await readFile(readsLog, 'utf8')).trim());
+      expect(current.denylistUrl).toBeUndefined();
+      expect((await readFile(`${readsLog}.1`, 'utf8')).includes(record)).toBe(true);
+      expect((await stat(`${readsLog}.1`)).mode & 0o777).toBe(0o600);
+      await page.close();
+
+      const logMcp = () =>
+        mcp({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'read_log', arguments: { limit: 3 } },
+        });
+      const cliLog = await command('--browser', 'chromium', 'log', '--json', '--limit', '3');
+      const visibleRecord = expect.objectContaining({ tabId: id, url: logUrl.slice(0, 2_000) });
+      expect(JSON.parse(cliLog.stdout).data).toContainEqual(visibleRecord);
+      expect
+        .soft(JSON.parse(cliLog.stdout).data)
+        .not.toContainEqual(expect.objectContaining({ tabId: legacy.tabId }));
+      const before = await invariant();
+      const socketLog = await helperRequest('log', { limit: 3 });
+      const mcpLog = await logMcp();
+      expect(socketLog.data).toContainEqual(visibleRecord);
+      expect(mcpLog[0].result.structuredContent.data).toContainEqual(visibleRecord);
+      expectInvariantUnchanged(before, await invariant());
+      for (const output of [cliLog.stdout, JSON.stringify(socketLog), JSON.stringify(mcpLog)])
+        expect(output).not.toMatch(
+          /denylistUrl|private-log-tail|synthetic-log-|extra-log-query|extra-log-fragment/,
+        );
+
+      await serviceWorker.evaluate(
+        (pattern) => chrome.storage.local.set({ denylist: [pattern] }),
+        denyPattern,
+      );
+      const beforeDenied = await invariant();
+      const deniedLog = await helperRequest('log', { limit: 3 });
+      expect.soft(deniedLog).toMatchObject({ ok: false, error: { code: 'DENIED' } });
+      expect.soft(JSON.stringify(await logMcp())).toContain('DENIED');
+      expect
+        .soft((await failedCommand('--browser', 'chromium', 'log', '--limit', '3')).stderr)
+        .toContain('DENIED');
+      expectInvariantUnchanged(beforeDenied, await invariant());
+    } finally {
+      await serviceWorker.evaluate((previous) => {
+        return previous === undefined
+          ? chrome.storage.local.remove('denylist')
+          : chrome.storage.local.set({ denylist: previous });
+      }, denylist);
+      await page.close();
+    }
+  });
+
   test('discards an aborted socket request without delaying the helper', async () => {
     await new Promise<void>((resolve, reject) => {
       const request = httpRequest({

@@ -988,16 +988,14 @@ function diagnoseNativeHosts(root: string, runtime: string) {
     try {
       const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8')) as { path?: unknown } | null;
       belongsToRoot ||= parsed?.path === launcher;
-      if (isNativeHostManifest(parsed, launcher)) {
-        const launcherStat = fs.statSync(launcher);
+      if (isNativeHostManifest(parsed, launcher) && fs.statSync(launcher).isFile()) {
+        fs.accessSync(launcher, fs.constants.X_OK);
         const launcherSource = fs.readFileSync(launcher, 'utf8');
         const nodePath = launcherNodePath(launcherSource, runtime, browser);
-        if (nodePath) fs.accessSync(nodePath, fs.constants.X_OK);
-        valid =
-          launcherStat.isFile() &&
-          (launcherStat.mode & 0o111) !== 0 &&
-          nodePath !== undefined &&
-          fs.statSync(nodePath).isFile();
+        if (nodePath) {
+          fs.accessSync(nodePath, fs.constants.X_OK);
+          valid = fs.statSync(nodePath).isFile();
+        }
       }
     } catch {
       valid = false;

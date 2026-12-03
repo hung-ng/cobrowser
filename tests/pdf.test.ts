@@ -37,6 +37,23 @@ describe('PDF conversion', () => {
     ]);
   });
 
+  it('falls back to the end marker when an indirect stream length is missing', () => {
+    const fixture = pdfFixture([
+      { ...pdfTextPage('Caption with an unresolved length'), indirectStreamLength: true },
+    ]);
+    const source = fixture
+      .toString('latin1')
+      .replace(/\/Length (\d+) 0 R/, (_, id: string) => `/Length ${'9'.repeat(id.length)} 0 R`);
+    const page = convertSpecialSnapshot({
+      url: 'https://example.test/report.pdf',
+      title: 'Report',
+      html: '',
+      special: { kind: 'pdf', base64: Buffer.from(source, 'latin1').toString('base64') },
+    });
+    expect(page.pages).toEqual(['# Page 1\n\nCaption with an unresolved length']);
+    expect(page.note).toBeUndefined();
+  });
+
   it('uses physical pages as sections when there is no outline', () => {
     const page = convert([pdfTextPage('Alpha '.repeat(800)), pdfTextPage('Beta '.repeat(800))]);
     expect(page.pagesAreDocumentPages).toBe(true);

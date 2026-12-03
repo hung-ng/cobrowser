@@ -466,6 +466,76 @@ test('MCP fits a protocol error when the cap has no room for a tool error', asyn
   }
 });
 
+test('MCP preserves the real browser error code under a tight cap', async () => {
+  const home = await mkdtemp('/tmp/cb-error-cap-');
+  const env = { ...process.env, COBROWSER_HOME: home, FORCE_COLOR: undefined, NO_COLOR: undefined };
+  const browserArgs = ['--browser', 'fixture'];
+  const helper = spawn(
+    process.execPath,
+    [path.join(path.dirname(cli), 'helper.js'), ...browserArgs],
+    { env },
+  );
+  const closed = once(helper, 'close');
+  helper.stdout.resume();
+  helper.stderr.resume();
+  try {
+    await expect
+      .poll(async () => {
+        const { stdout } = await exec(process.execPath, [cli, 'browsers', '--json'], { env });
+        return JSON.parse(stdout);
+      })
+      .toEqual([{ browser: 'fixture', running: true, connected: false }]);
+
+    const code = 'EXTENSION_DISCONNECTED';
+    const cliError = await exec(
+      process.execPath,
+      [cli, ...browserArgs, 'tabs', '--json', '--max-chars', '100'],
+      { env },
+    ).catch((error) => error);
+    expect(cliError.code).toBe(1);
+    expect(JSON.parse(cliError.stdout).error.code).toBe(code);
+
+    const codeOnly = {
+      jsonrpc: '2.0',
+      id: 2,
+      result: { isError: true, content: [{ type: 'text', text: code }] },
+    };
+    const cases = [
+      tool(1, 'list_tabs', { maxChars: 100 }),
+      tool(2, 'list_tabs', { maxChars: JSON.stringify(codeOnly).length }),
+      tool(3, 'list_tabs', { maxChars: 400 }),
+    ];
+    const rpc = exec(process.execPath, [cli, ...browserArgs, 'mcp'], { env, timeout: 5_000 });
+    rpc.child.stdin!.end(cases.map((input) => JSON.stringify(input)).join('\n') + '\n');
+    const { stdout } = await rpc;
+    const messages = stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const lookup = (id: number) => messages.find((message) => message.id === id);
+    for (const input of cases)
+      expect(JSON.stringify(lookup(input.id)).length).toBeLessThanOrEqual(
+        input.params.arguments.maxChars,
+      );
+    expect(lookup(1)).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      error: { code: -32000, message: expect.stringContaining(code) },
+    });
+    expect(lookup(2)).toEqual(codeOnly);
+    expect(lookup(3).result).toMatchObject({
+      isError: true,
+      content: [
+        { type: 'text', text: expect.stringContaining(`${code}: The extension disconnected.`) },
+      ],
+    });
+  } finally {
+    helper.stdin.end();
+    await closed;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('MCP keeps the screenshot when only its metadata exceeds the cap', async () => {
   const metadata = { tabId: 17, url: 'https://example.test/screenshot' };
   const f = await fixture({

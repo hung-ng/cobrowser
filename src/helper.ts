@@ -76,6 +76,7 @@ interface GuardAccess {
 
 const SIMPLE_BROWSER_NAME = /^[a-z0-9][a-z0-9._-]*$/i;
 const MAX_READ_LOG_BYTES = 5_000_000;
+const MAX_LOG_URL_CHARS = 2_000;
 const READ_LOG_LOCK_WAIT_MS = 2_000;
 const READ_LOG_WAITER_PREFIX = '.cb-read-log-waiter-';
 const CACHE_TTL_MS = 600_000;
@@ -904,7 +905,29 @@ function requireGuardAccess(value: unknown): GuardAccess {
   return access;
 }
 
-function safeLogEntry(value: unknown, browser: string): Record<string, unknown> | undefined {
+function logPathMayBeShortened(url: string): boolean {
+  return url.length === MAX_LOG_URL_CHARS && !/[?#]/.test(url);
+}
+
+function logDenylistUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.href.length <= MAX_GUARD_URL_CHARS ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface ReadLogRecord {
+  entry: Record<string, unknown>;
+  denylistUrl?: string;
+}
+
+function safeLogEntry(value: unknown, browser: string): ReadLogRecord | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const source = value as Record<string, unknown>;
   if (source.browser !== browser) return undefined;
@@ -914,13 +937,25 @@ function safeLogEntry(value: unknown, browser: string): Record<string, unknown> 
   if (typeof source.command === 'string') entry.command = oneLine(source.command, 80);
   if (typeof source.tabId === 'number' && Number.isSafeInteger(source.tabId) && source.tabId >= 0)
     entry.tabId = source.tabId;
-  if (typeof source.url === 'string') {
-    const url = oneLine(safeUrl(source.url), 2_000);
-    if (url) entry.url = url;
+  let denylistUrl: string | undefined;
+  const url = typeof source.url === 'string' ? safeUrl(source.url, MAX_LOG_URL_CHARS) : '';
+  if (url) {
+    if (logPathMayBeShortened(url)) {
+      const saved = source.denylistUrl;
+      if (
+        typeof saved !== 'string' ||
+        logDenylistUrl(saved) !== saved ||
+        safeUrl(saved, MAX_LOG_URL_CHARS) !== url
+      )
+        return undefined;
+      denylistUrl = saved;
+    } else denylistUrl = logDenylistUrl(url);
+    if (!denylistUrl) return undefined;
+    entry.url = oneLine(url, MAX_LOG_URL_CHARS);
   }
   if (typeof source.chars === 'number' && Number.isSafeInteger(source.chars) && source.chars >= 0)
     entry.chars = source.chars;
-  return entry;
+  return { entry, denylistUrl };
 }
 
 interface HelperServerOptions {
@@ -982,9 +1017,12 @@ function createHelperServer(options: HelperServerOptions): http.Server {
     request.on('end', async () => {
       if (requestAborted) return;
       let validatedCap = MAX_CHARS;
+      let errorCap = MAX_CHARS;
       const send = (status: number, payload: unknown) => {
         if (requestAborted || response.destroyed || response.writableEnded) return;
-        const body = JSON.stringify(capResponse(payload as Record<string, unknown>, validatedCap));
+        // The client's success envelope reserve does not apply to errors.
+        const cap = status >= 400 ? errorCap : validatedCap;
+        const body = JSON.stringify(capResponse(payload as Record<string, unknown>, cap));
         response.writeHead(status, {
           'content-type': 'application/json',
           'content-length': Buffer.byteLength(body),
@@ -1005,6 +1043,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             throw error('BAD_REQUEST', 'The request body is not valid JSON.');
           }
         }
+        const requestedCap = maxCharsFor(body.maxChars);
+        if (requestedCap >= MIN_SOCKET_CHARS) errorCap = requestedCap;
         validatedCap = responseCap(body);
         if (request.method !== 'POST' || !request.url?.startsWith('/v1/'))
           return send(404, {
@@ -1356,7 +1396,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             items.push({
               id: item.id,
               data: pageData(item.page, rendered.pages, body),
-              url: safeUrl(item.page.url),
+              url: item.page.url,
               chars: rendered.text.length,
             });
             guardUrls.push(item.page.url, ...item.sourceUrls);
@@ -1433,7 +1473,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'find',
             tabId: id,
-            url: safeUrl(item.page.url),
+            url: item.page.url,
             chars: text.length,
           });
           await ensureActive(
@@ -1553,7 +1593,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'query',
             tabId: id,
-            url: safeUrl(result?.url || tab.url),
+            url: result?.url || tab.url,
             chars: text.length,
           });
           await ensureActive(
@@ -1623,7 +1663,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'selection',
             tabId: safeResult.tabId,
-            url: safeResult.url,
+            url: result.url,
             chars: text.length,
           });
           await ensureActive(
@@ -1708,7 +1748,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             agent: requestAgent(request.headers['x-cobrowser-agent']),
             command: 'screenshot',
             tabId: safeResult.tabId,
-            url: safeResult.url,
+            url: result.url,
             chars: 0,
           });
           await ensureActive(
@@ -1731,8 +1771,8 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const { available: textCap, overhead } = responseTextBudget(body);
           await extensionRequest('tabs', {});
           assertRequestActive();
-          const entries = await withReadLogLock(readsLog, async () => {
-            const entries: Record<string, unknown>[] = [];
+          const records = await withReadLogLock(readsLog, async () => {
+            const entries: ReadLogRecord[] = [];
             for (const file of [readsLog, `${readsLog}.1`]) {
               if (entries.length >= limit) break;
               try {
@@ -1753,6 +1793,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
             }
             return entries;
           });
+          const entries = records.map(({ entry }) => entry);
           const text =
             entries
               .map(
@@ -1761,7 +1802,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
               )
               .join('\n') || 'No reads yet.';
           await ensureActive(
-            entries.flatMap((entry) => (typeof entry.url === 'string' ? [entry.url] : [])),
+            records.flatMap(({ denylistUrl }) => (denylistUrl ? [denylistUrl] : [])),
           );
           return send(
             200,
@@ -1780,16 +1821,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
       } catch (error: any) {
         const code = normalizeErrorCode(error?.code, 'BAD_REQUEST');
         const message = oneLine(error?.message || 'The cobrowser request failed.', 500);
-        let maxChars = MAX_CHARS;
-        try {
-          maxChars = responseCap(body);
-        } catch {
-          /* Keep the full useful error when the requested cap is itself invalid. */
-        }
-        send(
-          code === 'BAD_REQUEST' ? 400 : 500,
-          capResponse({ ok: false, error: { code, message } }, maxChars),
-        );
+        send(code === 'BAD_REQUEST' ? 400 : 500, { ok: false, error: { code, message } });
       }
     });
   });
@@ -1930,7 +1962,10 @@ async function run() {
       ...entry,
       time: typeof entry.time === 'string' ? entry.time : new Date().toISOString(),
     };
-    if (typeof normalized.url === 'string') normalized.url = safeUrl(normalized.url);
+    const fullUrl = typeof entry.url === 'string' ? entry.url : '';
+    const url = safeUrl(fullUrl, MAX_LOG_URL_CHARS);
+    normalized.url = url;
+    if (logPathMayBeShortened(url)) normalized.denylistUrl = logDenylistUrl(fullUrl);
     await appendLog(normalized);
     router.event('read', {
       command: normalized.command,

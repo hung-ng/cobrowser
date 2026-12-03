@@ -7,6 +7,7 @@ const MAX_PDF_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
 const MAX_PDF_ARRAY_DEPTH = 64;
 const MAX_PDF_INLINE_IMAGE_HEADER_BYTES = 16 * 1024;
 const MAX_PDF_INLINE_IMAGE_INPUT_BYTES = 64 * 1024;
+const MAX_PDF_STREAM_METADATA_BYTES = 4 * 1024;
 const PDF_SPACE = /^[\u0000\t\n\f\r ]$/;
 const PDF_DELIMITER = /^[()[\]<>%/]$/;
 
@@ -466,9 +467,16 @@ function pdfTextOperators(body: string, limits: PdfLimits): PdfTextChunk[] {
   return chunks;
 }
 
+interface PdfStreamRange {
+  start: number;
+  end: number;
+}
+
 interface PdfObject {
   id: number;
+  generation: number;
   body: string;
+  stream?: PdfStreamRange;
 }
 
 interface PdfLimits {
@@ -532,29 +540,70 @@ function pdfDictionary(body: string): string {
   return end === undefined ? body : body.slice(0, end);
 }
 
-function parsePdfObjects(source: string): Map<number, PdfObject> {
+function pdfStreamDataStart(source: string, offset: number): number | undefined {
+  const header = source.slice(offset, offset + MAX_PDF_STREAM_METADATA_BYTES);
+  const { tokens, next } = pdfTokens(header, { maxTokens: 1 });
+  if (tokens[0]?.kind !== 'word' || tokens[0].value !== 'stream') return undefined;
+  const eol = offset + next;
+  if (source.startsWith('\r\n', eol)) return eol + 2;
+  if (source[eol] === '\n' || source[eol] === '\r') return eol + 1;
+}
+
+function pdfStreamEndMarker(source: string, dataEnd: number): number | undefined {
+  let marker = dataEnd;
+  if (source.startsWith('\r\n', marker)) marker += 2;
+  else if (source[marker] === '\n' || source[marker] === '\r') marker++;
+  if (!source.startsWith('endstream', marker)) return undefined;
+  const after = marker + 'endstream'.length;
+  const delimiter = source[after];
+  return !delimiter || PDF_SPACE.test(delimiter) || PDF_DELIMITER.test(delimiter)
+    ? after
+    : undefined;
+}
+
+function parsePdfObjects(
+  source: string,
+  knownObjects?: ReadonlyMap<number, PdfObject>,
+): Map<number, PdfObject> {
   const objects = new Map<number, PdfObject>();
-  const pattern = /(?:^|[\r\n])(\d+)\s+\d+\s+obj\b/g;
+  const unresolvedLengths = new Set<number>();
+  const pattern = /(?:^|[\r\n])(\d+)\s+(\d+)\s+obj\b/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(source))) {
     const id = Number(match[1]);
+    const generation = Number(match[2]);
     const start = pattern.lastIndex;
     let searchFrom = pdfDictionaryEnd(source, start) ?? start;
-    const stream = /^\s*stream(?:\r\n|\r|\n)/.exec(source.slice(searchFrom));
-    if (stream) {
-      const streamStart = searchFrom + stream[0].length;
-      const length = pdfStreamLength(source.slice(start, searchFrom));
-      searchFrom =
-        length !== undefined && Number.isSafeInteger(length) && length >= 0
+    const streamStart = pdfStreamDataStart(source, searchFrom);
+    let stream: PdfStreamRange | undefined;
+    if (streamStart !== undefined) {
+      const { length, reference } = pdfStreamLength(
+        source.slice(start, searchFrom),
+        knownObjects ?? objects,
+      );
+      const dataEnd =
+        length !== undefined && length <= source.length - streamStart
           ? streamStart + length
-          : source.indexOf('endstream', streamStart);
+          : undefined;
+      const marker = dataEnd === undefined ? undefined : pdfStreamEndMarker(source, dataEnd);
+      if (dataEnd !== undefined && marker !== undefined) {
+        stream = { start: streamStart - start, end: dataEnd - start };
+        searchFrom = marker;
+      } else {
+        if (!knownObjects && reference !== undefined) unresolvedLengths.add(reference);
+        searchFrom = source.indexOf('endstream', streamStart);
+      }
       if (searchFrom < 0) break;
     }
     const end = source.indexOf('endobj', searchFrom);
     if (end < 0) break;
-    if (Number.isSafeInteger(id)) objects.set(id, { id, body: source.slice(start, end) });
+    if (Number.isSafeInteger(id))
+      objects.set(id, { id, generation, body: source.slice(start, end), stream });
     pattern.lastIndex = end + 'endobj'.length;
   }
+  // Writers can store a stream's byte count after the stream itself.
+  if ([...unresolvedLengths].some((id) => pdfScalarLength(objects.get(id)) !== undefined))
+    return parsePdfObjects(source, objects);
   return objects;
 }
 
@@ -592,9 +641,27 @@ function pdfReference(body: string, key: string): number | undefined {
   return pdfTokenReference(pdfDictionaryValue(body, key));
 }
 
-function pdfStreamLength(body: string): number | undefined {
+function pdfByteCount(token: PdfToken | undefined): number | undefined {
+  const count = pdfNumber(token);
+  return count !== undefined && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}
+
+function pdfScalarLength(object: PdfObject | undefined): number | undefined {
+  if (!object || object.body.length > MAX_PDF_STREAM_METADATA_BYTES) return undefined;
+  const { tokens } = pdfTokens(object.body, { maxTokens: 2 });
+  return tokens.length === 1 ? pdfByteCount(tokens[0]) : undefined;
+}
+
+function pdfStreamLength(
+  body: string,
+  objects?: ReadonlyMap<number, PdfObject>,
+): { length?: number; reference?: number } {
   const values = pdfDictionaryValue(body, 'Length');
-  return pdfTokenReference(values) === undefined ? pdfNumber(values[0]) : undefined;
+  const reference = pdfTokenReference(values);
+  if (reference === undefined) return { length: pdfByteCount(values[0]) };
+  const object = objects?.get(reference);
+  const length = object?.generation === pdfNumber(values[1]) ? pdfScalarLength(object) : undefined;
+  return { length, reference };
 }
 
 function pdfReferences(
@@ -688,15 +755,10 @@ function decodePdfStream(
   return decoded.toString('latin1');
 }
 
-function pdfStreamDocuments(body: string, limits: PdfLimits): string[] {
+function pdfStreamDocuments(body: string, limits: PdfLimits, stream?: PdfStreamRange): string[] {
   const documents: string[] = [];
   const dictionaryEnd = pdfDictionaryEnd(body);
-  const pattern = /\bstream(?:\r\n|\r|\n)([\s\S]*?)(?:\r\n|\r|\n)endstream\b/g;
-  if (dictionaryEnd !== undefined) pattern.lastIndex = dictionaryEnd;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(body))) {
-    const dictionary =
-      dictionaryEnd === undefined ? body.slice(0, match.index) : body.slice(0, dictionaryEnd);
+  const decode = (dictionary: string, data: string) => {
     const filter = pdfDictionaryValue(dictionary, 'Filter')[0];
     const filters = filter?.kind === 'array' ? filter.values : filter ? [filter] : [];
     if (
@@ -704,17 +766,30 @@ function pdfStreamDocuments(body: string, limits: PdfLimits): string[] {
       filters.length > 1
     ) {
       limits.notes.add('Some PDF stream filters are unsupported; text may be missing.');
-      continue;
+      return;
     }
-    const start = match.index + /^stream(?:\r\n|\r|\n)/.exec(match[0])![0].length;
-    const length = pdfStreamLength(dictionary);
-    const data =
-      length !== undefined && Number.isSafeInteger(length) && length >= 0
-        ? body.slice(start, start + length)
-        : match[1];
-    if (dictionaryEnd !== undefined) pattern.lastIndex = start + data.length;
     const text = decodePdfStream(Buffer.from(data, 'latin1'), filters.length === 1, limits);
     if (text !== undefined) documents.push(text);
+  };
+  if (stream) {
+    decode(body.slice(0, dictionaryEnd ?? stream.start), body.slice(stream.start, stream.end));
+    return documents;
+  }
+  const pattern = /\bstream(?:\r\n|\r|\n)([\s\S]*?)(?:\r\n|\r|\n)endstream\b/g;
+  if (dictionaryEnd !== undefined) pattern.lastIndex = dictionaryEnd;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(body))) {
+    const dictionary =
+      dictionaryEnd === undefined ? body.slice(0, match.index) : body.slice(0, dictionaryEnd);
+    const start = match.index + /^stream(?:\r\n|\r|\n)/.exec(match[0])![0].length;
+    const { length } = pdfStreamLength(dictionary);
+    const end = length !== undefined && length <= body.length - start ? start + length : undefined;
+    const data =
+      end !== undefined && pdfStreamEndMarker(body, end) !== undefined
+        ? body.slice(start, end)
+        : match[1];
+    if (dictionaryEnd !== undefined) pattern.lastIndex = start + data.length;
+    decode(dictionary, data);
   }
   return documents;
 }
@@ -833,7 +908,7 @@ export function extractPdfDocument(base64: string): PdfDocumentText {
     if (cached) return cached;
     const object = objects.get(id);
     if (!object) return [];
-    const documents = pdfStreamDocuments(object.body, limits);
+    const documents = pdfStreamDocuments(object.body, limits, object.stream);
     streams.set(id, documents);
     return documents;
   };

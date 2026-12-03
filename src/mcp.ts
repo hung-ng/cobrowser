@@ -2,6 +2,7 @@ import {
   AmbiguousBrowserError,
   BROWSER_NAME_PATTERN,
   CobrowserClient,
+  type ClientResponse,
   validateBrowserName,
 } from './client.js';
 import {
@@ -384,10 +385,13 @@ function boundedToolResponse(
 
 function boundedToolErrorResponse(
   id: string | number | null | undefined,
-  message: string,
+  result: ClientResponse,
+  fallback: string,
   maxChars: number,
 ): string {
-  if (toolTextResponse(id, '', true).length > maxChars)
+  const code = normalizeErrorCode(result.error?.code, 'ERROR');
+  const message = `${code}: ${cleanErrorMessage(result.error?.message, fallback)}`;
+  if (toolTextResponse(id, code, true).length > maxChars)
     return boundedFailure(id, message, -32000, maxChars);
   return boundedTextResponse(message, maxChars, (text) => toolTextResponse(id, text, true));
 }
@@ -398,11 +402,6 @@ function requestedMaxChars(args: Record<string, unknown>): number {
     args.maxChars >= MIN_MCP_RESPONSE_CHARS
     ? args.maxChars
     : MAX_CHARS;
-}
-
-function toolError(result: any, fallback: string): string {
-  const code = normalizeErrorCode(result?.error?.code, 'ERROR');
-  return `${code}: ${cleanErrorMessage(result?.error?.message, fallback)}`;
 }
 
 function boundedScreenshotResponse(
@@ -560,7 +559,7 @@ export async function runMcp(browser?: string): Promise<void> {
         });
         if (!result.ok) {
           await send(
-            `${boundedToolErrorResponse(request.id, toolError(result, 'The screenshot failed.'), maxChars)}\n`,
+            `${boundedToolErrorResponse(request.id, result, 'The screenshot failed.', maxChars)}\n`,
           );
           return;
         }
@@ -569,7 +568,7 @@ export async function runMcp(browser?: string): Promise<void> {
       } else throw Object.assign(new Error(`Unknown cobrowser tool: ${name}`), { rpcCode: -32602 });
       if (!result.ok) {
         await send(
-          `${boundedToolErrorResponse(request.id, toolError(result, 'The cobrowser request failed.'), maxChars)}\n`,
+          `${boundedToolErrorResponse(request.id, result, 'The cobrowser request failed.', maxChars)}\n`,
         );
         return;
       }
