@@ -422,12 +422,14 @@ function queryCommand(
   params: RequestBody,
   maxChars: number,
   browser: string,
+  json = false,
 ): string {
   const args = [...commandPrefix(browser), 'query', String(tabId)];
   if (params.html) args.push('--html');
   if (params.limit !== undefined) args.push('--limit', commandArg(params.limit));
   if (params.offset !== undefined) args.push('--offset', commandArg(params.offset));
   args.push('--max-chars', String(maxChars));
+  if (json) args.push('--json');
   args.push(...shellCommandTextArgs(selector, '--selector-json'));
   return args.join(' ');
 }
@@ -1509,9 +1511,18 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           const selector = boundedText(body.selector, 'selector', MAX_SELECTOR_CHARS) || '';
           if (!selector.trim()) throw error('BAD_REQUEST', 'A CSS selector is required.');
           const html = optionalBoolean(body.html, 'html') || false;
+          const textOnly = optionalBoolean(body.textOnly, 'textOnly') || false;
           const limit = integerParam(body.limit, 'limit', 20, 1, 100);
           const maxChars = maxCharsFor(body.maxChars);
           const budget = responseTextBudget(body);
+          const socketCap = responseCap(body);
+          const structuredOverhead = integerParam(
+            body.structuredResponseOverhead,
+            'structuredResponseOverhead',
+            0,
+            0,
+          );
+          const structuredCap = Math.min(socketCap, maxChars - structuredOverhead);
           const offset = integerParam(body.offset, 'offset', 0, 0);
           const tab = (await extensionRequest('tab', { id })) as TabInfo;
           const result = await extensionRequest(
@@ -1541,6 +1552,7 @@ function createHelperServer(options: HelperServerOptions): http.Server {
           let text =
             output || (offset ? 'No more query text.' : 'No elements matched the selector.');
           let nextOffset: number | undefined;
+          let outputValues = values;
           if (hasMore || jsonTextSize(text) > budget.available) {
             const reserve = queryCommand(
               id,
@@ -1576,6 +1588,36 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 ),
                 budget,
               );
+            }
+          } else if (!textOnly && offset === 0 && values !== undefined) {
+            const fullSize = JSON.stringify({ ok: true, text, data: { values, offset } }).length;
+            if (fullSize > structuredCap) {
+              const retryCap = Math.min(
+                Number.MAX_SAFE_INTEGER,
+                maxChars - structuredCap + fullSize,
+              );
+              const retry = queryCommand(
+                id,
+                selector,
+                { ...body, html, offset },
+                retryCap,
+                browser,
+                true,
+              );
+              const suffix = `\n\nmore: ${retry}`;
+              const notice = 'Retry for structured values at the same offset.';
+              const preview = `${text}\n\n${notice}`;
+              if (jsonTextSize(suffix) <= budget.available) {
+                text = withContinuation(
+                  jsonTextSize(preview + suffix) <= budget.available ? preview : notice,
+                  retry,
+                  budget,
+                  'more',
+                );
+              } else {
+                text = capText(`Raise maxChars to ${retryCap} and retry.`, budget.available).text;
+              }
+              outputValues = undefined;
             }
           }
           await ensureActive(
@@ -1614,12 +1656,12 @@ function createHelperServer(options: HelperServerOptions): http.Server {
                 ok: true,
                 text,
                 data: {
-                  values: nextOffset === undefined && !hasMore ? values : undefined,
+                  values: nextOffset === undefined && !hasMore ? outputValues : undefined,
                   offset,
                   nextOffset,
                 },
               },
-              responseCap(body),
+              socketCap,
             ),
           );
         }

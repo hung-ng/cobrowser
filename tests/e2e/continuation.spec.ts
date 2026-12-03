@@ -14,6 +14,7 @@ const root = path.resolve(import.meta.dirname, '../..');
 const plain = Array.from({ length: 80 }, (_, i) => `token${String(i).padStart(3, '0')}`).join(' ');
 const longPlain = Array.from({ length: 1_601 }, (_, i) => `word${i}`).join(' ');
 const large = 'A'.repeat(50_000) + 'TAIL_MARKER';
+const articleQuery = 'Report paragraph with "totals". '.repeat(410) + 'END_OF_REPORT';
 const queryValues = [
   large,
   '\n"\\😀 '.repeat(250),
@@ -440,7 +441,9 @@ test.describe('public continuations', () => {
                     ? queryValues
                     : selector === '[data-many]'
                       ? Array.from({ length: 110 }, (_, i) => `element${i}`)
-                      : [large];
+                      : selector === 'article'
+                        ? [articleQuery]
+                        : [large];
               return values.map((innerText) => ({ innerText, outerHTML: `<p>${innerText}</p>` }));
             },
           };
@@ -1111,6 +1114,51 @@ test.describe('public continuations', () => {
     expect(tiny.error).toBeUndefined();
     expect(tiny.result.isError).not.toBe(true);
     expect(JSON.stringify(tiny).length).toBeLessThanOrEqual(100);
+  });
+
+  test('retries for complete query values without advancing the text offset', async () => {
+    const args = { id: 43, selector: 'article', html: true, limit: 1 };
+    const value = `<p>${articleQuery}</p>`;
+    const text = `1. ${value}`;
+    const expected = { ok: true, text, data: { values: [value], offset: 0 } };
+    const command = ['query', '43', 'article', '--html', '--limit', '1'];
+    const exactTextCap = JSON.stringify({ ok: true, text }).length;
+    const exactJsonCap = JSON.stringify(expected).length;
+    const notice = 'Retry for structured values at the same offset.';
+    const id = '"\\'.repeat(30);
+    const socket = await rawRequest('query', args);
+    const { stdout } = await cli(...command, '--json');
+    const rpc = await mcpTool('query_tab', args, id);
+    const tight = await rawRequest('query', { ...args, maxChars: exactTextCap });
+    expect(socket.body.length).toBeLessThanOrEqual(20_000);
+    expect(stdout.length).toBeLessThanOrEqual(20_000);
+    expect(tight.body.length).toBeLessThanOrEqual(exactTextCap);
+    for (const [response, preview, rpcId] of [
+      [socket.payload, text, undefined],
+      [JSON.parse(stdout), text, undefined],
+      [{ text: rpc.content[0].text, data: rpc.structuredContent?.data }, text, id],
+      [tight.payload, '', undefined],
+    ]) {
+      const { content, next } = splitContinuation(response.text);
+      expect(next).toMatch(
+        /^cobrowser --browser probe query 43 --html --limit 1 --offset 0 --max-chars \d+ --json -- article$/,
+      );
+      expect(response.text).toContain(`\n\nmore: ${next}`);
+      expect(content).toBe(preview ? `${preview}\n\n${notice}` : notice);
+      expect(response.data?.nextOffset).toBeUndefined();
+      expect(response.data?.values).toBeUndefined();
+      const retryCap = Number(/--max-chars (\d+)/.exec(next!)?.[1]);
+      if (rpcId) {
+        const retried = await mcpTool('query_tab', { ...args, maxChars: retryCap }, rpcId);
+        expect(retried.structuredContent.data).toEqual(expected.data);
+        expect(retried.content[0].text).toBe(text);
+        expect(JSON.stringify({ jsonrpc: '2.0', id: rpcId, result: retried }).length).toBe(
+          retryCap,
+        );
+      } else expect(retryCap).toBe(exactJsonCap);
+      expect(JSON.parse(await follow(next!))).toEqual(expected);
+    }
+    expect((await cli(...command)).stdout.trimEnd()).toBe(text);
   });
 
   test('keeps the 100-element limit with query offsets', async () => {

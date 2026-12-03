@@ -666,57 +666,60 @@ async function tabInfo(tabId: number) {
   };
 }
 
-function waitForLoaded(
-  tabId: number,
-  acceptAlreadyComplete = false,
-): { promise: Promise<void>; cancel: () => void } {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let listener: ((changedId: number, changeInfo: { status?: string }) => void) | undefined;
-  let removedListener: ((removedId: number) => void) | undefined;
-  const cleanup = () => {
-    if (timer) clearTimeout(timer);
-    if (listener) chrome.tabs.onUpdated.removeListener(listener);
-    if (removedListener) chrome.tabs.onRemoved.removeListener(removedListener);
-    timer = undefined;
-    listener = undefined;
-    removedListener = undefined;
-  };
-  const promise = new Promise<void>((resolve, reject) => {
-    timer = setTimeout(() => {
+function waitForLoaded(tabId: number, reload: boolean): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let loaded = false;
+    let reloadPending = reload;
+    let finished = false;
+    const cleanup = () => {
+      finished = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      chrome.tabs.onRemoved.removeListener(removedListener);
+    };
+    const finish = () => {
+      if (finished || !loaded || reloadPending) return;
       cleanup();
-      reject(
+      resolve();
+    };
+    const fail = (error: unknown) => {
+      if (finished) return;
+      cleanup();
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      fail(
         Object.assign(new Error('The tab did not finish loading. Check the page and try again.'), {
           code: 'TIMEOUT',
         }),
       );
     }, 15_000);
-    listener = (changedId: number, changeInfo: { status?: string }) => {
+    const listener = (changedId: number, changeInfo: { status?: string }) => {
       if (changedId === tabId && changeInfo.status === 'complete') {
-        cleanup();
-        resolve();
+        loaded = true;
+        finish();
       }
     };
-    removedListener = (removedId: number) => {
-      if (removedId !== tabId) return;
-      cleanup();
-      reject(tabNotFound(tabId));
+    const removedListener = (removedId: number) => {
+      if (removedId === tabId) fail(tabNotFound(tabId));
     };
     chrome.tabs.onUpdated.addListener(listener);
     chrome.tabs.onRemoved.addListener(removedListener);
     void chrome.tabs.get(tabId).then(
       (tab) => {
-        if (acceptAlreadyComplete && tab.status === 'complete') {
-          cleanup();
-          resolve();
+        if (!reload && tab.status === 'complete') {
+          loaded = true;
+          finish();
         }
       },
-      () => {
-        cleanup();
-        reject(tabNotFound(tabId));
-      },
+      () => fail(tabNotFound(tabId)),
     );
+    if (reload)
+      void reloadTab(tabId).then(() => {
+        reloadPending = false;
+        finish();
+      }, fail);
   });
-  return { promise, cancel: cleanup };
 }
 
 async function reloadTab(tabId: number): Promise<void> {
@@ -1162,23 +1165,9 @@ async function snapshot(tabId: number) {
     throw Object.assign(new Error('This tab is hidden by the denylist. Choose a different tab.'), {
       code: 'DENIED',
     });
-  let reloaded = false;
-  if (tab.discarded || !tab.url || tab.status === 'unloaded') {
-    const loaded = waitForLoaded(tabId);
-    try {
-      await Promise.all([reloadTab(tabId), loaded.promise]);
-    } finally {
-      loaded.cancel();
-    }
-    tab = await getTab(tabId);
-    reloaded = true;
-  } else if (tab.status === 'loading') {
-    const loaded = waitForLoaded(tabId, true);
-    try {
-      await loaded.promise;
-    } finally {
-      loaded.cancel();
-    }
+  const reloaded = tab.discarded || !tab.url || tab.status === 'unloaded';
+  if (reloaded || tab.status === 'loading') {
+    await waitForLoaded(tabId, reloaded);
     tab = await getTab(tabId);
   }
   assertTabAllowed(tab, await denyPatterns());
@@ -1267,13 +1256,7 @@ async function queryTab(tabId: number, selector: string, html: boolean, limit: n
     throw Object.assign(new Error('A CSS selector is required.'), { code: 'BAD_REQUEST' });
   const needsReload = tab.discarded || tab.status === 'unloaded';
   if (needsReload || tab.status === 'loading') {
-    const loaded = waitForLoaded(tabId, !needsReload && tab.status === 'loading');
-    try {
-      if (needsReload) await reloadTab(tabId);
-      await loaded.promise;
-    } finally {
-      loaded.cancel();
-    }
+    await waitForLoaded(tabId, needsReload);
     tab = await tabInfo(tabId);
     if (!pageIsReadable(tab.url))
       throw Object.assign(
@@ -1341,13 +1324,7 @@ async function selection(tabId?: number) {
     throw Object.assign(new Error('This page has no readable selection.'), { code: 'UNREADABLE' });
   const needsReload = tab.discarded || tab.status === 'unloaded';
   if (needsReload || tab.status === 'loading') {
-    const loaded = waitForLoaded(id, !needsReload && tab.status === 'loading');
-    try {
-      if (needsReload) await reloadTab(id);
-      await loaded.promise;
-    } finally {
-      loaded.cancel();
-    }
+    await waitForLoaded(id, needsReload);
     tab = await tabInfo(id);
     if (!pageIsReadable(tab.url))
       throw Object.assign(new Error('This page has no readable selection.'), {

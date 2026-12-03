@@ -2,6 +2,7 @@ import { deflateSync } from 'node:zlib';
 
 export interface PdfOutlineFixture {
   title: string;
+  hexTitle?: boolean;
   page: number;
   top?: number;
   action?: boolean;
@@ -100,9 +101,12 @@ export function pdfFixture(pages: PdfPageFixture[], outline: PdfOutlineFixture[]
         objects.set(destinationId, destination);
         destination = `${destinationId} 0 R`;
       }
+      const title = entry.hexTitle
+        ? `<${Buffer.from(entry.title, 'latin1').toString('hex')}>`
+        : pdfLiteralText(entry.title);
       objects.set(
         firstId + index,
-        `<< /Title ${pdfLiteralText(entry.title)} /Parent 3 0 R ${entry.action ? `/A << /S /GoTo /D ${destination} >>` : `/Dest ${destination}`}${index + 1 < outline.length ? ` /Next ${firstId + index + 1} 0 R` : ''} >>`,
+        `<< /Title ${title} /Parent 3 0 R ${entry.action ? `/A << /S /GoTo /D ${destination} >>` : `/Dest ${destination}`}${index + 1 < outline.length ? ` /Next ${firstId + index + 1} 0 R` : ''} >>`,
       );
     }
   }

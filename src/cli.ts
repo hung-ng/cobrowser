@@ -387,6 +387,7 @@ async function main() {
         code: 'BAD_REQUEST',
       });
     const body: Record<string, unknown> = { id, selector };
+    if (!json) body.textOnly = true;
     if (html) body.html = true;
     if (offset !== undefined) body.offset = parseIntegerFlag(offset, '--offset', 0);
     if (limit !== undefined) body.limit = parseIntegerFlag(limit, '--limit');

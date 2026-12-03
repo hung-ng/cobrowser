@@ -403,6 +403,44 @@ test('reads distinct XYZ bookmark bodies on one physical page', async ({ pdf }) 
   expect(JSON.stringify(found.data)).toContain('"section":"2"');
 });
 
+test('reads and finds PDFDocEncoding and UTF-16BE bookmark titles', async ({ pdf }) => {
+  const budget = 'Budget € • Café';
+  const quotes = 'Quotes “˝notes”';
+  const quoteDetails = 'Quote\xa0details';
+  const roadmap = 'Roadmap 雪 🚆';
+  const unicode = Buffer.concat([
+    Buffer.from([0xfe, 0xff]),
+    Buffer.from(roadmap, 'utf16le').swap16(),
+  ]).toString('latin1');
+  const id = pdf.add(
+    [
+      pdfTextPage('Budget figures '.repeat(800).trim()),
+      pdfTextPage(quoteDetails),
+      pdfTextPage('Roadmap details'),
+    ],
+    [
+      { title: 'Budget \xa0 \x80 Café', page: 0 },
+      { title: 'Quotes \x8d\x1cnotes\x8e', hexTitle: true, page: 1 },
+      { title: unicode, hexTitle: true, page: 2 },
+    ],
+  );
+
+  const overview = JSON.parse(await pdf.cli('read', String(id), '--json'));
+  expect(overview.data.sections).toMatchObject([
+    { number: '1', title: budget },
+    { number: '2', title: quotes },
+    { number: '3', title: roadmap },
+  ]);
+  expect(overview.text).toContain(`1. ${budget}`);
+  const section = await pdf.request('read', { id, section: '2' });
+  expect(section.text).toContain(`# ${quotes}\n\n${quoteDetails}`);
+  const found = await pdf.request('find', { id, query: budget });
+  expect(found.data.matches).toEqual([{ section: '1', line: budget }]);
+  const mcp = await pdf.mcp('find_in_tab', { id, query: roadmap });
+  expect(mcp.result.isError).not.toBe(true);
+  expect(mcp.result.content[0].text).toContain(`[3] ${roadmap}`);
+});
+
 test('reads PDF sections beyond the first 65 sibling bookmarks', async ({ pdf }) => {
   const id = pdf.add(
     Array.from({ length: 70 }, (_, index) => pdfTextPage(`Body for page ${index + 1}`)),

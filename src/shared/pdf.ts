@@ -11,7 +11,12 @@ const MAX_PDF_STREAM_METADATA_BYTES = 4 * 1024;
 const PDF_SPACE = /^[\u0000\t\n\f\r ]$/;
 const PDF_DELIMITER = /^[()[\]<>%/]$/;
 
-function pdfString(bytes: Buffer): string {
+// PDFDocEncoding uses these characters in place of Latin-1, per ISO 32000-1 Table D.2.
+const PDF_DOC_ACCENTS = '˘ˇˆ˙˝˛˚˜'; // 0x18–0x1f
+const PDF_DOC_SYMBOLS = '•†‡…—–ƒ⁄‹›−‰„“”‘’‚™ﬁﬂŁŒŠŸŽıłœšž�€'; // 0x80–0xa0
+type PdfStringEncoding = 'latin1' | 'pdfDoc';
+
+function pdfString(bytes: Buffer, encoding: PdfStringEncoding): string {
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     const swapped = Buffer.alloc(bytes.length - 2);
     for (let index = 2; index + 1 < bytes.length; index += 2) {
@@ -20,10 +25,17 @@ function pdfString(bytes: Buffer): string {
     }
     return swapped.toString('utf16le');
   }
-  return bytes.toString('latin1');
+  const text = bytes.toString('latin1');
+  if (encoding === 'latin1') return text;
+  return text.replace(/[\x18-\x1f\x7f-\xa0\xad]/g, (character) => {
+    const code = character.charCodeAt(0);
+    if (code < 0x20) return PDF_DOC_ACCENTS[code - 0x18];
+    if (code >= 0x80 && code <= 0xa0) return PDF_DOC_SYMBOLS[code - 0x80];
+    return '\ufffd';
+  });
 }
 
-function pdfLiteral(value: string): string {
+function pdfLiteral(value: string, encoding: PdfStringEncoding): string {
   const escapes: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' };
   let result = '';
   for (let index = 0; index < value.length; index++) {
@@ -48,12 +60,12 @@ function pdfLiteral(value: string): string {
     result += (next && escapes[next]) || next || '\\';
     if (next) index++;
   }
-  return pdfString(Buffer.from(result, 'latin1'));
+  return pdfString(Buffer.from(result, 'latin1'), encoding);
 }
 
-function pdfHex(value: string): string {
+function pdfHex(value: string, encoding: PdfStringEncoding): string {
   value = value.replace(/\s/g, '');
-  return pdfString(Buffer.from(value.length % 2 ? `${value}0` : value, 'hex'));
+  return pdfString(Buffer.from(value.length % 2 ? `${value}0` : value, 'hex'), encoding);
 }
 
 type PdfToken =
@@ -66,6 +78,7 @@ interface PdfTokenScan {
   arrayDepth?: number;
   maxTokens?: number;
   contentLimits?: PdfLimits;
+  stringEncoding?: PdfStringEncoding;
 }
 
 function pdfTokens(
@@ -75,6 +88,7 @@ function pdfTokens(
     arrayDepth = 0,
     maxTokens = Number.POSITIVE_INFINITY,
     contentLimits,
+    stringEncoding = 'latin1',
   }: PdfTokenScan = {},
 ): { tokens: PdfToken[]; next: number } {
   const tokens: PdfToken[] = [];
@@ -114,13 +128,13 @@ function pdfTokens(
         value += current;
         index++;
       }
-      tokens.push({ kind: 'text', value: pdfLiteral(value) });
+      tokens.push({ kind: 'text', value: pdfLiteral(value, stringEncoding) });
       continue;
     }
     if (char === '<' && source[index + 1] !== '<') {
       const end = source.indexOf('>', index + 1);
       if (end >= 0) {
-        tokens.push({ kind: 'text', value: pdfHex(source.slice(index + 1, end)) });
+        tokens.push({ kind: 'text', value: pdfHex(source.slice(index + 1, end), stringEncoding) });
         index = end + 1;
         continue;
       }
@@ -139,7 +153,11 @@ function pdfTokens(
         }
         continue;
       }
-      const nested = pdfTokens(source, { start: index + 1, arrayDepth: arrayDepth + 1 });
+      const nested = pdfTokens(source, {
+        start: index + 1,
+        arrayDepth: arrayDepth + 1,
+        stringEncoding,
+      });
       tokens.push({ kind: 'array', values: nested.tokens });
       index = nested.next;
       continue;
@@ -607,8 +625,12 @@ function parsePdfObjects(
   return objects;
 }
 
-function pdfDictionaryValue(body: string, key: string): PdfToken[] {
-  const tokens = pdfTokens(pdfDictionary(body)).tokens;
+function pdfDictionaryValue(
+  body: string,
+  key: string,
+  stringEncoding?: PdfStringEncoding,
+): PdfToken[] {
+  const tokens = pdfTokens(pdfDictionary(body), { stringEncoding }).tokens;
   let depth = 0;
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
@@ -687,7 +709,7 @@ function pdfArrayReferences(items: PdfToken[]): number[] {
 }
 
 function pdfDictionaryText(body: string, key: string): string | undefined {
-  const value = pdfDictionaryValue(body, key)[0];
+  const value = pdfDictionaryValue(body, key, 'pdfDoc')[0];
   return value?.kind === 'text'
     ? stripUnsafeControls(value.value).replace(/\s+/g, ' ').trim()
     : undefined;

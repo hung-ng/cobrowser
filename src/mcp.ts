@@ -528,6 +528,10 @@ export async function runMcp(browser?: string): Promise<void> {
       const requestBrowser = (command: string, body: Record<string, unknown>) =>
         client.request(command, body, { signal });
       const commandArgs: Record<string, unknown> = { ...args, responseOverhead };
+      if (name === 'list_tabs' || name === 'query_tab')
+        commandArgs.structuredResponseOverhead =
+          toolStructuredResponse(request.id, '', null).length -
+          JSON.stringify({ ok: true, text: '', data: null }).length;
       let result;
       if (name === 'list_tabs') {
         if (typeof commandArgs.since === 'string') {
@@ -539,10 +543,7 @@ export async function runMcp(browser?: string): Promise<void> {
             });
           }
         }
-        const structuredResponseOverhead =
-          toolStructuredResponse(request.id, '', null).length -
-          JSON.stringify({ ok: true, text: '', data: null }).length;
-        result = await requestBrowser('tabs', { ...commandArgs, structuredResponseOverhead });
+        result = await requestBrowser('tabs', commandArgs);
       } else if (name === 'read_tab')
         result = await requestBrowser('read', {
           ...commandArgs,
