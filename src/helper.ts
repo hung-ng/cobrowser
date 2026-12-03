@@ -1844,26 +1844,37 @@ async function run() {
     );
   if (fs.existsSync(socketPath)) {
     const staleSocket = socketIdentity(socketPath);
-    const alive = await new Promise<boolean>((resolve) => {
+    type ProbeResult = 'connected' | 'refused' | 'missing' | 'unverified';
+    const probe = await new Promise<ProbeResult>((resolve) => {
       const socket = net.createConnection(socketPath);
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
-      const done = (value: boolean) => {
+      const done = (value: ProbeResult) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
         socket.destroy();
         resolve(value);
       };
-      socket.once('connect', () => done(true));
-      socket.once('error', () => done(false));
-      timer = setTimeout(() => done(false), 250);
+      socket.once('connect', () => done('connected'));
+      socket.once('error', (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ECONNREFUSED') done('refused');
+        else if (error.code === 'ENOENT') done('missing');
+        else done('unverified');
+      });
+      timer = setTimeout(() => done('unverified'), 250);
     });
-    if (alive) {
+    if (probe === 'connected') {
       logger.write('another helper is running');
       return;
     }
-    unlinkOwnedSocket(socketPath, staleSocket);
+    if (probe === 'unverified') {
+      logger.write(
+        'Could not verify the existing helper socket, so run cobrowser doctor and try again.',
+      );
+      return;
+    }
+    if (probe === 'refused') unlinkOwnedSocket(socketPath, staleSocket);
   }
   const router = new ExtensionRouter(
     extensionDiskVersion(home),

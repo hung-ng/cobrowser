@@ -2454,6 +2454,45 @@ test.describe.serial('core loop', () => {
     }
   });
 
+  test('keeps a verified empty Google Docs export when the other format fails', async () => {
+    await context.route('https://docs.google.com/**', async (route) => {
+      const target = new URL(route.request().url());
+      const format = target.searchParams.get('format');
+      if (!format) {
+        await route.fulfill({
+          contentType: 'text/html',
+          body: article('Empty export fixture', '<h1>Document viewer fixture</h1>'),
+        });
+        return;
+      }
+      const available = target.pathname.includes(`/available-${format}/`);
+      await route.fulfill({
+        status: available ? 200 : 503,
+        contentType: 'text/plain',
+        body: available ? ' \n' : 'Temporary export failure',
+      });
+    });
+    const page = await context.newPage();
+    try {
+      for (const format of ['md', 'txt']) {
+        await page.goto(`https://docs.google.com/document/d/available-${format}/edit`);
+        const id = await (
+          await worker()
+        ).evaluate(async (href) => (await chrome.tabs.query({ url: href }))[0].id!, page.url());
+        const before = await invariant();
+        const result = await helperRequest('read', { id });
+        expect.soft(result).toMatchObject({
+          ok: true,
+          text: expect.stringContaining('The exported document was empty.'),
+        });
+        expectInvariantUnchanged(before, await invariant());
+      }
+    } finally {
+      await page.close();
+      await context.unroute('https://docs.google.com/**');
+    }
+  });
+
   test('tries the Google Docs text export when Markdown returns an HTML page', async () => {
     await context.route('https://docs.google.com/**', async (route) => {
       const target = new URL(route.request().url());

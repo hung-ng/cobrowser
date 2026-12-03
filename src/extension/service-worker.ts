@@ -982,6 +982,7 @@ async function fetchSpecial(
       new Error('The document is too large to return; open a smaller document and retry.'),
       { code: 'BAD_REQUEST' },
     );
+  if (emptyGoogleDoc) return emptyGoogleDoc;
   if (lastStatus)
     throw Object.assign(
       new Error(
@@ -989,7 +990,6 @@ async function fetchSpecial(
       ),
       { code: 'UNREADABLE' },
     );
-  if (emptyGoogleDoc) return emptyGoogleDoc;
   if (unexpectedExport)
     throw Object.assign(
       new Error(

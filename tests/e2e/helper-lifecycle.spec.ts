@@ -1,6 +1,16 @@
 import { test, expect } from '@playwright/test';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -231,6 +241,51 @@ test('a helper that loses a simultaneous bind leaves the winning socket reachabl
       connected: true,
       extensionRevision: firstRevision,
     });
+    await lifecycle.checkCli();
+  });
+});
+
+test('a helper preserves a live socket when permissions prevent a connection', async () => {
+  test.skip(process.getuid?.() === 0, 'Root can connect without the socket access bits.');
+  await withLifecycle(async (lifecycle) => {
+    const original = lifecycle.start(firstRevision);
+    await lifecycle.ready(firstRevision);
+    const before = await stat(lifecycle.socket);
+    await chmod(lifecycle.socket, 0);
+    try {
+      const contender = lifecycle.start(secondRevision);
+      await expect
+        .poll(async () => {
+          const current = await stat(lifecycle.socket).catch(() => undefined);
+          return contender.child.exitCode !== null || current?.ino !== before.ino;
+        })
+        .toBe(true);
+      const current = await stat(lifecycle.socket);
+      expect([current.dev, current.ino]).toEqual([before.dev, before.ino]);
+      expect((await contender.closed).code).toBe(0);
+      expect(original.child.exitCode).toBeNull();
+      expect(
+        await readFile(path.join(lifecycle.home, 'logs/helper-lifecycle.log'), 'utf8'),
+      ).toContain('Could not verify the existing helper socket');
+    } finally {
+      await chmod(lifecycle.socket, 0o600).catch(() => undefined);
+    }
+    await lifecycle.ready(firstRevision);
+    await lifecycle.checkCli();
+  });
+});
+
+test('a helper can bind when the previous socket disappears before probing', async () => {
+  await withLifecycle(async (lifecycle) => {
+    const original = lifecycle.start(firstRevision);
+    await lifecycle.ready(firstRevision);
+    const gate = await lifecycle.gate('missing');
+    lifecycle.start(secondRevision, { path: gate, mode: 'exists' });
+    await gateReady(gate);
+    original.child.stdin.end();
+    expect((await original.closed).code).toBe(0);
+    await lifecycle.release(gate);
+    await lifecycle.ready(secondRevision);
     await lifecycle.checkCli();
   });
 });
